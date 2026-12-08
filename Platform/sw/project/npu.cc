@@ -1,0 +1,236 @@
+#include "npu.h"
+
+#include "cbo.h"
+#include "perf.h"
+
+uint64_t g_npu_busy_cycles = 0;
+uint64_t g_npu_cache_cycles = 0;
+uint32_t g_npu_cpu_epoch = 0;
+bool g_npu_node_npu_only = false;
+
+namespace {
+constexpr uintptr_t kLine = 32;  // D-cache line size (bytes)
+
+inline size_t span(uint32_t rows, uint32_t stride, uint32_t row_len) {
+  return rows == 0 ? 0 : (size_t)(rows - 1) * stride + row_len;
+}
+
+// ---------------------------------------------------------------------------
+// Known-clean ranges: memory that has no dirty line in the D-cache. A range
+// is recorded after it was cleaned, or after the NPU wrote it (its lines were
+// invalidated first). Records are only trusted while g_npu_cpu_epoch is
+// unchanged, i.e. no CPU kernel has run since (see npu_note_node_done()).
+// ---------------------------------------------------------------------------
+struct CleanRange {
+  uintptr_t lo, hi;
+  uint32_t epoch;
+};
+constexpr int kRanges = 16;
+CleanRange g_ranges[kRanges];
+int g_next = 0;
+
+bool known_clean(const void* p, size_t len) {
+  const uintptr_t lo = (uintptr_t)p, hi = lo + len;
+  for (int i = 0; i < kRanges; ++i) {
+    const CleanRange& r = g_ranges[i];
+    if (r.epoch == g_npu_cpu_epoch && r.hi > r.lo && lo >= r.lo && hi <= r.hi) return true;
+  }
+  return false;
+}
+
+void add_clean(const void* p, size_t len) {
+  g_ranges[g_next].lo = (uintptr_t)p;
+  g_ranges[g_next].hi = (uintptr_t)p + len;
+  g_ranges[g_next].epoch = g_npu_cpu_epoch;
+  g_next = (g_next + 1) % kRanges;
+}
+
+}  // namespace
+
+// clean an NPU input unless it is known to have no dirty lines
+void npu_prepare_input(const void* p, size_t len) {
+  if (len == 0 || known_clean(p, len)) return;
+  npu_cache_clean(p, len);
+  add_clean(p, len);
+}
+
+// Prepare a region the NPU will write. If the NPU overwrites every byte of
+// it (contiguous output), interior lines are simply invalidated and the two
+// partial edge lines written back + invalidated; nothing is needed after the
+// NPU finishes. Otherwise (gaps between rows) clean now and invalidate after.
+// Returns true if an invalidate pass is needed after the NPU op.
+bool npu_prepare_output(void* p, size_t len, bool contiguous) {
+  if (len == 0) return false;
+  if (!contiguous) {
+    npu_cache_clean(p, len);
+    return true;
+  }
+#if defined(__riscv)
+  const uintptr_t lo = (uintptr_t)p, hi = lo + len;
+  uintptr_t a = lo & ~(kLine - 1);
+  const uintptr_t last = (hi - 1) & ~(kLine - 1);
+  if (lo & (kLine - 1)) {  // partial first line: keep the neighbour's data
+    cbo_clean((const void*)a);
+    cbo_invalidate((const void*)a);
+    a += kLine;
+  }
+  if ((hi & (kLine - 1)) && last >= a) {  // partial last line
+    cbo_clean((const void*)last);
+    cbo_invalidate((const void*)last);
+  }
+  const uintptr_t end = (hi & (kLine - 1)) ? last : hi;
+  for (; a < end; a += kLine) cbo_invalidate((const void*)a);
+#endif
+  return false;
+}
+
+void npu_finish_output(void* p, size_t len, bool inval_after) {
+  if (inval_after) npu_cache_inval(p, len);
+  else add_clean(p, len);
+}
+
+void npu_cache_clean(const void* p, size_t len) {
+#if defined(__riscv)
+  uintptr_t a = (uintptr_t)p & ~(kLine - 1);
+  const uintptr_t e = (uintptr_t)p + len;
+  for (; a < e; a += kLine) cbo_clean((const void*)a);
+#else
+  (void)p; (void)len;
+#endif
+}
+
+void npu_cache_inval(const void* p, size_t len) {
+#if defined(__riscv)
+  uintptr_t a = (uintptr_t)p & ~(kLine - 1);
+  const uintptr_t e = (uintptr_t)p + len;
+  for (; a < e; a += kLine) cbo_invalidate((const void*)a);
+#else
+  (void)p; (void)len;
+#endif
+}
+
+void npu_note_node_done() {
+  if (!g_npu_node_npu_only) ++g_npu_cpu_epoch;
+  g_npu_node_npu_only = false;
+}
+
+bool npu_gemm_supported(int m, int k, int n, bool w_trans) {
+  if (m < 1 || m > NPU_GEMM_MAX_M) return false;
+  if (k < NPU_GEMM_MIN_K || k > NPU_GEMM_MAX_K) return false;
+  if (n < 1 || n > NPU_GEMM_MAX_N) return false;
+  if (w_trans && ((n + 7) / 8) * ((k + 3) / 4) > 1024) return false;
+  return true;
+}
+
+void npu_gemm(const NpuGemm& g) {
+  uint64_t t0 = perf_get_mcycle64();
+  const size_t x_len = span(g.m, g.x_stride, g.k);
+  const size_t w_len = g.w_trans ? span(g.k, g.w_stride, g.n)
+                                 : span(g.n, g.w_stride, g.k);
+  const size_t y_len = span(g.m, g.y_stride, g.n);
+  // Inputs may have been produced by CPU kernels: write dirty lines back.
+  npu_prepare_input(g.x, x_len);
+  if (!g.w_const) npu_prepare_input(g.w, w_len);
+  if (g.bias && !g.w_const) npu_prepare_input(g.bias, 4u * g.n);
+  const bool inval_after = npu_prepare_output(g.y, y_len, g.y_stride == (uint32_t)g.n);
+  uint64_t t1 = perf_get_mcycle64();
+
+  const uint32_t flags = (g.bias ? NPU_F_BIAS : 0u) | (g.w_trans ? NPU_F_WTRANS : 0u);
+  NPU_REGW(0, g.x, g.x_stride);
+  NPU_REGW(2, g.w, g.w_stride);
+  NPU_REGW(4, g.y, g.y_stride);
+  NPU_REGW(6, g.bias, flags);
+  NPU_REGW(8, g.m, g.k);
+  NPU_REGW(10, g.n, g.x_off);
+  NPU_REGW(12, g.w_off, g.mult);
+  NPU_REGW(14, g.shift, g.zp);
+  NPU_REGW(16, g.act_min, g.act_max);
+  g_npu_node_npu_only = true;
+  NPU_START(NPU_OP_GEMM);
+  NPU_WAIT();
+  uint64_t t2 = perf_get_mcycle64();
+
+  if (inval_after) npu_cache_inval(g.y, y_len);
+  else add_clean(g.y, y_len);
+  uint64_t t3 = perf_get_mcycle64();
+  g_npu_busy_cycles += t2 - t1;
+  g_npu_cache_cycles += (t1 - t0) + (t3 - t2);
+}
+
+void npu_rowop(const NpuRowop& r) {
+  uint64_t t0 = perf_get_mcycle64();
+  const uint32_t out_row = r.mode == NPU_RO_ROWSUM ? 4u : (uint32_t)r.cols;
+  const size_t x_len = span(r.rows, r.x_stride, r.cols);
+  const size_t y_len = span(r.rows, r.y_stride, out_row);
+  if (!r.x_const) npu_prepare_input(r.x, x_len);
+  const bool inval_after = npu_prepare_output(r.y, y_len, r.y_stride == out_row);
+  uint64_t t1 = perf_get_mcycle64();
+
+  NPU_REGW(0, r.x, r.x_stride);
+  NPU_REGW(4, r.y, r.y_stride);
+  NPU_REGW(6, r.lut, r.mode);
+  NPU_REGW(8, r.rows, 0);
+  NPU_REGW(10, r.cols, 0);
+  g_npu_node_npu_only = true;
+  NPU_START(NPU_OP_ROWOP);
+  NPU_WAIT();
+  uint64_t t2 = perf_get_mcycle64();
+
+  if (inval_after) npu_cache_inval(r.y, y_len);
+  else add_clean(r.y, y_len);
+  uint64_t t3 = perf_get_mcycle64();
+  g_npu_busy_cycles += t2 - t1;
+  g_npu_cache_cycles += (t1 - t0) + (t3 - t2);
+}
+
+void npu_ewise_launch(const NpuEwise& e) {
+  const uint32_t flags = (e.a_bcast ? NPU_EW_BCAST_A : 0u) |
+                         (e.b_bcast ? NPU_EW_BCAST_B : 0u) | e.mode;
+  NPU_REGW(0, e.a, e.a_stride);
+  NPU_REGW(2, e.b, e.b_stride);
+  NPU_REGW(4, e.y, e.y_stride);
+  NPU_REGW(6, e.lut, flags);
+  NPU_REGW(8, e.rows, 0);
+  NPU_REGW(10, e.cols, 0);
+  NPU_REGW(13, e.mult, e.shift);
+  NPU_REGW(15, e.zp, e.act_min);
+  NPU_REGW(17, e.act_max, 0);
+  g_npu_node_npu_only = true;
+  uint64_t t1 = perf_get_mcycle64();
+  NPU_START(NPU_OP_EWISE);
+  NPU_WAIT();
+  g_npu_busy_cycles += perf_get_mcycle64() - t1;
+}
+
+void npu_ewise(const NpuEwise& e) {
+  uint64_t t0 = perf_get_mcycle64();
+  const size_t a_len = span(e.rows, e.a_stride, e.a_bcast ? 1 : e.cols);
+  const size_t b_len = span(e.rows, e.b_stride, e.b_bcast ? 1 : e.cols);
+  const size_t y_len = span(e.rows, e.y_stride, e.cols);
+  if (!e.a_const) npu_prepare_input(e.a, a_len);
+  if (!e.b_const) npu_prepare_input(e.b, b_len);
+  const bool inval_after = npu_prepare_output(e.y, y_len, e.y_stride == (uint32_t)e.cols);
+  uint64_t t1 = perf_get_mcycle64();
+
+  const uint32_t flags = (e.a_bcast ? NPU_EW_BCAST_A : 0u) |
+                         (e.b_bcast ? NPU_EW_BCAST_B : 0u) | e.mode;
+  NPU_REGW(0, e.a, e.a_stride);
+  NPU_REGW(2, e.b, e.b_stride);
+  NPU_REGW(4, e.y, e.y_stride);
+  NPU_REGW(6, e.lut, flags);
+  NPU_REGW(8, e.rows, 0);
+  NPU_REGW(10, e.cols, 0);
+  NPU_REGW(13, e.mult, e.shift);
+  NPU_REGW(15, e.zp, e.act_min);
+  NPU_REGW(17, e.act_max, 0);
+  g_npu_node_npu_only = true;
+  NPU_START(NPU_OP_EWISE);
+  NPU_WAIT();
+  uint64_t t2 = perf_get_mcycle64();
+
+  if (inval_after) npu_cache_inval(e.y, y_len);
+  else add_clean(e.y, y_len);
+  uint64_t t3 = perf_get_mcycle64();
+  g_npu_busy_cycles += t2 - t1;
+  g_npu_cache_cycles += (t1 - t0) + (t3 - t2);
+}

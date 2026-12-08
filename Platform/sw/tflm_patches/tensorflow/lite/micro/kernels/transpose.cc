@@ -19,7 +19,10 @@ limitations under the License.
 #include "tensorflow/lite/kernels/internal/types.h"
 #include "tensorflow/lite/kernels/kernel_util.h"
 #include "tensorflow/lite/micro/kernels/kernel_util.h"
+#include "npu_tflm.h"
 #include "tensorflow/lite/micro/micro_log.h"
+
+#include <string.h>
 
 namespace tflite {
 namespace {
@@ -72,6 +75,49 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
   return kTfLiteOk;
 }
 
+namespace {
+
+// Transpose whose permutation keeps the last axis in place: the output is a
+// sequence of contiguous input rows, so copy them with memcpy.
+bool TransposeRowsInt8(const TransposeParams& params, const RuntimeShape& in_shape,
+                       const int8_t* in, int8_t* out) {
+  const int n = params.perm_count;
+  if (n < 2 || n > 6 || in_shape.DimensionsCount() != n || params.perm[n - 1] != n - 1)
+    return false;
+  {
+    int perm[6], dims[6];
+    for (int i = 0; i < n; ++i) { perm[i] = params.perm[i]; dims[i] = in_shape.Dims(i); }
+    if (npu_transpose_rows_int8(perm, n, dims, in, out)) return true;
+  }
+  int in_stride[6];
+  int s = 1;
+  for (int i = n - 1; i >= 0; --i) {
+    in_stride[i] = s;
+    s *= in_shape.Dims(i);
+  }
+  const int row = in_shape.Dims(n - 1);
+  int out_dim[6], src_stride[6], idx[6];
+  for (int i = 0; i < n - 1; ++i) {
+    out_dim[i] = in_shape.Dims(params.perm[i]);
+    src_stride[i] = in_stride[params.perm[i]];
+    idx[i] = 0;
+  }
+  const int rows = s / (row ? row : 1);
+  int src = 0;
+  for (int r = 0; r < rows; ++r) {
+    memcpy(out, in + src, row);
+    out += row;
+    for (int i = n - 2; i >= 0; --i) {  // odometer over the output dims
+      src += src_stride[i];
+      if (++idx[i] < out_dim[i]) break;
+      src -= src_stride[i] * out_dim[i];
+      idx[i] = 0;
+    }
+  }
+  return true;
+}
+
+}  // namespace
 TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
   const TfLiteEvalTensor* perm_tensor =
       tflite::micro::GetEvalInput(context, node, kPermTensor);
@@ -98,6 +144,11 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
                                tflite::micro::GetTensorData<float>(output));
       break;
     case kTfLiteInt8:
+      // fast path: innermost dimension unchanged -> copy contiguous rows
+      if (TransposeRowsInt8(params, tflite::micro::GetTensorShape(input),
+                            tflite::micro::GetTensorData<int8_t>(input),
+                            tflite::micro::GetTensorData<int8_t>(output)))
+        break;
       reference_ops::Transpose(params, tflite::micro::GetTensorShape(input),
                                tflite::micro::GetTensorData<int8_t>(input),
                                tflite::micro::GetTensorShape(output),

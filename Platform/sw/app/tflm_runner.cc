@@ -10,6 +10,11 @@
 #include "tensorflow/lite/micro/micro_interpreter.h"
 #include "tensorflow/lite/schema/schema_generated.h"
 #include "tflm_ops.h"
+#ifdef OP_PROFILE
+#include <new>
+
+#include "op_profiler.h"
+#endif
 
 extern void reset_profile_state();
 extern void print_profile_summary();
@@ -53,8 +58,17 @@ void tflm_run_inference(void) {
   ProjectOpResolver resolver;
   tflm_register_project_ops(&resolver);
 
+#ifdef OP_PROFILE
+  // placement-new into static storage: no atexit/__dso_handle on bare metal
+  alignas(OpCycleProfiler) static uint8_t prof_mem[sizeof(OpCycleProfiler)];
+  OpCycleProfiler& op_profiler = *new (prof_mem) OpCycleProfiler();
+  tflite::MicroInterpreter interpreter(model, resolver, tensor_arena,
+                                       sizeof(tensor_arena), nullptr,
+                                       &op_profiler);
+#else
   tflite::MicroInterpreter interpreter(model, resolver, tensor_arena,
                                        sizeof(tensor_arena));
+#endif
   if (interpreter.AllocateTensors() != kTfLiteOk) {
     printf("AllocateTensors failed.\n");
     return;
@@ -69,7 +83,10 @@ void tflm_run_inference(void) {
     return;
   }
 
-  const size_t sample_count = model_io_sample_count();
+  size_t sample_count = model_io_sample_count();
+#ifdef MODEL_SAMPLE_LIMIT
+  if (sample_count > MODEL_SAMPLE_LIMIT) sample_count = MODEL_SAMPLE_LIMIT;
+#endif
   uint64_t total_cycles = 0;
 
   for (size_t sample_index = 0; sample_index < sample_count; ++sample_index) {
@@ -100,6 +117,9 @@ void tflm_run_inference(void) {
   }
 
   print_profile_summary();
+#ifdef OP_PROFILE
+  op_profiler.Print();
+#endif
   if (sample_count > 1) {
     printf("\nTotal for %u samples:\n", (unsigned)sample_count);
     print_duration(total_cycles);

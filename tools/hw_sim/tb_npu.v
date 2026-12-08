@@ -1,0 +1,164 @@
+`timescale 1ns / 1ps
+// =============================================================================
+// tb_npu.v -- NPU testbench with a randomized AXI4 memory model
+// Inputs (from gen_tests): mem.hex, cfg.hex, exp.hex
+// =============================================================================
+module tb_npu;
+    parameter NCASES   = 24;
+    parameter MEM_SIZE = 1 << 22;
+    parameter EXP_SIZE = 1 << 20;
+    parameter STALL    = 1;      // randomize ready/valid
+
+    reg clk = 0, rst_n = 0;
+    always #5 clk = ~clk;
+
+    // CPU side
+    reg  [31:0] rs1, rs2, f7;
+    reg  [ 3:0] f3;
+    reg         start = 0;
+    wire [31:0] npu_out;
+    wire        npu_done;
+
+    // AXI
+    wire [31:0] awaddr, wdata, araddr;
+    wire [ 7:0] awlen, arlen;
+    wire [ 3:0] wstrb;
+    wire        awvalid, wlast, wvalid, bready, arvalid, rready;
+    reg         awready = 0, wready = 0, bvalid = 0, arready = 0, rvalid = 0, rlast = 0;
+    reg  [31:0] rdata = 0;
+
+    NPU dut (
+        .clk(clk), .rst_n(rst_n),
+        .rs1_i(rs1), .rs2_i(rs2), .NPU_out(npu_out), .NPU_start(start), .NPU_done(npu_done),
+        .funct3_i(f3), .funct7_i(f7),
+        .M_AXI_AWADDR(awaddr), .M_AXI_AWLEN(awlen), .M_AXI_AWSIZE(), .M_AXI_AWBURST(),
+        .M_AXI_AWLOCK(), .M_AXI_AWCACHE(), .M_AXI_AWPROT(), .M_AXI_AWQOS(), .M_AXI_AWUSER(),
+        .M_AXI_AWVALID(awvalid), .M_AXI_AWREADY(awready),
+        .M_AXI_WDATA(wdata), .M_AXI_WSTRB(wstrb), .M_AXI_WLAST(wlast), .M_AXI_WVALID(wvalid),
+        .M_AXI_WREADY(wready),
+        .M_AXI_BRESP(2'b00), .M_AXI_BVALID(bvalid), .M_AXI_BREADY(bready),
+        .M_AXI_ARADDR(araddr), .M_AXI_ARLEN(arlen), .M_AXI_ARSIZE(), .M_AXI_ARBURST(),
+        .M_AXI_ARLOCK(), .M_AXI_ARCACHE(), .M_AXI_ARPROT(), .M_AXI_ARQOS(), .M_AXI_ARUSER(),
+        .M_AXI_ARVALID(arvalid), .M_AXI_ARREADY(arready),
+        .M_AXI_RID(4'd0), .M_AXI_RDATA(rdata), .M_AXI_RRESP(2'b00), .M_AXI_RLAST(rlast),
+        .M_AXI_RVALID(rvalid), .M_AXI_RREADY(rready)
+    );
+
+    reg [7:0]  mem [0:MEM_SIZE-1];
+    reg [31:0] cfg [0:NCASES*21-1];
+    reg [7:0]  expv [0:EXP_SIZE-1];
+    integer errors = 0;
+
+    function [31:0] off; input [31:0] a; off = a & (MEM_SIZE - 1); endfunction
+
+    // ---------------- AR / R ----------------
+    reg [31:0] arq_a [0:15];
+    reg [ 8:0] arq_l [0:15];
+    integer arq_wp = 0, arq_rp = 0;
+    reg [31:0] r_addr; reg [8:0] r_left; reg r_busy = 0;
+    always @(posedge clk) begin
+        arready <= STALL ? ($random & 1) : 1;
+        if (arvalid && arready) begin
+            if ((araddr & 3) != 0) begin $display("ERROR: unaligned ARADDR %h", araddr); errors = errors + 1; end
+            if (((araddr & 32'hFFF) + (arlen + 1) * 4) > 4096) begin
+                $display("ERROR: AR crosses 4KB %h len %d", araddr, arlen); errors = errors + 1; end
+            arq_a[arq_wp % 16] = araddr; arq_l[arq_wp % 16] = arlen + 1; arq_wp = arq_wp + 1;
+        end
+        if (rvalid && rready) begin
+            r_addr = r_addr + 4; r_left = r_left - 1;
+            if (r_left == 0) r_busy = 0;
+        end
+        if (!r_busy && arq_rp != arq_wp) begin
+            r_addr = arq_a[arq_rp % 16]; r_left = arq_l[arq_rp % 16]; arq_rp = arq_rp + 1; r_busy = 1;
+        end
+        if (r_busy) begin
+            if (!rvalid || rready) rvalid <= STALL ? (($random & 3) != 0) : 1;
+        end else begin
+            rvalid <= 0;
+        end
+    end
+    always @(*) begin
+        rdata = {mem[off(r_addr)+3], mem[off(r_addr)+2], mem[off(r_addr)+1], mem[off(r_addr)]};
+        rlast = (r_left == 1);
+    end
+
+    // ---------------- AW / W / B ----------------
+    reg [31:0] awq_a [0:15];
+    reg [ 8:0] awq_l [0:15];
+    integer awq_wp = 0, awq_rp = 0, b_pend = 0;
+    reg [31:0] w_addr; reg [8:0] w_left; reg w_busy = 0;
+    integer bi;
+    always @(posedge clk) begin
+        awready <= STALL ? ($random & 1) : 1;
+        if (awvalid && awready) begin
+            if ((awaddr & 3) != 0) begin $display("ERROR: unaligned AWADDR %h", awaddr); errors = errors + 1; end
+            if (((awaddr & 32'hFFF) + (awlen + 1) * 4) > 4096) begin
+                $display("ERROR: AW crosses 4KB"); errors = errors + 1; end
+            awq_a[awq_wp % 16] = awaddr; awq_l[awq_wp % 16] = awlen + 1; awq_wp = awq_wp + 1;
+        end
+        if (wvalid && wready) begin
+            if (!w_busy) begin $display("ERROR: W beat without AW"); errors = errors + 1; end
+            for (bi = 0; bi < 4; bi = bi + 1)
+                if (wstrb[bi]) mem[off(w_addr) + bi] = wdata[8*bi +: 8];
+            if (wlast != (w_left == 1)) begin $display("ERROR: WLAST mismatch"); errors = errors + 1; end
+            w_addr = w_addr + 4; w_left = w_left - 1;
+            if (w_left == 0) begin w_busy = 0; b_pend = b_pend + 1; end
+        end
+        if (!w_busy && awq_rp != awq_wp) begin
+            w_addr = awq_a[awq_rp % 16]; w_left = awq_l[awq_rp % 16]; awq_rp = awq_rp + 1; w_busy = 1;
+        end
+        wready <= w_busy && (STALL ? (($random & 3) != 0) : 1);
+        if (bvalid && bready) b_pend = b_pend - 1;
+        bvalid <= (b_pend > 0) && (STALL ? ($random & 1) : 1);
+    end
+
+    // ---------------- CPU command driver ----------------
+    task cmd(input [3:0] fn3, input [31:0] fn7, input [31:0] a, input [31:0] b, output [31:0] res);
+        begin
+            @(posedge clk);
+            f3 <= fn3; f7 <= fn7; rs1 <= a; rs2 <= b; start <= 1;
+            @(posedge clk);
+            start <= 0;
+            while (!npu_done) @(posedge clk);
+            res = npu_out;
+        end
+    endtask
+
+    integer c, i, eoff, yoff, ylen, bad, r;
+    reg [31:0] res;
+    initial begin
+        $readmemh("mem.hex", mem);
+        $readmemh("cfg.hex", cfg);
+        $readmemh("exp.hex", expv);
+        repeat (5) @(posedge clk);
+        rst_n = 1;
+        repeat (5) @(posedge clk);
+        eoff = 0;
+        for (c = 0; c < NCASES; c = c + 1) begin
+            for (r = 0; r < 18; r = r + 2)
+                cmd(0, r, cfg[c*21 + r], cfg[c*21 + r + 1], res);
+            cmd(1, cfg[c*21 + 20], 0, 0, res);
+            cmd(2, 0, 0, 0, res);
+            yoff = cfg[c*21 + 18]; ylen = cfg[c*21 + 19];
+            bad = 0;
+            for (i = 0; i < ylen; i = i + 1)
+                if (mem[yoff + i] !== expv[eoff + i]) begin
+                    if (bad < 8) $display("  case %0d mismatch @%0d: got %h exp %h", c, i, mem[yoff + i], expv[eoff + i]);
+                    bad = bad + 1;
+                end
+            $display("case %0d: op=%0d M=%0d K=%0d N=%0d flags=%0d cycles=%0d mismatches=%0d",
+                     c, cfg[c*21+20], cfg[c*21+8], cfg[c*21+9], cfg[c*21+10], cfg[c*21+7], res, bad);
+            errors = errors + bad;
+            eoff = eoff + ylen;
+        end
+        if (errors == 0) $display("ALL TESTS PASSED");
+        else             $display("FAILED: %0d errors", errors);
+        $finish;
+    end
+
+    initial begin
+        #200000000;
+        $display("TIMEOUT");
+        $finish;
+    end
+endmodule

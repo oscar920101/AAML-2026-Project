@@ -1,0 +1,536 @@
+`timescale 1ns / 1ps
+// =============================================================================
+// npu_rowop.v -- row-wise int8 engine: SOFTMAX and ROWSUM (op 3)
+//
+// Input X[r*xs + c], r < M (<= 4095), c < N (1..2048). Tables loaded from
+// LUT_ADDR: E = words 0..255, S = words 256..511 (int32).
+//
+// mode 0 SOFTMAX (TFLM int8 softmax, bit-exact with fast_softmax.cc):
+//   mx  = max_c X[r][c];  d_c = mx - X[r][c]  (0..255)
+//   sum = sum_c S[d_c]                            (int32, wraps)
+//   scale, nbits = GetReciprocal(sum, 12)         (gemmlowp Newton-Raphson)
+//   sh  = nbits + 23    (must be <= 31: sum < 2^28, i.e. N <= 511 for S <= 2^19)
+//   Y[r*ys + c] = min(RDBPOT(SRDHM(scale, E[d_c]), sh) - 128, 127)
+// mode 1 ROWSUM:
+//   sum = sum_c S[(uint8)X[r][c]];  int32 sum stored at Y + r*ys
+//
+// Per row: load (overlapped with the previous rows), SUM 4 elements/cycle,
+// RECIP ~45 cycles, OUT 2 elements/cycle. The reader tag 7 is used for all
+// of this engine's data (the LUT comes first, then the rows, in order).
+// =============================================================================
+module npu_rowop (
+    input             clk,
+    input             rst_n,
+    input             start,
+    output reg        done,
+    input      [31:0] cfg_x_addr,
+    input      [31:0] cfg_x_stride,
+    input      [31:0] cfg_y_addr,
+    input      [31:0] cfg_y_stride,
+    input      [31:0] cfg_lut_addr,
+    input      [31:0] cfg_flags,     // [0] 1 = ROWSUM, 0 = SOFTMAX; [4] keep LUT
+    input      [31:0] cfg_m,
+    input      [31:0] cfg_n,
+    // read engine
+    output reg        rq_valid,
+    input             rq_ready,
+    output reg [31:0] rq_addr,
+    output reg [19:0] rq_len,
+    output reg [ 2:0] rq_tag,
+    input             rd_valid,
+    input      [31:0] rd_data,
+    input      [ 2:0] rd_tag,
+    input             rd_idle,
+    // write engine
+    output reg        seg_valid,
+    output reg [31:0] seg_addr,
+    output reg [ 3:0] seg_nbytes,
+    output reg [63:0] seg_data,
+    input      [ 3:0] seg_space,
+    input             wr_idle
+);
+    localparam TAG_R = 3'd7;
+
+    reg        busy;
+    reg        rowsum;
+    reg [11:0] M;          // rows
+    reg [11:0] N;          // cols (1..2048)
+    reg [ 9:0] NW;         // words per row  = ceil(N/4)
+    reg [10:0] NP;         // pairs per row  = ceil(N/2)
+    reg [ 3:0] tmask;      // valid bytes of the last word of a row
+
+    function [7:0] byte_of; input [31:0] w; input [1:0] s;
+        byte_of = w >> {s, 3'b000};
+    endfunction
+
+    // ------------------------------------------------------------------
+    // request generator
+    // ------------------------------------------------------------------
+    localparam RQ_IDLE = 2'd0, RQ_LUT = 2'd1, RQ_ROWS = 2'd2, RQ_DONE = 2'd3;
+    reg [ 1:0] rqs;
+    reg [11:0] rq_row;
+    reg [31:0] rq_px;
+    reg [11:0] rows_done;    // rows whose buffer slot is free again
+    wire       rq_fire = rq_valid && rq_ready;
+
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            rqs <= RQ_IDLE; rq_valid <= 1'b0; rq_addr <= 0; rq_len <= 0; rq_tag <= TAG_R;
+            rq_row <= 0; rq_px <= 0;
+        end else begin
+            if (rq_fire) rq_valid <= 1'b0;
+            if (start) begin
+                rq_row <= 0;
+                rq_px  <= cfg_x_addr;
+                rq_tag <= TAG_R;
+                if (!cfg_flags[4]) begin
+                    rqs <= RQ_LUT;
+                    rq_valid <= 1'b1; rq_addr <= cfg_lut_addr; rq_len <= 20'd2048;
+                end else begin
+                    rqs <= RQ_ROWS;
+                end
+            end else begin
+                case (rqs)
+                    RQ_LUT: if (rq_fire) rqs <= RQ_ROWS;
+                    RQ_ROWS: if (!rq_valid || rq_fire) begin
+                        if (rq_row == M) begin
+                            rqs <= RQ_DONE;
+                        end else if (rq_row < rows_done + 12'd2) begin
+                            rq_valid <= 1'b1;
+                            rq_addr  <= rq_px;
+                            rq_len   <= {8'd0, N};
+                            rq_px    <= rq_px + cfg_x_stride;
+                            rq_row   <= rq_row + 12'd1;
+                        end
+                    end
+                    RQ_DONE: if (!busy) rqs <= RQ_IDLE;
+                    default: ;
+                endcase
+            end
+        end
+    end
+
+    // ------------------------------------------------------------------
+    // loader: LUT words, then row words into a 2-slot buffer; row max
+    // ------------------------------------------------------------------
+    reg [ 8:0] ll_i;
+    reg        lut_ready;
+    reg [ 9:0] ld_i;
+    reg [11:0] ld_row;
+    reg signed [7:0] lmax;
+    reg signed [7:0] rmax [0:1];
+
+    // E: 2 copies (OUT lanes), S: 4 copies (SUM lanes)
+    (* ram_style = "distributed" *) reg [31:0] lut_e0 [0:255];
+    (* ram_style = "distributed" *) reg [31:0] lut_e1 [0:255];
+    (* ram_style = "distributed" *) reg [31:0] lut_s0 [0:255];
+    (* ram_style = "distributed" *) reg [31:0] lut_s1 [0:255];
+    (* ram_style = "distributed" *) reg [31:0] lut_s2 [0:255];
+    (* ram_style = "distributed" *) reg [31:0] lut_s3 [0:255];
+    wire lut_we = rd_valid && rd_tag == TAG_R && !lut_ready && busy;
+    always @(posedge clk) begin
+        if (lut_we) begin
+            if (!ll_i[8]) begin
+                lut_e0[ll_i[7:0]] <= rd_data; lut_e1[ll_i[7:0]] <= rd_data;
+            end else begin
+                lut_s0[ll_i[7:0]] <= rd_data; lut_s1[ll_i[7:0]] <= rd_data;
+                lut_s2[ll_i[7:0]] <= rd_data; lut_s3[ll_i[7:0]] <= rd_data;
+            end
+        end
+    end
+
+    reg        buf_we;
+    reg [ 9:0] buf_wa;
+    reg [31:0] buf_wd;
+    wire [31:0] buf_rd;
+    reg  [ 9:0] buf_ra;
+    npu_sdp_ram #(.DEPTH(1024), .AW(10)) u_buf (
+        .clk(clk), .we({4{buf_we}}), .waddr(buf_wa), .wdata(buf_wd), .raddr(buf_ra), .rdata(buf_rd));
+
+    // max of the valid bytes of an incoming row word
+    wire        ld_last = (ld_i == NW - 10'd1);
+    wire [ 3:0] ld_msk  = ld_last ? tmask : 4'hF;
+    wire signed [7:0] lb0 = rd_data[ 7: 0];
+    wire signed [7:0] lb1 = ld_msk[1] ? rd_data[15: 8] : 8'sh80;
+    wire signed [7:0] lb2 = ld_msk[2] ? rd_data[23:16] : 8'sh80;
+    wire signed [7:0] lb3 = ld_msk[3] ? rd_data[31:24] : 8'sh80;
+    wire signed [7:0] lm01 = (lb0 > lb1) ? lb0 : lb1;
+    wire signed [7:0] lm23 = (lb2 > lb3) ? lb2 : lb3;
+    wire signed [7:0] lmw  = (lm01 > lm23) ? lm01 : lm23;
+    wire signed [7:0] lcur = (ld_i == 10'd0 || lmw > lmax) ? lmw : lmax;
+
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            ll_i <= 0; lut_ready <= 1'b0; ld_i <= 0; ld_row <= 0; lmax <= 0;
+            rmax[0] <= 0; rmax[1] <= 0;
+            buf_we <= 1'b0; buf_wa <= 0; buf_wd <= 0;
+        end else begin
+            buf_we <= 1'b0;
+            if (start) begin
+                ll_i <= 0; ld_i <= 0; ld_row <= 0;
+                lut_ready <= cfg_flags[4];
+            end else if (rd_valid && rd_tag == TAG_R && busy) begin
+                if (!lut_ready) begin
+                    ll_i <= ll_i + 9'd1;
+                    if (ll_i == 9'd511) lut_ready <= 1'b1;
+                end else begin
+                    buf_we <= 1'b1;
+                    buf_wa <= {ld_row[0], ld_i[8:0]};
+                    buf_wd <= rd_data;
+                    if (ld_last) begin
+                        ld_i <= 0;
+                        ld_row <= ld_row + 12'd1;
+                        rmax[ld_row[0]] <= lcur;
+                    end else begin
+                        ld_i <= ld_i + 10'd1;
+                        lmax <= lcur;
+                    end
+                end
+            end
+        end
+    end
+
+    // the buffer write lands one cycle after the row counter moves
+    reg [11:0] ld_row_d;
+    reg        lut_ready_d;
+    always @(posedge clk) begin
+        ld_row_d    <= start ? 12'd0 : ld_row;
+        lut_ready_d <= start ? 1'b0 : lut_ready;
+    end
+
+    // ------------------------------------------------------------------
+    // compute control
+    // ------------------------------------------------------------------
+    localparam C_IDLE = 3'd0, C_WAIT = 3'd1, C_SUM = 3'd2, C_SDRAIN = 3'd3,
+               C_RSW = 3'd4, C_RECIP = 3'd5, C_OUT = 3'd6;
+    reg [ 2:0] cst;
+    reg        cs_fin;
+    reg [11:0] cs_row;
+    reg [31:0] cs_rowaddr;
+    reg [ 9:0] cs_w;          // SUM word index
+    reg [10:0] cs_p;          // OUT pair index
+    reg signed [7:0] mx_r;
+    reg [31:0] acc;           // row sum
+    reg [ 3:0] seg_inflight;
+
+    // SUM pipeline valid flags
+    reg        su1_v, su2_v, su3_v, su4_v;
+    // OUT pipeline valid flags (o1..o9)
+    reg [ 9:1] ov;
+    wire out_pipe_busy = |ov;
+
+    // recip state
+    reg [ 1:0] r_step;        // 0: x0, 1: t, 2: v
+    reg [ 1:0] r_it;
+    reg [ 2:0] r_wait;
+    reg        r_issue;       // multiplier operands valid this cycle
+    reg        r_started;
+    reg [31:0] r_hs, r_x, r_u;
+    reg [31:0] scale;
+    reg [ 5:0] sh;
+    reg [31:0] r_a, r_b;      // operands for the shared multiplier
+
+    wire row_ready   = (ld_row_d > cs_row) && lut_ready_d;
+    wire sum_issue   = (cst == C_SUM);
+    wire sum_last    = (cs_w == NW - 10'd1);
+    wire o_seg_start = (cs_p[1:0] == 2'd0);
+    wire out_issue   = (cst == C_OUT) &&
+                       (!o_seg_start || ({1'b0, seg_inflight} < {1'b0, seg_space}));
+    wire out_last    = (cs_p == NP - 11'd1);
+    wire rs_push     = (cst == C_RSW) && ({1'b0, seg_inflight} < {1'b0, seg_space});
+
+    // shared multiplier result (registered SRDHM), see below
+    reg  [31:0] q0;
+
+    function [4:0] clz32; input [31:0] v; integer j; reg found;
+        begin
+            clz32 = 5'd31; found = 1'b0;
+            for (j = 31; j >= 0; j = j - 1)
+                if (!found && v[j]) begin clz32 = 31 - j; found = 1'b1; end
+        end
+    endfunction
+    // gemmlowp SaturatingRoundingMultiplyByPOT<E> for E = 1, 2
+    function [31:0] sat_shl; input [31:0] v; input [1:0] e;
+        reg signed [31:0] thr;
+        begin
+            thr = (32'sd1 <<< (31 - e)) - 32'sd1;
+            if ($signed(v) > thr)       sat_shl = 32'h7FFFFFFF;
+            else if ($signed(v) < -thr) sat_shl = 32'h80000000;
+            else                        sat_shl = v << e;
+        end
+    endfunction
+
+    reg [4:0] r_clz;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            cst <= C_IDLE; cs_fin <= 1'b0; cs_row <= 0; cs_rowaddr <= 0; cs_w <= 0; cs_p <= 0;
+            mx_r <= 0; rows_done <= 0;
+            r_step <= 0; r_it <= 0; r_wait <= 0; r_issue <= 1'b0; r_started <= 1'b0;
+            r_hs <= 0; r_x <= 0; r_u <= 0; scale <= 0; sh <= 0; r_a <= 0; r_b <= 0; r_clz <= 0;
+        end else begin
+            r_issue <= 1'b0;
+            if (start) begin
+                cst <= (cfg_m[11:0] == 12'd0) ? C_IDLE : C_WAIT;
+                cs_fin <= (cfg_m[11:0] == 12'd0);
+                cs_row <= 0; rows_done <= 0; cs_rowaddr <= cfg_y_addr;
+            end else begin
+                case (cst)
+                    C_WAIT: if (row_ready) begin
+                        mx_r <= rmax[cs_row[0]];
+                        cs_w <= 0;
+                        cst  <= C_SUM;
+                    end
+                    C_SUM: begin
+                        cs_w <= cs_w + 10'd1;
+                        if (sum_last) cst <= C_SDRAIN;
+                    end
+                    C_SDRAIN: if (!su1_v && !su2_v && !su3_v && !su4_v) begin
+                        if (rowsum) cst <= C_RSW;
+                        else if (!out_pipe_busy) begin
+                            cst <= C_RECIP;
+                            r_started <= 1'b0;
+                            r_clz <= clz32(acc);
+                        end
+                    end
+                    C_RSW: if (rs_push) begin
+                        rows_done  <= rows_done + 12'd1;
+                        cs_row     <= cs_row + 12'd1;
+                        cs_rowaddr <= cs_rowaddr + cfg_y_stride;
+                        if (cs_row == M - 12'd1) begin cs_fin <= 1'b1; cst <= C_IDLE; end
+                        else cst <= C_WAIT;
+                    end
+                    C_RECIP: begin
+                        if (!r_started) begin
+                            // half_denominator = (sum << clz) >> 1 ; issue SRDHM(hs, -32/17)
+                            r_started <= 1'b1;
+                            r_hs   <= (acc << r_clz) >> 1;
+                            sh     <= 6'd35 - {1'b0, r_clz};
+                            r_a    <= (acc << r_clz) >> 1;
+                            r_b    <= 32'hC3C3C3C4;      // -1010580540
+                            r_issue <= 1'b1;
+                            r_step <= 2'd0; r_it <= 0; r_wait <= 3'd5;
+                        end else if (r_wait != 3'd0) begin
+                            r_wait <= r_wait - 3'd1;
+                        end else begin
+                            case (r_step)
+                                2'd0: begin   // x = 48/17 + hs * (-32/17)
+                                    r_x <= 32'd1515870810 + q0;
+                                    r_a <= r_hs; r_b <= 32'd1515870810 + q0;
+                                    r_issue <= 1'b1; r_wait <= 3'd5; r_step <= 2'd1;
+                                end
+                                2'd1: begin   // u = 1 - hs * x
+                                    r_u <= 32'h20000000 - q0;
+                                    r_a <= r_x; r_b <= 32'h20000000 - q0;
+                                    r_issue <= 1'b1; r_wait <= 3'd5; r_step <= 2'd2;
+                                end
+                                default: begin   // x += Rescale<2>(x * u)
+                                    r_x <= r_x + sat_shl(q0, 2'd2);
+                                    if (r_it == 2'd2) begin
+                                        scale <= sat_shl(r_x + sat_shl(q0, 2'd2), 2'd1);
+                                        cs_p  <= 0;
+                                        cst   <= C_OUT;
+                                    end else begin
+                                        r_it <= r_it + 2'd1;
+                                        r_a <= r_hs; r_b <= r_x + sat_shl(q0, 2'd2);
+                                        r_issue <= 1'b1; r_wait <= 3'd5; r_step <= 2'd1;
+                                    end
+                                end
+                            endcase
+                        end
+                    end
+                    C_OUT: if (out_issue) begin
+                        cs_p <= cs_p + 11'd1;
+                        if (out_last) begin
+                            rows_done  <= rows_done + 12'd1;
+                            cs_row     <= cs_row + 12'd1;
+                            cs_rowaddr <= cs_rowaddr + cfg_y_stride;
+                            if (cs_row == M - 12'd1) begin cs_fin <= 1'b1; cst <= C_IDLE; end
+                            else cst <= C_WAIT;
+                        end
+                    end
+                    default: ;
+                endcase
+            end
+        end
+    end
+
+    always @(*) begin
+        if (cst == C_OUT) buf_ra = {cs_row[0], cs_p[9:1]};
+        else              buf_ra = {cs_row[0], cs_w[8:0]};
+    end
+
+    // ------------------------------------------------------------------
+    // SUM pipeline: word -> 4 indices -> 4 S values -> adder tree -> acc
+    // ------------------------------------------------------------------
+    reg [ 3:0] su1_m;
+    reg [ 7:0] su2_i0, su2_i1, su2_i2, su2_i3;
+    reg [ 3:0] su2_m;
+    reg [31:0] su3_s0, su3_s1, su3_s2, su3_s3;
+    reg [31:0] su4_a, su4_b;
+    always @(posedge clk) begin
+        su1_v <= sum_issue && !start;
+        su1_m <= sum_last ? tmask : 4'hF;
+
+        su2_v  <= su1_v; su2_m <= su1_m;
+        su2_i0 <= rowsum ? byte_of(buf_rd, 2'd0) : mx_r - byte_of(buf_rd, 2'd0);
+        su2_i1 <= rowsum ? byte_of(buf_rd, 2'd1) : mx_r - byte_of(buf_rd, 2'd1);
+        su2_i2 <= rowsum ? byte_of(buf_rd, 2'd2) : mx_r - byte_of(buf_rd, 2'd2);
+        su2_i3 <= rowsum ? byte_of(buf_rd, 2'd3) : mx_r - byte_of(buf_rd, 2'd3);
+
+        su3_v  <= su2_v;
+        su3_s0 <= su2_m[0] ? lut_s0[su2_i0] : 32'd0;
+        su3_s1 <= su2_m[1] ? lut_s1[su2_i1] : 32'd0;
+        su3_s2 <= su2_m[2] ? lut_s2[su2_i2] : 32'd0;
+        su3_s3 <= su2_m[3] ? lut_s3[su2_i3] : 32'd0;
+
+        su4_v <= su3_v;
+        su4_a <= su3_s0 + su3_s1;
+        su4_b <= su3_s2 + su3_s3;
+
+        if (cst == C_WAIT) acc <= 32'd0;
+        else if (su4_v)    acc <= acc + su4_a + su4_b;
+    end
+
+    // ------------------------------------------------------------------
+    // OUT pipeline (2 lanes). Lane 0's multiplier is shared with RECIP.
+    //   o1 RAM data   o2 d index   o3 operands (E[d], scale)   o4 product
+    //   o5 product    o6 nudged    o7 SRDHM    o8 RDBPOT parts  o9 int8
+    // ------------------------------------------------------------------
+    reg        o1_v2, o1_end, o1_half;   reg [2:0] o1_pos;
+    reg [ 7:0] o2_d0, o2_d1;
+    reg [ 4:0] otag [2:9];               // {v2, end, pos[2:0]}
+    reg signed [31:0] m0_a, m0_b, m1_a, m1_b;
+    reg        m0_ovf, m0_ovf4, m0_ovf5, m0_ovf6;
+    reg signed [63:0] m0_p4, m0_p5, m1_p4, m1_p5;
+    reg signed [63:0] m0_n6, m1_n6;
+    reg [31:0] q1;
+    reg [31:0] o8_r0, o8_r1, o8_rem0, o8_rem1, o8_thr;
+    reg [ 7:0] o9_y0, o9_y1;
+    integer k;
+
+    wire signed [63:0] m0_adj = m0_n6 + (m0_n6[63] ? 64'sh7FFFFFFF : 64'sd0);
+    wire signed [63:0] m1_adj = m1_n6 + (m1_n6[63] ? 64'sh7FFFFFFF : 64'sd0);
+    wire [31:0] mask_sh = (32'd1 << sh[4:0]) - 32'd1;
+    wire signed [31:0] o8_y0 = $signed(o8_r0) + ((o8_rem0 > o8_thr) ? 32'sd1 : 32'sd0) - 32'sd128;
+    wire signed [31:0] o8_y1 = $signed(o8_r1) + ((o8_rem1 > o8_thr) ? 32'sd1 : 32'sd0) - 32'sd128;
+
+    always @(posedge clk) begin
+        ov[1]   <= out_issue && !start;
+        o1_v2   <= (cs_p == NP - 11'd1) ? (N[0] == 1'b0) : 1'b1;
+        o1_end  <= (cs_p[1:0] == 2'd3) || out_last;
+        o1_pos  <= {cs_p[1:0], 1'b0};
+        o1_half <= cs_p[0];
+
+        ov[2]   <= ov[1];
+        otag[2] <= {o1_v2, o1_end, o1_pos};
+        o2_d0   <= mx_r - byte_of(buf_rd, {o1_half, 1'b0});
+        o2_d1   <= mx_r - byte_of(buf_rd, {o1_half, 1'b1});
+
+        // o3: multiplier operands (RECIP borrows lane 0)
+        if (cst == C_RECIP) begin
+            m0_a <= r_a; m0_b <= r_b;
+            m0_ovf <= (r_a == 32'h80000000) && (r_b == 32'h80000000);
+        end else begin
+            m0_a <= lut_e0[o2_d0]; m0_b <= scale;
+            m0_ovf <= 1'b0;
+        end
+        m1_a <= lut_e1[o2_d1]; m1_b <= scale;
+        // o4, o5: product
+        m0_p4 <= m0_a * m0_b;  m1_p4 <= m1_a * m1_b;  m0_ovf4 <= m0_ovf;
+        m0_p5 <= m0_p4;        m1_p5 <= m1_p4;        m0_ovf5 <= m0_ovf4;
+        // o6: nudge
+        m0_n6 <= m0_p5 + (m0_p5[63] ? (64'sd1 - 64'sd1073741824) : 64'sd1073741824);
+        m1_n6 <= m1_p5 + (m1_p5[63] ? (64'sd1 - 64'sd1073741824) : 64'sd1073741824);
+        m0_ovf6 <= m0_ovf5;
+        // o7: SRDHM (truncating division by 2^31)
+        q0 <= m0_ovf6 ? 32'h7FFFFFFF : m0_adj[62:31];
+        q1 <= m1_adj[62:31];
+        // o8: RDBPOT parts (values are >= 0 in OUT)
+        o8_r0 <= q0 >> sh[4:0];   o8_rem0 <= q0 & mask_sh;
+        o8_r1 <= q1 >> sh[4:0];   o8_rem1 <= q1 & mask_sh;
+        o8_thr <= mask_sh >> 1;
+        // o9: round, -128, clamp to 127
+        o9_y0 <= (o8_y0 > 32'sd127) ? 8'd127 : o8_y0[7:0];
+        o9_y1 <= (o8_y1 > 32'sd127) ? 8'd127 : o8_y1[7:0];
+
+        for (k = 3; k <= 9; k = k + 1) begin
+            ov[k]   <= ov[k-1];
+            otag[k] <= otag[k-1];
+        end
+    end
+
+    // segment metadata queue: pushed at segment start
+    reg [31:0] mq_addr [0:7];
+    reg [ 2:0] mq_wp, mq_rp;
+    always @(posedge clk)
+        if (out_issue && o_seg_start) mq_addr[mq_wp] <= cs_rowaddr + {20'd0, cs_p, 1'b0};
+
+    // collector (o9 values, tag aligned with ov[9])
+    reg [63:0] col;
+    wire [4:0]  q_tag = otag[9];
+    wire [2:0]  q_pos = q_tag[2:0];
+    wire        q_end = q_tag[3];
+    wire        q_v2  = q_tag[4];
+    wire [63:0] col_next = (col & ~(64'hFFFF << {q_pos, 3'b000})) |
+                           ({48'd0, (q_v2 ? o9_y1 : 8'd0), o9_y0} << {q_pos, 3'b000});
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            col <= 0; mq_wp <= 0; mq_rp <= 0; seg_inflight <= 0;
+            seg_valid <= 1'b0; seg_addr <= 0; seg_nbytes <= 0; seg_data <= 0;
+        end else begin
+            seg_valid <= 1'b0;
+            seg_inflight <= seg_inflight + (((out_issue && o_seg_start) || rs_push) ? 4'd1 : 4'd0)
+                                         - (seg_valid ? 4'd1 : 4'd0);
+            if (out_issue && o_seg_start) mq_wp <= mq_wp + 3'd1;
+            if (start) begin mq_wp <= 0; mq_rp <= 0; end
+            if (rs_push) begin
+                seg_valid  <= 1'b1;
+                seg_addr   <= cs_rowaddr;
+                seg_nbytes <= 4'd4;
+                seg_data   <= {32'd0, acc};
+            end else if (ov[9]) begin
+                col <= col_next;
+                if (q_end) begin
+                    seg_valid  <= 1'b1;
+                    seg_addr   <= mq_addr[mq_rp];
+                    seg_nbytes <= {1'b0, q_pos} + (q_v2 ? 4'd2 : 4'd1);
+                    seg_data   <= col_next;
+                    mq_rp <= mq_rp + 3'd1;
+                end
+            end
+        end
+    end
+
+    // ------------------------------------------------------------------
+    // op control
+    // ------------------------------------------------------------------
+    reg [3:0] fin_cnt;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            busy <= 1'b0; done <= 1'b0; fin_cnt <= 0;
+            rowsum <= 0; M <= 0; N <= 0; NW <= 0; NP <= 0; tmask <= 0;
+        end else begin
+            done <= 1'b0;
+            if (start) begin
+                busy <= 1'b1; fin_cnt <= 0;
+                rowsum <= cfg_flags[0];
+                M  <= cfg_m[11:0];
+                N  <= cfg_n[11:0];
+                NW <= (cfg_n[11:0] + 12'd3) >> 2;
+                NP <= (cfg_n[11:0] + 12'd1) >> 1;
+                case (cfg_n[1:0])
+                    2'd1: tmask <= 4'b0001;
+                    2'd2: tmask <= 4'b0011;
+                    2'd3: tmask <= 4'b0111;
+                    default: tmask <= 4'b1111;
+                endcase
+            end else if (busy) begin
+                if (cs_fin && !out_pipe_busy && seg_inflight == 0 && !seg_valid && wr_idle &&
+                    rd_idle && rqs == RQ_DONE && !rq_valid) begin
+                    fin_cnt <= fin_cnt + 4'd1;
+                    if (fin_cnt == 4'd3) begin busy <= 1'b0; done <= 1'b1; end
+                end else fin_cnt <= 0;
+            end
+        end
+    end
+endmodule

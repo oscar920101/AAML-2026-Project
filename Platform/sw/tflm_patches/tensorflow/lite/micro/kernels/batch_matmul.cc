@@ -476,6 +476,21 @@ TfLiteStatus BatchMatMulEval(TfLiteContext* context, TfLiteNode* node) {
   bool adj_y = op_context.params->adj_y;
   bool adj_x = op_context.params->adj_x;
 
+  // [AAML final project] int8: run on the NPU straight from the original
+  // operands (the NPU reads RHS transposed itself, no software transpose).
+  if (lhs->type == kTfLiteInt8 && op_data->quantization != nullptr) {
+    const QuantizationOpData& q = *op_data->quantization;
+    if (reference_ops::BatchMatMulInt8Npu(
+            orig_lhs_shape, tflite::micro::GetTensorData<int8_t>(lhs),
+            orig_rhs_shape, tflite::micro::GetTensorData<int8_t>(rhs), adj_x,
+            adj_y, -q.lhs_zero_point, -q.rhs_zero_point, q.output_multiplier,
+            q.output_shift, q.output_zero_point, q.output_activation_min,
+            q.output_activation_max,
+            tflite::micro::GetTensorData<int8_t>(output))) {
+      return kTfLiteOk;
+    }
+  }
+
   // Compress BatchMatMul when third from last RHS dimension is one.
   int32_t rhs_dims_count = orig_rhs_shape.DimensionsCount();
   int32_t lhs_dims_count = orig_lhs_shape.DimensionsCount();

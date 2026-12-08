@@ -1,0 +1,22 @@
+// =============================================================================
+// fast_softmax.h -- bit-exact fast path for TFLM int8 -> int8 SOFTMAX
+//
+// The reference kernel evaluates gemmlowp exp_on_negative_values() twice per
+// element. With int8 input, x - max takes only 256 values, so exp() and its
+// rescaled accumulation term are tabulated once per (beta multiplier, shift,
+// diff_min). Per element we are then left with a table lookup, one 32x32 high
+// multiply and a rounding shift -- the same integer operations as the
+// reference, in the same order, so the result is identical.
+// =============================================================================
+#ifndef PLATFORM_SW_PROJECT_FAST_SOFTMAX_H_
+#define PLATFORM_SW_PROJECT_FAST_SOFTMAX_H_
+
+#include <stdint.h>
+
+#include "tensorflow/lite/kernels/internal/types.h"
+
+// outer rows of 'depth' elements each, int8 in and out
+void fast_softmax_int8(const tflite::SoftmaxParams& params, int outer, int depth,
+                       const int8_t* in, int8_t* out);
+
+#endif  // PLATFORM_SW_PROJECT_FAST_SOFTMAX_H_

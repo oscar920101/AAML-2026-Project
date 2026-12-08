@@ -1,0 +1,320 @@
+// =============================================================================
+// gen_tests.cc -- random GEMM test vectors for tb_npu.v
+//
+// Writes (into the current directory):
+//   mem.hex   initial memory image (byte per entry, "@addr" sparse format)
+//   cfg.hex   per case: 18 NPU registers + y_region_off + y_region_len (32-bit)
+//   exp.hex   expected y regions, concatenated (byte per entry)
+// Memory offsets are relative to MEM_BASE (0x60000000) in the TB.
+// =============================================================================
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+#include <random>
+#include <vector>
+
+#include "../../Platform/sw/project/npu_ref.h"
+#include "fixedpoint/fixedpoint.h"  // gemmlowp (from the TFLM tree, see run.sh)
+
+static const uint32_t MEM_BASE = 0x60000000u;
+static const uint32_t MEM_SIZE = 1u << 22;  // 4 MB
+
+struct Case {
+  int m, k, n;
+  bool trans, bias;
+  uint32_t x_mis, w_mis, y_mis;  // address misalignment
+  int x_pad, w_pad, y_pad;       // stride padding (bytes)
+};
+
+static std::vector<uint8_t> mem(MEM_SIZE, 0);
+static std::vector<bool> used(MEM_SIZE, false);
+static uint32_t brk_off = 0x1000;
+static std::mt19937 rng(12345);
+
+static uint32_t alloc(uint32_t len, uint32_t mis) {
+  uint32_t a = ((brk_off + 63) & ~63u) + mis;
+  brk_off = a + len + 64;
+  if (brk_off > MEM_SIZE) { fprintf(stderr, "out of memory\n"); exit(1); }
+  for (uint32_t i = 0; i < len; ++i) used[a + i] = true;
+  return a;
+}
+
+// ---------------------------------------------------------------------------
+// elementwise cases (op 2)
+// ---------------------------------------------------------------------------
+struct ECase {
+  int mode;           // 0 add, 1 mul, 2 sqd
+  int rows, cols;
+  bool bca, bcb;      // column broadcast
+  int ars, brs;       // row strides (-1 = cols)
+  int ys_pad;
+  uint32_t amis, bmis, ymis;
+};
+
+static int gen_ewise(FILE* fc, FILE* fe, std::uniform_int_distribution<int>& b8) {
+  std::vector<ECase> cs = {
+      {0, 125, 512, false, false, -1, -1, 0, 0, 0, 0},   // residual add
+      {0, 125, 512, false, false, -1,  0, 0, 0, 0, 0},   // [512] broadcast (sub)
+      {1, 125, 512, true,  false,  1, -1, 0, 0, 0, 0},   // [125,1] x [125,512]
+      {2, 125, 512, false, true,  -1,  1, 0, 0, 0, 0},   // sqdiff vs mean
+      {0, 1000, 125, false, false, -1, 0, 0, 0, 0, 0},   // attention mask add
+      {1,   7,  13, false, false, 17, 15, 3, 1, 2, 3},   // odd sizes/alignment
+      {0,   3,   5, true,  true,   0,  0, 0, 3, 1, 1},   // scalar op scalar
+      {2, 125,   1, false, false,  1,  0, 0, 0, 0, 0},   // [125,1] op scalar
+  };
+  for (size_t ci = 0; ci < cs.size(); ++ci) {
+    const ECase& c = cs[ci];
+    const int ars = c.ars < 0 ? c.cols : c.ars, brs = c.brs < 0 ? c.cols : c.brs;
+    const int ys = c.cols + c.ys_pad;
+    const uint32_t alen = (c.rows - 1) * ars + (c.bca ? 1 : c.cols);
+    const uint32_t blen = (c.rows - 1) * brs + (c.bcb ? 1 : c.cols);
+    const uint32_t a = alloc(alen, c.amis), b = alloc(blen, c.bmis);
+    const uint32_t ylen = (c.rows - 1) * ys + c.cols;
+    const uint32_t yg = alloc(ylen + 16, c.ymis), y = yg + 8;
+    const uint32_t lut = alloc(2048, 0);
+    for (uint32_t i = 0; i < alen; ++i) mem[a + i] = (uint8_t)b8(rng);
+    for (uint32_t i = 0; i < blen; ++i) mem[b + i] = (uint8_t)b8(rng);
+    for (uint32_t i = 0; i < ylen + 16; ++i) mem[yg + i] = 0x5A;
+    int32_t LA[256], LB[256];
+    const int32_t range = c.mode == 1 ? 255 : (c.mode == 2 ? 60000 : (1 << 22));
+    std::uniform_int_distribution<int32_t> ld(-range, range);
+    for (int i = 0; i < 256; ++i) {
+      LA[i] = ld(rng); LB[i] = ld(rng);
+      for (int j = 0; j < 4; ++j) {
+        mem[lut + 4 * i + j] = (uint8_t)(LA[i] >> (8 * j));
+        mem[lut + 1024 + 4 * i + j] = (uint8_t)(LB[i] >> (8 * j));
+      }
+    }
+    const int32_t mult = std::uniform_int_distribution<int32_t>(1 << 30, 0x7FFFFFFF)(rng);
+    const int32_t shift = c.mode == 1 ? std::uniform_int_distribution<int>(-10, 0)(rng)
+                                      : std::uniform_int_distribution<int>(-28, -16)(rng);
+    const int32_t zp = std::uniform_int_distribution<int>(-128, 127)(rng);
+    const int32_t lo = -128, hi = 127;
+    std::vector<uint8_t> yr(mem.begin() + yg, mem.begin() + yg + ylen + 16);
+    for (int r = 0; r < c.rows; ++r)
+      for (int k = 0; k < c.cols; ++k) {
+        const uint8_t av = mem[a + r * ars + (c.bca ? 0 : k)];
+        const uint8_t bv = mem[b + r * brs + (c.bcb ? 0 : k)];
+        int32_t v;
+        if (c.mode == 0) v = (int32_t)((uint32_t)LA[av] + (uint32_t)LB[bv]);
+        else if (c.mode == 1) v = LA[av] * LB[bv];
+        else { int32_t d = LA[av] + LB[bv]; v = (int32_t)((uint32_t)d * (uint32_t)d); }
+        int32_t o = npu_mbqm(v, mult, shift) + zp;
+        o = o < lo ? lo : (o > hi ? hi : o);
+        yr[8 + r * ys + k] = (uint8_t)o;
+      }
+    const uint32_t flags = (c.bca ? 1u : 0u) | (c.bcb ? 2u : 0u) | ((uint32_t)c.mode << 2);
+    uint32_t regs[18] = {MEM_BASE + a, (uint32_t)ars, MEM_BASE + b, (uint32_t)brs,
+                         MEM_BASE + y, (uint32_t)ys, MEM_BASE + lut, flags,
+                         (uint32_t)c.rows, 0, (uint32_t)c.cols, 0, 0,
+                         (uint32_t)mult, (uint32_t)shift, (uint32_t)zp, (uint32_t)lo, (uint32_t)hi};
+    for (int i = 0; i < 18; ++i) fprintf(fc, "%08x\n", regs[i]);
+    fprintf(fc, "%08x\n%08x\n%08x\n", yg, ylen + 16, 2u);
+    for (uint8_t v : yr) fprintf(fe, "%02x\n", v);
+    printf("ewise case %zu: mode=%d rows=%d cols=%d\n", ci, c.mode, c.rows, c.cols);
+  }
+  return (int)cs.size();
+}
+
+// ---------------------------------------------------------------------------
+// row-op cases (op 3): SOFTMAX (reference = fast_softmax.cc algorithm, which
+// is bit-exact with TFLM) and ROWSUM
+// ---------------------------------------------------------------------------
+struct RCase {
+  bool rowsum;
+  int rows, cols, xpad, ypad;
+  uint32_t xmis, ymis;
+  int lshift;        // softmax input_left_shift
+  bool flat_row;     // make row 0 constant (largest possible sum)
+};
+
+static int32_t get_reciprocal(int32_t x, int x_integer_digits, int* num_bits_over_unit) {
+  const int headroom_plus_one = __builtin_clz((uint32_t)x);
+  *num_bits_over_unit = x_integer_digits - headroom_plus_one;
+  const int32_t shifted_sum_minus_one =
+      (int32_t)(((uint32_t)x << headroom_plus_one) - ((uint32_t)1 << 31));
+  return gemmlowp::one_over_one_plus_x_for_x_in_0_1(
+             gemmlowp::FixedPoint<int32_t, 0>::FromRaw(shifted_sum_minus_one))
+      .raw();
+}
+
+static int gen_rowop(FILE* fc, FILE* fe, std::uniform_int_distribution<int>& b8) {
+  std::vector<RCase> cs = {
+      {false, 1000, 125, 0, 0, 0, 0, 20, false},  // BERT attention softmax
+      {false,    7,  13, 4, 6, 3, 1, 23, false},  // odd sizes / alignment
+      {false,    3,   1, 0, 0, 0, 2, 18, false},  // single column
+      {false,    4, 511, 0, 0, 1, 0, 22, true},   // largest row (sh = 31)
+      {false,    6, 300, 5, 3, 2, 3, 16, false},
+      {true,   125, 512, 0, 0, 0, 0, 0, false},   // MEAN row sums
+      {true,     9, 2048, 7, 4, 1, 0, 0, false},  // max cols, padded
+      {true,     5,   3, 2, 8, 3, 2, 0, false},
+  };
+  using FixedPointScaledDiff = gemmlowp::FixedPoint<int32_t, 5>;
+  for (size_t ci = 0; ci < cs.size(); ++ci) {
+    const RCase& c = cs[ci];
+    const int xs = c.cols + c.xpad;
+    const int ys = c.rowsum ? 4 + c.ypad : c.cols + c.ypad;
+    const uint32_t xlen = (c.rows - 1) * xs + c.cols;
+    const uint32_t x = alloc(xlen, c.xmis);
+    const uint32_t ylen = (c.rows - 1) * ys + (c.rowsum ? 4 : c.cols);
+    const uint32_t yg = alloc(ylen + 16, c.ymis), y = yg + 8;
+    const uint32_t lut = alloc(2048, 0);
+    // softmax inputs cluster near the max (like attention scores)
+    std::uniform_int_distribution<int> near(60, 127);
+    for (uint32_t i = 0; i < xlen; ++i)
+      mem[x + i] = (uint8_t)(c.rowsum || (i % 3) ? b8(rng) : near(rng));
+    if (c.flat_row)
+      for (int k = 0; k < c.cols; ++k) mem[x + k] = 0x11;
+    for (uint32_t i = 0; i < ylen + 16; ++i) mem[yg + i] = 0x3C;
+
+    int32_t E[256], S[256];
+    const int32_t mult = std::uniform_int_distribution<int32_t>(1 << 30, 0x7FFFFFFF)(rng);
+    const int32_t diff_min = -(int32_t)(31.0 * (double)(1ll << 26) / (double)(1ll << c.lshift));
+    for (int d = 0; d < 256; ++d) {
+      if (c.rowsum) {
+        E[d] = (int32_t)rng();
+        S[d] = (ci == 7) ? (int32_t)rng() : (int32_t)(int8_t)d;
+        continue;
+      }
+      if (-d < diff_min) { E[d] = S[d] = 0; continue; }
+      const int32_t rescaled = npu_mbqm(-d * (1 << c.lshift), mult, 0);
+      const auto e = gemmlowp::exp_on_negative_values(FixedPointScaledDiff::FromRaw(rescaled));
+      E[d] = e.raw();
+      S[d] = gemmlowp::Rescale<12>(e).raw();
+    }
+    for (int i = 0; i < 256; ++i)
+      for (int j = 0; j < 4; ++j) {
+        mem[lut + 4 * i + j] = (uint8_t)(E[i] >> (8 * j));
+        mem[lut + 1024 + 4 * i + j] = (uint8_t)(S[i] >> (8 * j));
+      }
+
+    std::vector<uint8_t> yr(mem.begin() + yg, mem.begin() + yg + ylen + 16);
+    for (int r = 0; r < c.rows; ++r) {
+      const uint8_t* in = &mem[x + r * xs];
+      if (c.rowsum) {
+        uint32_t s = 0;
+        for (int k = 0; k < c.cols; ++k) s += (uint32_t)S[in[k]];
+        for (int j = 0; j < 4; ++j) yr[8 + r * ys + j] = (uint8_t)(s >> (8 * j));
+        continue;
+      }
+      int mx = -128;
+      for (int k = 0; k < c.cols; ++k) mx = (int8_t)in[k] > mx ? (int8_t)in[k] : mx;
+      int32_t sum = 0;
+      for (int k = 0; k < c.cols; ++k) sum += S[(mx - (int8_t)in[k]) & 255];
+      int nbits;
+      const int32_t scale = get_reciprocal(sum, 12, &nbits);
+      const int sh = nbits + 31 - 8;
+      if (sh > 31) { fprintf(stderr, "softmax case %zu: sh=%d too large\n", ci, sh); exit(1); }
+      for (int k = 0; k < c.cols; ++k) {
+        const int d = (mx - (int8_t)in[k]) & 255;
+        const uint64_t ab = (uint64_t)(uint32_t)scale * (uint32_t)E[d];
+        const int32_t q = (int32_t)((ab + (1u << 30)) >> 31);
+        const int32_t mask = (int32_t)((1ll << sh) - 1);
+        int32_t v = (q >> sh) + ((q & mask) > (mask >> 1) ? 1 : 0) - 128;
+        yr[8 + r * ys + k] = (uint8_t)(v > 127 ? 127 : v);
+      }
+    }
+    const uint32_t flags = c.rowsum ? 1u : 0u;
+    uint32_t regs[18] = {MEM_BASE + x, (uint32_t)xs, 0, 0, MEM_BASE + y, (uint32_t)ys,
+                         MEM_BASE + lut, flags, (uint32_t)c.rows, 0, (uint32_t)c.cols,
+                         0, 0, 0, 0, 0, 0, 0};
+    for (int i = 0; i < 18; ++i) fprintf(fc, "%08x\n", regs[i]);
+    fprintf(fc, "%08x\n%08x\n%08x\n", yg, ylen + 16, 3u);
+    for (uint8_t v : yr) fprintf(fe, "%02x\n", v);
+    printf("rowop case %zu: %s rows=%d cols=%d\n", ci, c.rowsum ? "rowsum" : "softmax", c.rows,
+           c.cols);
+  }
+  return (int)cs.size();
+}
+
+int main() {
+  std::vector<Case> cases = {
+      // m    k     n   trans  bias  xmis wmis ymis xpad wpad ypad
+      {125, 512,  64, false, true,  0, 0, 0, 0, 0, 0},   // FC-like
+      { 37,  50,  13, false, false, 1, 3, 2, 3, 1, 5},   // odd everything
+      {125, 125,  64, true,  false, 0, 0, 0, 0, 0, 0},   // attn x V (trans)
+      {125,  64, 125, false, false, 0, 0, 0, 0, 0, 0},   // Q x K^T
+      {  1, 512,   2, false, true,  0, 0, 0, 0, 0, 0},   // classifier
+      { 30, 100,  40, false, true,  2, 1, 3, 2, 3, 1},   // several groups
+      { 60,  33,  21, true,  true,  3, 2, 1, 1, 2, 3},   // trans, odd
+      {125, 2048, 16, false, true,  0, 0, 0, 0, 0, 0},   // K = 2048 (full W region)
+  };
+  FILE* fc = fopen("cfg.hex", "w");
+  FILE* fe = fopen("exp.hex", "w");
+  std::uniform_int_distribution<int> b8(-128, 127);
+  uint32_t exp_total = 0;
+  for (size_t ci = 0; ci < cases.size(); ++ci) {
+    const Case& c = cases[ci];
+    const uint32_t xs = c.k + c.x_pad;
+    const uint32_t ws = (c.trans ? c.n : c.k) + c.w_pad;
+    const uint32_t ys = c.n + c.y_pad;
+    const uint32_t x = alloc((c.m - 1) * xs + c.k, c.x_mis);
+    const uint32_t w = c.trans ? alloc((c.k - 1) * ws + c.n, c.w_mis)
+                               : alloc((c.n - 1) * ws + c.k, c.w_mis);
+    const uint32_t y_len = (c.m - 1) * ys + c.n;
+    // pad the y region with guard bytes on both sides
+    const uint32_t yg = alloc(y_len + 16, c.y_mis);
+    const uint32_t y = yg + 8;
+    const uint32_t b = alloc(4 * c.n, 0);
+    for (uint32_t i = 0; i < (c.m - 1) * xs + c.k; ++i) mem[x + i] = (uint8_t)b8(rng);
+    const uint32_t wl = c.trans ? (c.k - 1) * ws + c.n : (c.n - 1) * ws + c.k;
+    for (uint32_t i = 0; i < wl; ++i) mem[w + i] = (uint8_t)b8(rng);
+    for (uint32_t i = 0; i < y_len + 16; ++i) mem[yg + i] = 0xA5;
+    std::uniform_int_distribution<int32_t> bd(-40000, 40000);
+    for (int n = 0; n < c.n; ++n) {
+      int32_t v = bd(rng);
+      for (int j = 0; j < 4; ++j) mem[b + 4 * n + j] = (uint8_t)(v >> (8 * j));
+    }
+    const int32_t xo = std::uniform_int_distribution<int>(-127, 128)(rng);
+    const int32_t wo = (ci % 2) ? std::uniform_int_distribution<int>(-127, 128)(rng) : 0;
+    const int32_t mult = std::uniform_int_distribution<int32_t>(1 << 30, 0x7FFFFFFF)(rng);
+    const int32_t shift = std::uniform_int_distribution<int>(-14, 1)(rng);
+    const int32_t zp = std::uniform_int_distribution<int>(-128, 127)(rng);
+    const int32_t lo = (ci == 3) ? 0 : -128, hi = 127;
+
+    // reference result into a copy of the y region
+    std::vector<uint8_t> yr(mem.begin() + yg, mem.begin() + yg + y_len + 16);
+    for (int t = 0; t < c.m; ++t)
+      for (int n = 0; n < c.n; ++n) {
+        int32_t acc = 0;
+        for (int k = 0; k < c.k; ++k) {
+          int32_t xv = (int8_t)mem[x + t * xs + k];
+          int32_t wv = c.trans ? (int8_t)mem[w + k * ws + n] : (int8_t)mem[w + n * ws + k];
+          acc += (xv + xo) * (wv + wo);
+        }
+        if (c.bias) {
+          int32_t bv = 0;
+          for (int j = 0; j < 4; ++j) bv |= (int32_t)mem[b + 4 * n + j] << (8 * j);
+          acc += bv;
+        }
+        int32_t v = npu_mbqm(acc, mult, shift) + zp;
+        v = v < lo ? lo : (v > hi ? hi : v);
+        yr[8 + t * ys + n] = (uint8_t)v;
+      }
+    uint32_t regs[18] = {MEM_BASE + x, xs, MEM_BASE + w, ws, MEM_BASE + y, ys,
+                         MEM_BASE + b, (c.bias ? 1u : 0u) | (c.trans ? 2u : 0u),
+                         (uint32_t)c.m, (uint32_t)c.k, (uint32_t)c.n,
+                         (uint32_t)xo, (uint32_t)wo, (uint32_t)mult, (uint32_t)shift,
+                         (uint32_t)zp, (uint32_t)lo, (uint32_t)hi};
+    for (int i = 0; i < 18; ++i) fprintf(fc, "%08x\n", regs[i]);
+    fprintf(fc, "%08x\n%08x\n%08x\n", yg, y_len + 16, 1u);
+    for (uint8_t v : yr) fprintf(fe, "%02x\n", v);
+    exp_total += y_len + 16;
+    printf("case %zu: m=%d k=%d n=%d trans=%d bias=%d xo=%d wo=%d shift=%d\n", ci, c.m, c.k,
+           c.n, c.trans, c.bias, xo, wo, shift);
+  }
+  int nc = (int)cases.size();
+  nc += gen_ewise(fc, fe, b8);
+  nc += gen_rowop(fc, fe, b8);
+  fclose(fc);
+  fclose(fe);
+  FILE* fm = fopen("mem.hex", "w");
+  for (uint32_t i = 0; i < brk_off && i < MEM_SIZE; ++i)
+    if (used[i]) {
+      fprintf(fm, "@%x %02x\n", i, mem[i]);
+    }
+  fclose(fm);
+  printf("ncases=%d mem_used=%u\n", nc, brk_off);
+  return 0;
+}

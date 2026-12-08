@@ -1,0 +1,16 @@
+#!/bin/bash
+# Build test vectors and run the NPU RTL testbench with Vivado xsim.
+#   tools/hw_sim/run.sh [STALL=0|1]
+# Needs Vivado on PATH (source <Vivado>/settings64.sh) and the TFLM tree
+# (Platform/build/sw/src, created by "make sw_build") for the gemmlowp headers.
+set -e
+cd "$(dirname "$0")"
+mkdir -p build
+cd build
+g++ -O2 -std=c++17 -I ../../../Platform/build/sw/src/third_party/gemmlowp -o gen_tests ../gen_tests.cc
+./gen_tests
+S=../../../Platform/hw/srcs
+xvlog -nolog ../tb_npu.v $S/NPU.v $S/npu_gemm.v $S/npu_axi_rd.v $S/npu_axi_wr.v \
+      $S/npu_requant.v $S/npu_ram.v $S/npu_ewise.v $S/npu_rowop.v
+xelab -nolog -O3 -generic_top "STALL=${1:-1}" tb_npu -s tb_snap
+time xsim -nolog tb_snap -R

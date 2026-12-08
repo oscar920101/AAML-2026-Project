@@ -1,0 +1,161 @@
+// =============================================================================
+// npu.h -- driver for the BERT NPU (see Platform/hw/srcs/NPU.v)
+//
+// CUSTOM-0 command set
+//   funct3 0  REGW   reg[funct7] = rs1, reg[funct7+1] = rs2      (1 cycle)
+//   funct3 1  START  launch operation funct7 (non-blocking)
+//   funct3 2  WAIT   block until idle; returns busy cycles of last op
+//   funct3 3  REGR   return status word (bit0 = busy)
+//
+// GEMM (op 1), int8 x int8 -> int8 with TFLM-exact requantization:
+//   for t < M, n < N:
+//     acc = sum_{k<K} (X[t*xs + k] + x_off) * (W(n,k) + w_off)   (+ bias[n])
+//     W(n,k) = w_trans ? w[k*ws + n] : w[n*ws + k]
+//     Y[t*ys + n] = clamp(MBQM(acc, mult, shift) + zp, act_min, act_max)
+//   limits: 1 <= M <= 125, 25 <= K <= 2048, 1 <= N <= 4096
+//   w_trans additionally needs ceil(N/8) * ceil(K/4) <= 1024
+// =============================================================================
+#ifndef PLATFORM_SW_PROJECT_NPU_H_
+#define PLATFORM_SW_PROJECT_NPU_H_
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "cfu.h"
+
+// ---- register map (numeric literals: they are pasted into .insn) ----
+#define NPU_R_X_ADDR 0
+#define NPU_R_X_STRIDE 1
+#define NPU_R_W_ADDR 2
+#define NPU_R_W_STRIDE 3
+#define NPU_R_Y_ADDR 4
+#define NPU_R_Y_STRIDE 5
+#define NPU_R_B_ADDR 6
+#define NPU_R_FLAGS 7
+#define NPU_R_M 8
+#define NPU_R_K 9
+#define NPU_R_N 10
+#define NPU_R_X_OFF 11
+#define NPU_R_W_OFF 12
+#define NPU_R_MULT 13
+#define NPU_R_SHIFT 14
+#define NPU_R_ZP 15
+#define NPU_R_ACT_MIN 16
+#define NPU_R_ACT_MAX 17
+#define NPU_NUM_REGS 32
+
+#define NPU_F_BIAS 1u
+#define NPU_F_WTRANS 2u
+
+#define NPU_OP_GEMM 1
+#define NPU_OP_EWISE 2
+
+// EWISE (op 2), output [rows][cols] int8:
+//   a = A[r*a_stride + (a_bcast ? 0 : c)], b likewise
+//   ADD: v = LA[a] + LB[b];  MUL: v = LA[a] * LB[b];  SQD: v = (LA[a] + LB[b])^2
+//   Y[r*y_stride + c] = clamp(MBQM(v, mult, shift) + zp, act_min, act_max)
+//   LA = lut[0..255], LB = lut[256..511], indexed by (uint8_t)value.
+//   MUL / SQD need |operand| < 2^17. Limits: rows <= 4095, cols <= 2048.
+// registers: X_ADDR=A, X_STRIDE, W_ADDR=B, W_STRIDE, Y_ADDR, Y_STRIDE,
+//            B_ADDR=lut, FLAGS, M=rows, N=cols, MULT, SHIFT, ZP, ACT_MIN/MAX
+#define NPU_EW_BCAST_A 1u
+#define NPU_EW_BCAST_B 2u
+#define NPU_EW_MODE_ADD (0u << 2)
+#define NPU_EW_MODE_MUL (1u << 2)
+#define NPU_EW_MODE_SQD (2u << 2)
+#define NPU_EW_KEEP_LUT 16u
+#define NPU_EW_MAX_ROWS 4095
+#define NPU_EW_MAX_COLS 2048
+
+#define NPU_OP_ROWOP 3
+
+// ROWOP (op 3), rows r < M (<= 4095) of X[r*xs + c], c < N (1..2048).
+// lut = 512 int32: E = lut[0..255], S = lut[256..511].
+//   SOFTMAX (flags 0): mx = max_c x; d = mx - x; sum = sum_c S[d];
+//     scale, nbits = GetReciprocal(sum, 12); sh = nbits + 23 (needs sum < 2^28)
+//     Y[r*ys + c] = min(RDBPOT(SRDHM(scale, E[d]), sh) - 128, 127)
+//     i.e. TFLM int8 softmax with E = exp table, S = E rescaled to Q12.
+//   ROWSUM (flags 1): int32 Y[r] (at Y + r*ys) = sum_c S[(uint8_t)x]
+// registers: X_ADDR, X_STRIDE, Y_ADDR, Y_STRIDE, B_ADDR=lut, FLAGS, M, N
+#define NPU_RO_SOFTMAX 0u
+#define NPU_RO_ROWSUM 1u
+#define NPU_RO_MAX_ROWS 4095
+#define NPU_RO_MAX_COLS 2048
+#define NPU_RO_SOFTMAX_MAX_COLS 511  // keeps sum < 2^28 when S <= 2^19
+
+#define NPU_GEMM_MAX_M 125
+#define NPU_GEMM_MIN_K 25
+#define NPU_GEMM_MAX_K 2048
+#define NPU_GEMM_MAX_N 4096
+
+// two registers per instruction: reg[idx] = a, reg[idx+1] = b
+#define NPU_REGW(idx, a, b) cfu_raw_op(0, idx, (CfuWord)(a), (CfuWord)(b))
+#define NPU_START(op) cfu_raw_op(1, op, 0, 0)
+#define NPU_WAIT() cfu_raw_op(2, 0, 0, 0)
+#define NPU_STATUS() cfu_raw_op(3, 0, 0, 0)
+
+struct NpuGemm {
+  const int8_t* x; uint32_t x_stride;
+  const int8_t* w; uint32_t w_stride; bool w_trans;
+  bool w_const;  // W never written by the CPU (model weights): skip clean
+  const int32_t* bias;
+  int8_t* y; uint32_t y_stride;
+  int m, k, n;
+  int32_t x_off, w_off;
+  int32_t mult, shift, zp, act_min, act_max;
+};
+
+// true if the shape is supported by the hardware
+bool npu_gemm_supported(int m, int k, int n, bool w_trans);
+// Launch a GEMM and wait for it (handles D-cache maintenance).
+void npu_gemm(const NpuGemm& g);
+
+struct NpuEwise {
+  const int8_t* a; uint32_t a_stride; bool a_bcast; bool a_const;
+  const int8_t* b; uint32_t b_stride; bool b_bcast; bool b_const;
+  int8_t* y; uint32_t y_stride;
+  int rows, cols;
+  uint32_t mode;           // NPU_EW_MODE_*
+  const int32_t* lut;      // 512 entries, already written back to memory
+  int32_t mult, shift, zp, act_min, act_max;
+};
+// Launch an elementwise op and wait for it (handles D-cache maintenance).
+void npu_ewise(const NpuEwise& e);
+
+struct NpuRowop {
+  const int8_t* x; uint32_t x_stride; bool x_const;
+  void* y; uint32_t y_stride;
+  int rows, cols;
+  uint32_t mode;           // NPU_RO_SOFTMAX / NPU_RO_ROWSUM
+  const int32_t* lut;      // 512 entries, already written back to memory
+};
+// Launch a row operation and wait for it (handles D-cache maintenance).
+void npu_rowop(const NpuRowop& r);
+
+// Dirty-line tracking. A kernel that only drives the NPU (no CPU stores to
+// tensor memory) leaves g_npu_node_npu_only set; npu_note_node_done(), called
+// by the interpreter after every node, bumps g_npu_cpu_epoch otherwise. Inputs
+// cleaned or produced by the NPU within the same epoch need no cache clean.
+extern uint32_t g_npu_cpu_epoch;
+extern bool g_npu_node_npu_only;
+void npu_note_node_done();
+
+// Lower-level pieces for operations made of several NPU calls:
+//   npu_prepare_input(p, len)      clean unless known clean
+//   npu_prepare_output(p, len, contiguous) -> returns 'inval_after'
+//   npu_ewise_launch(e)            run one EWISE op, no cache maintenance
+//   npu_finish_output(p, len, inval_after)
+void npu_prepare_input(const void* p, size_t len);
+bool npu_prepare_output(void* p, size_t len, bool contiguous);
+void npu_finish_output(void* p, size_t len, bool inval_after);
+void npu_ewise_launch(const NpuEwise& e);
+
+// D-cache maintenance over [p, p+len)
+void npu_cache_clean(const void* p, size_t len);
+void npu_cache_inval(const void* p, size_t len);
+
+// cycles spent inside NPU ops / cache maintenance (for profiling)
+extern uint64_t g_npu_busy_cycles;
+extern uint64_t g_npu_cache_cycles;
+
+#endif  // PLATFORM_SW_PROJECT_NPU_H_

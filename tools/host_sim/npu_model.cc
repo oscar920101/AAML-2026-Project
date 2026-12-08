@@ -1,0 +1,163 @@
+// =============================================================================
+// npu_model.cc -- functional C model of NPU.v for host simulation.
+// Replaces the CUSTOM-0 instruction (software_cfu_raw) on non-RISC-V builds.
+// Addresses are host pointers here; on the board they are DDR addresses.
+// =============================================================================
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+#include "cfu.h"
+#include "npu.h"
+#include "npu_ref.h"
+#include "tensorflow/lite/kernels/internal/common.h"
+
+namespace {
+
+CfuWord regs[NPU_NUM_REGS + 1];
+uint64_t g_ops = 0;
+
+int32_t R32(int i) { return (int32_t)(uint32_t)regs[i]; }
+
+void run_gemm() {
+  const int8_t* x = (const int8_t*)regs[NPU_R_X_ADDR];
+  const uint32_t xs = (uint32_t)regs[NPU_R_X_STRIDE];
+  const int8_t* w = (const int8_t*)regs[NPU_R_W_ADDR];
+  const uint32_t ws = (uint32_t)regs[NPU_R_W_STRIDE];
+  int8_t* y = (int8_t*)regs[NPU_R_Y_ADDR];
+  const uint32_t ys = (uint32_t)regs[NPU_R_Y_STRIDE];
+  const int32_t* bias = (const int32_t*)regs[NPU_R_B_ADDR];
+  const uint32_t flags = (uint32_t)regs[NPU_R_FLAGS];
+  const int M = R32(NPU_R_M), K = R32(NPU_R_K), N = R32(NPU_R_N);
+  const int32_t xo = R32(NPU_R_X_OFF), wo = R32(NPU_R_W_OFF);
+  const int32_t mult = R32(NPU_R_MULT), shift = R32(NPU_R_SHIFT);
+  const int32_t zp = R32(NPU_R_ZP), lo = R32(NPU_R_ACT_MIN), hi = R32(NPU_R_ACT_MAX);
+  const bool wt = flags & NPU_F_WTRANS;
+  if (!npu_gemm_supported(M, K, N, wt)) {
+    fprintf(stderr, "NPU model: unsupported GEMM M=%d K=%d N=%d wt=%d\n", M, K, N, wt);
+    abort();
+  }
+  for (int t = 0; t < M; ++t) {
+    const int8_t* xr = x + (size_t)t * xs;
+    for (int n = 0; n < N; ++n) {
+      int32_t acc = 0;
+      for (int k = 0; k < K; ++k) {
+        const int32_t wv = wt ? w[(size_t)k * ws + n] : w[(size_t)n * ws + k];
+        acc += (xr[k] + xo) * (wv + wo);
+      }
+      if (flags & NPU_F_BIAS) acc += bias[n];
+      int32_t v = npu_mbqm(acc, mult, shift) + zp;
+      v = v < lo ? lo : (v > hi ? hi : v);
+      y[(size_t)t * ys + n] = (int8_t)v;
+    }
+  }
+  ++g_ops;
+}
+
+void run_ewise() {
+  const int8_t* a = (const int8_t*)regs[NPU_R_X_ADDR];
+  const uint32_t as = (uint32_t)regs[NPU_R_X_STRIDE];
+  const int8_t* b = (const int8_t*)regs[NPU_R_W_ADDR];
+  const uint32_t bs = (uint32_t)regs[NPU_R_W_STRIDE];
+  int8_t* y = (int8_t*)regs[NPU_R_Y_ADDR];
+  const uint32_t ys = (uint32_t)regs[NPU_R_Y_STRIDE];
+  const int32_t* lut = (const int32_t*)regs[NPU_R_B_ADDR];
+  const uint32_t flags = (uint32_t)regs[NPU_R_FLAGS];
+  const int rows = R32(NPU_R_M), cols = R32(NPU_R_N);
+  const int32_t mult = R32(NPU_R_MULT), shift = R32(NPU_R_SHIFT);
+  const int32_t zp = R32(NPU_R_ZP), lo = R32(NPU_R_ACT_MIN), hi = R32(NPU_R_ACT_MAX);
+  const bool bca = flags & NPU_EW_BCAST_A, bcb = flags & NPU_EW_BCAST_B;
+  const uint32_t mode = flags & (3u << 2);
+  if (rows < 1 || rows > NPU_EW_MAX_ROWS || cols < 1 || cols > NPU_EW_MAX_COLS) {
+    fprintf(stderr, "NPU model: unsupported EWISE rows=%d cols=%d\n", rows, cols);
+    abort();
+  }
+  auto s18 = [](int32_t v) {  // the hardware multiplier sees 18-bit operands
+    if (v >= (1 << 17) || v < -(1 << 17)) {
+      fprintf(stderr, "NPU model: EWISE operand %d out of 18-bit range\n", v);
+      abort();
+    }
+    return v;
+  };
+  for (int r = 0; r < rows; ++r)
+    for (int c = 0; c < cols; ++c) {
+      const int32_t A = lut[(uint8_t)a[(size_t)r * as + (bca ? 0 : c)]];
+      const int32_t B = lut[256 + (uint8_t)b[(size_t)r * bs + (bcb ? 0 : c)]];
+      int32_t v;
+      if (mode == NPU_EW_MODE_ADD) {
+        v = (int32_t)((uint32_t)A + (uint32_t)B);
+      } else if (mode == NPU_EW_MODE_MUL) {
+        v = s18(A) * s18(B);
+      } else {
+        const int32_t d = s18((int32_t)((uint32_t)A + (uint32_t)B));
+        v = (int32_t)((uint32_t)d * (uint32_t)d);
+      }
+      int32_t o = npu_mbqm(v, mult, shift) + zp;
+      o = o < lo ? lo : (o > hi ? hi : o);
+      y[(size_t)r * ys + c] = (int8_t)o;
+    }
+  ++g_ops;
+}
+
+void run_rowop() {
+  const int8_t* x = (const int8_t*)regs[NPU_R_X_ADDR];
+  const uint32_t xs = (uint32_t)regs[NPU_R_X_STRIDE];
+  uint8_t* y = (uint8_t*)regs[NPU_R_Y_ADDR];
+  const uint32_t ys = (uint32_t)regs[NPU_R_Y_STRIDE];
+  const int32_t* lut = (const int32_t*)regs[NPU_R_B_ADDR];
+  const uint32_t flags = (uint32_t)regs[NPU_R_FLAGS];
+  const int rows = R32(NPU_R_M), cols = R32(NPU_R_N);
+  if (rows < 1 || rows > NPU_RO_MAX_ROWS || cols < 1 || cols > NPU_RO_MAX_COLS) {
+    fprintf(stderr, "NPU model: unsupported ROWOP rows=%d cols=%d\n", rows, cols);
+    abort();
+  }
+  const int32_t* E = lut;
+  const int32_t* S = lut + 256;
+  for (int r = 0; r < rows; ++r) {
+    const int8_t* in = x + (size_t)r * xs;
+    if (flags & NPU_RO_ROWSUM) {
+      uint32_t s = 0;
+      for (int c = 0; c < cols; ++c) s += (uint32_t)S[(uint8_t)in[c]];
+      for (int j = 0; j < 4; ++j) y[(size_t)r * ys + j] = (uint8_t)(s >> (8 * j));
+      continue;
+    }
+    int mx = -128;
+    for (int c = 0; c < cols; ++c) mx = in[c] > mx ? in[c] : mx;
+    uint32_t sum = 0;
+    for (int c = 0; c < cols; ++c) sum += (uint32_t)S[mx - in[c]];
+    int nbits;
+    const int32_t scale = tflite::GetReciprocal((int32_t)sum, 12, &nbits);
+    const int sh = nbits + 23;
+    if ((int32_t)sum <= 0 || sh > 31) {
+      fprintf(stderr, "NPU model: ROWOP softmax sum %u out of range\n", sum);
+      abort();
+    }
+    for (int c = 0; c < cols; ++c) {
+      const int32_t q = npu_mbqm(E[mx - in[c]], scale, 0);  // SRDHM
+      int32_t v = gemmlowp::RoundingDivideByPOT(q, sh) - 128;
+      y[(size_t)r * ys + c] = (uint8_t)(int8_t)(v > 127 ? 127 : v);
+    }
+  }
+  ++g_ops;
+}
+
+}  // namespace
+
+uint32_t software_cfu_raw(uint32_t funct3, uint32_t funct7, CfuWord rs1,
+                          CfuWord rs2) {
+  switch (funct3) {
+    case 0:
+      if (funct7 < NPU_NUM_REGS) regs[funct7] = rs1;
+      if (funct7 + 1 < NPU_NUM_REGS) regs[funct7 + 1] = rs2;
+      return 0;
+    case 1:
+      if (funct7 == NPU_OP_GEMM) run_gemm();
+      if (funct7 == NPU_OP_EWISE) run_ewise();
+      if (funct7 == NPU_OP_ROWOP) run_rowop();
+      return 0;
+    case 2:
+      return 0;
+    default:
+      return 0;
+  }
+}

@@ -22,10 +22,18 @@ SECTIONS
         _etext = .;
     } > DDR3_RAM
 
+    /* Model flatbuffer at a fixed address so that code changes do not move
+       it (lets the dev upload script skip the unchanged 42 MB on re-runs). */
+    .model 0x60400000 : {
+        . = ALIGN(16);
+        KEEP(*model_data.o(.rodata .rodata.* .srodata .srodata.*))
+    } > DDR3_RAM
+
     .rodata : {
         . = ALIGN(4);
         _srodata = .;
         *(.rodata .rodata.*)
+        *(.srodata .srodata.*)
         _erodata = .;
     } > DDR3_RAM
 
@@ -33,6 +41,7 @@ SECTIONS
         . = ALIGN(4);
         _sdata = .;
         *(.data .data.*)
+        *(.sdata .sdata.*)
         _edata = .;
     } > DDR3_RAM
 
@@ -40,6 +49,9 @@ SECTIONS
         . = ALIGN(4);
         _bss_start = .;
         __bss_start = .;
+        /* small-data .sbss must be zeroed too (it used to be an orphan
+           section after __bss_end, left with whatever DDR contained) */
+        *(.sbss .sbss.*)
         *(.bss .bss.*)
         *(COMMON)
         . = ALIGN(4);
@@ -66,6 +78,7 @@ SECTIONS
         __stack_top = .;
     } > DDR3_RAM
 
+    ASSERT(_etext <= 0x60400000, "code overflows into the fixed model area")
     ASSERT(_heap_end <= ORIGIN(DDR3_RAM) + LENGTH(DDR3_RAM),
            "DDR3 RAM overflow: heap")
     ASSERT(_stack_top <= ORIGIN(DDR3_RAM) + LENGTH(DDR3_RAM),
