@@ -96,6 +96,9 @@ void tflm_run_inference(void) {
     model_io_prepare_input(input_1, sample_index);
 
     printf("Running inference...\n");
+#ifdef OP_PROFILE
+    op_profiler.Reset();  // the summary covers the last sample only
+#endif
     uint64_t start_cycles = perf_get_mcycle64();
     TfLiteStatus status = interpreter.Invoke();
     uint64_t cycles = perf_get_mcycle64() - start_cycles;

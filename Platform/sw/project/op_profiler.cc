@@ -60,6 +60,9 @@ void OpCycleProfiler::Reset() {
     calls_[i] = 0;
   }
   depth_ = 0;
+#ifdef OP_PROFILE_TRACE
+  ntrace_ = 0;
+#endif
 }
 
 static void print_u64(uint64_t v) {
@@ -85,12 +88,14 @@ void OpCycleProfiler::Print() const {
     print_u64(cache_[i]);
     printf("\n");
   }
+  uint64_t npu = 0, cache = 0;
+  for (int i = 0; i < ntags_; ++i) { npu += npu_[i]; cache += cache_[i]; }
   printf("[PROF] TOTAL - ");
   print_u64(total);
   printf("\n[PROF] npu_busy - ");
-  print_u64(g_npu_busy_cycles);
+  print_u64(npu);
   printf("\n[PROF] npu_cache - ");
-  print_u64(g_npu_cache_cycles);
+  print_u64(cache);
   printf("\n[PROF] npu_ewise calls=%u fallbacks=%u\n", (unsigned)g_npu_ew_calls,
          (unsigned)g_npu_ew_fallbacks);
 #ifdef OP_PROFILE_TRACE

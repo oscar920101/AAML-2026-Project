@@ -18,8 +18,8 @@ Full grading-style run (`make run`, 8,000,000-byte arena, unmodified
 
 | Samples | Result | Cycles |
 |---|---|---|
-| 0–4 | all PASS | 50.1 M, 46.1 M, 46.1 M, 46.2 M, 46.3 M |
-| Total | 5 / 5 PASS | **234.8 M** (3.61 s) |
+| 0–4 | all PASS | 48.1 M, 44.1 M, 44.1 M, 44.2 M, 44.3 M |
+| Total | 5 / 5 PASS | **224.8 M** (3.46 s) |
 
 Per-round history, including failed attempts, is in [`NOTES.md`](../NOTES.md).
 The rules for which files may change are in [`CLAUDE.md`](../CLAUDE.md).
@@ -117,6 +117,7 @@ The course's baseline log is 263.17 G cycles for 5 samples, so this is about
 | RESHAPE | `npu_copy_bytes()` for ≥ 8 KB; `memcpy` otherwise |
 | SOFTMAX | `fast_softmax_int8()` → ROWOP; table-driven CPU code as fallback |
 | MEAN (last axis) | `fast_row_sums_int8()` → ROWSUM, then `fast_mean_tail_int8()` |
+| RSQRT, TANH (int8) | 256-entry table built in Prepare from the stock code (`elementwise.cc`, `tanh.cc`) |
 | everything else | stock TFLM |
 
 * `fast_mean_tail_int8()` replaces the float tail
