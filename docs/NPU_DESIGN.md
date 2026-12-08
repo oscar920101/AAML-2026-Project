@@ -13,13 +13,16 @@ A7-100T at 65 MHz. All results are bit-exact with the golden outputs.
 | + ROWOP engine | 59 M | SOFTMAX and MEAN row sums on the NPU |
 | + fixed-point MEAN tail | **50.8 M** | no soft-float in MEAN |
 
-Full grading-style run (`make run`, 8,000,000-byte arena, timing-clean
-bitstream with +0.049 ns slack):
+Full grading-style run (`make run`, 8,000,000-byte arena, unmodified
+`build_SoC.tcl`, WNS +0.342 ns at 65 MHz):
 
 | Samples | Result | Cycles |
 |---|---|---|
 | 0–4 | all PASS | 50.1 M, 46.1 M, 46.1 M, 46.2 M, 46.3 M |
 | Total | 5 / 5 PASS | **234.8 M** (3.61 s) |
+
+Per-round history, including failed attempts, is in [`NOTES.md`](../NOTES.md).
+The rules for which files may change are in [`CLAUDE.md`](../CLAUDE.md).
 
 The course's baseline log is 263.17 G cycles for 5 samples, so this is about
 1,120x faster.
@@ -92,11 +95,17 @@ The course's baseline log is 263.17 G cycles for 5 samples, so this is about
 ### Resources and timing (post-route, 65 MHz)
 * The NPU uses 13.0 K LUT, 10.3 K FF, 65 RAMB36, 25 RAMB18 and 226 of the
   240 DSPs.
-* WNS is +0.049 ns.
-* The worst paths are in the provided CPU (half-cycle register-file paths),
-  not in the NPU. [`build_SoC.tcl`](../Platform/hw/build_SoC.tcl) therefore
-  enables `phys_opt_design` (Explore) and post-route `phys_opt_design`
-  (AggressiveExplore). Without them this design missed by 0.002 ns.
+* WNS is +0.342 ns with the course's unmodified `build_SoC.tcl` (which must
+  not be changed).
+* The provided CPU's register file used to be written on the falling edge, so
+  regfile → ID logic (e.g. the speculative `jalr` target adder) was a
+  half-cycle path and the SoC's worst path (−0.002 ns with the NPU added).
+  [`Register.v`](../Platform/hw/srcs/sources_1/imports/Register.v) now writes
+  on the rising edge with a WB → ID write-through bypass, which keeps the
+  same behavior and makes these full-cycle paths.
+* The worst path is now in the CPU: EX/MEM `rd` → hazard compare → stall →
+  instruction-queue clock enable (18 logic levels). That path, not the NPU,
+  limits the clock. 70 MHz would need about 1.1 ns more.
 
 ## 3. Software (`Platform/sw/project/`, `Platform/sw/tflm_patches/`)
 
@@ -116,7 +125,9 @@ The course's baseline log is 263.17 G cycles for 5 samples, so this is about
   error bound of a rounding boundary. The host simulation checks every row
   against the float code.
 * `fast_memcpy.cc` replaces `memcpy` with word copies.
-* `op_profiler.cc` prints per-op cycles when built with `-DOP_PROFILE`.
+* `op_profiler.cc` prints per-op cycles, with the NPU-busy and
+  cache-maintenance parts, when built with `-DOP_PROFILE`.
+  `-DOP_PROFILE_TRACE` adds one line per node.
   `-DMODEL_SAMPLE_LIMIT=n` runs only the first n samples.
 * Kill switches for A/B testing: `-DNPU_DISABLE_EWISE`, `-DNPU_DISABLE_ROWOP`.
 

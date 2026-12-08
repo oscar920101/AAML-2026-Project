@@ -21,6 +21,8 @@ uint32_t OpCycleProfiler::BeginEvent(const char* tag) {
   }
   if (depth_ >= kMaxDepth) return 0xFFFFFFFFu;
   stack_tag_[depth_] = idx;
+  stack_npu_[depth_] = g_npu_busy_cycles;
+  stack_cache_[depth_] = g_npu_cache_cycles;
   stack_start_[depth_] = perf_get_mcycle64();
   return depth_++;
 }
@@ -30,8 +32,22 @@ void OpCycleProfiler::EndEvent(uint32_t h) {
   if (h == 0xFFFFFFFFu || (int)h >= depth_) return;
   int idx = stack_tag_[h];
   if (idx >= 0) {
-    cycles_[idx] += now - stack_start_[h];
+    const uint64_t cyc = now - stack_start_[h];
+    const uint64_t npu = g_npu_busy_cycles - stack_npu_[h];
+    const uint64_t cache = g_npu_cache_cycles - stack_cache_[h];
+    cycles_[idx] += cyc;
+    npu_[idx] += npu;
+    cache_[idx] += cache;
     calls_[idx] += 1;
+#ifdef OP_PROFILE_TRACE
+    if (ntrace_ < kMaxTrace) {
+      tr_tag_[ntrace_] = (uint8_t)idx;
+      tr_cyc_[ntrace_] = (uint32_t)cyc;
+      tr_npu_[ntrace_] = (uint32_t)npu;
+      tr_cache_[ntrace_] = (uint32_t)cache;
+      ++ntrace_;
+    }
+#endif
   }
   depth_ = h;
 }
@@ -39,6 +55,8 @@ void OpCycleProfiler::EndEvent(uint32_t h) {
 void OpCycleProfiler::Reset() {
   for (int i = 0; i < ntags_; ++i) {
     cycles_[i] = 0;
+    npu_[i] = 0;
+    cache_[i] = 0;
     calls_[i] = 0;
   }
   depth_ = 0;
@@ -56,12 +74,16 @@ static void print_u64(uint64_t v) {
 void OpCycleProfiler::Print() const {
   uint64_t total = 0;
   for (int i = 0; i < ntags_; ++i) total += cycles_[i];
-  printf("\n[PROF] op calls cycles permille\n");
+  printf("\n[PROF] op calls cycles permille npu cache\n");
   for (int i = 0; i < ntags_; ++i) {
     uint32_t permille = total ? (uint32_t)((cycles_[i] * 1000) / total) : 0;
     printf("[PROF] %s %u ", tags_[i], (unsigned)calls_[i]);
     print_u64(cycles_[i]);
-    printf(" %u\n", (unsigned)permille);
+    printf(" %u ", (unsigned)permille);
+    print_u64(npu_[i]);
+    printf(" ");
+    print_u64(cache_[i]);
+    printf("\n");
   }
   printf("[PROF] TOTAL - ");
   print_u64(total);
@@ -71,4 +93,11 @@ void OpCycleProfiler::Print() const {
   print_u64(g_npu_cache_cycles);
   printf("\n[PROF] npu_ewise calls=%u fallbacks=%u\n", (unsigned)g_npu_ew_calls,
          (unsigned)g_npu_ew_fallbacks);
+#ifdef OP_PROFILE_TRACE
+  printf("[TRACE] node op cycles npu cache\n");
+  for (int i = 0; i < ntrace_; ++i) {
+    printf("[TRACE] %d %s %u %u %u\n", i, tags_[tr_tag_[i]], (unsigned)tr_cyc_[i],
+           (unsigned)tr_npu_[i], (unsigned)tr_cache_[i]);
+  }
+#endif
 }

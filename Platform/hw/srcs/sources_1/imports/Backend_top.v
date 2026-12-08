@@ -394,7 +394,7 @@ wire        MEM_mem_cacheable;
 // RAS timing fix: whether decode_rs1 is safe to trust as already-correct in
 // ID's raw (unforwarded) regfile read. Only EX and MEM producers are
 // hazards -- ForwardUnit.v's own header comment documents that the register
-// file's negedge write (Register.v) gives WB->ID write-through for free, so
+// file's write-through bypass (Register.v) gives WB->ID visibility, so
 // a producer currently in WB has already committed by the time this same
 // cycle's combinational read is captured at the next posedge (matches why
 // ID_reads_pending_load above never checks WB_rd either).
