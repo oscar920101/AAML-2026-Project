@@ -6,6 +6,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "cfu.h"
 #include "npu.h"
@@ -54,6 +55,10 @@ void run_gemm() {
   ++g_ops;
 }
 
+// The engine's LA/LB copies: loaded from the LUT address unless KEEP_LUT is
+// set, in which case the previous op's tables are used.
+int32_t g_ew_lut[512];
+
 void run_ewise() {
   const int8_t* a = (const int8_t*)regs[NPU_R_X_ADDR];
   const uint32_t as = (uint32_t)regs[NPU_R_X_STRIDE];
@@ -61,8 +66,9 @@ void run_ewise() {
   const uint32_t bs = (uint32_t)regs[NPU_R_W_STRIDE];
   int8_t* y = (int8_t*)regs[NPU_R_Y_ADDR];
   const uint32_t ys = (uint32_t)regs[NPU_R_Y_STRIDE];
-  const int32_t* lut = (const int32_t*)regs[NPU_R_B_ADDR];
   const uint32_t flags = (uint32_t)regs[NPU_R_FLAGS];
+  if (!(flags & NPU_EW_KEEP_LUT)) memcpy(g_ew_lut, (const int32_t*)regs[NPU_R_B_ADDR], sizeof(g_ew_lut));
+  const int32_t* lut = g_ew_lut;
   const int rows = R32(NPU_R_M), cols = R32(NPU_R_N);
   const int32_t mult = R32(NPU_R_MULT), shift = R32(NPU_R_SHIFT);
   const int32_t zp = R32(NPU_R_ZP), lo = R32(NPU_R_ACT_MIN), hi = R32(NPU_R_ACT_MAX);

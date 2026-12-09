@@ -21,21 +21,22 @@ with the golden outputs.
 | + CPU kernels declare their stores (cache tracking) | 31.0 M | no re-clean of LayerNorm inputs |
 | + score chain fused (`AAML_ATTN_PRE`), last layer on the [CLS] row only | 28.1 M | section 3, passes 3–4 |
 | + MEAN tail as a Prepare-time threshold table | 27.0 M | no soft-float in MEAN at all |
-| + MEAN tail as a direct byte table | **26.6 M** | one load per row |
+| + MEAN tail as a direct byte table | 26.6 M | one load per row |
+| + embedding GATHER as NPU row copies | **26.4 M** | no CPU cache misses on the 64 KB copy |
 
 Full grading-style run (`make run`, 8,000,000-byte arena, unmodified
 `build_SoC.tcl`, WNS +0.234 ns at 70 MHz):
 
 | Samples | Result | Cycles |
 |---|---|---|
-| 0–4 | all PASS | 26.6 M, 25.9 M, 26.0 M, 26.0 M, 26.1 M |
-| Total | 5 / 5 PASS | **130.6 M** (1.865 s) |
+| 0–4 | all PASS | 26.4 M, 25.7 M, 25.7 M, 25.7 M, 25.7 M |
+| Total | 5 / 5 PASS | **129.3 M** (1.847 s) |
 
 Per-round history, including failed attempts, is in [`NOTES.md`](../NOTES.md).
 The rules for which files may change are in [`CLAUDE.md`](../CLAUDE.md).
 
 The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
-(about 4,049 s), so this is about 2,170x faster in wall-clock time.
+(about 4,049 s), so this is about 2,190x faster in wall-clock time.
 
 ## 1. Overview
 
@@ -137,6 +138,7 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
 | SOFTMAX | `fast_softmax_int8()` → ROWOP; table-driven CPU code as fallback |
 | MEAN (last axis) | `fast_row_sums_int8()` → ROWSUM, then `fast_mean_tail_lookup()` with the `MeanTailTable` from Prepare |
 | RSQRT, TANH (int8) | 256-entry table built in Prepare from the stock code (`elementwise.cc`, `tanh.cc`) |
+| GATHER (int8 rows of a constant 2-D table) | `npu_gather_rows_int8()` (`gather.cc`): one identity EWISE copy per row; launches after the first keep the copy LUT (`NPU_EW_KEEP_LUT`) |
 | everything else | stock TFLM |
 
 * MEAN tail: the float expression `clamp(round(sum/inner*scale+bias)+zp)` is

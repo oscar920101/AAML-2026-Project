@@ -250,6 +250,45 @@ void npu_copy_bytes(void* dst, const void* src, size_t n) {
 #endif
   memcpy(dst, src, n);
 }
+
+// ---------------------------------------------------------------------------
+// GATHER of whole rows from a constant table: one identity elementwise copy
+// per row. The first launch loads the copy LUT; the others keep it.
+// ---------------------------------------------------------------------------
+bool npu_gather_rows_int8(const int8_t* table, int num_rows, int row_len,
+                          const int32_t* ids, int n, int8_t* out) {
+#ifdef NPU_DISABLE_EWISE
+  return false;
+#else
+  if (n < 1 || row_len < 1 || row_len > NPU_EW_MAX_COLS) return false;
+  if (!npu_is_model_const(table)) return false;  // rows could have dirty lines
+  for (int i = 0; i < n; ++i)
+    if (ids[i] < 0 || ids[i] >= num_rows) return false;  // leave it to the stock code
+
+  ensure_copy_lut();
+  const size_t total = (size_t)n * row_len;
+  uint64_t t0 = perf_get_mcycle64();
+  const bool inval_after = npu_prepare_output(out, total, true);
+  g_npu_cache_cycles += perf_get_mcycle64() - t0;
+
+  NpuEwise e;
+  e.a_stride = row_len; e.a_bcast = false; e.a_const = true;
+  e.b = g_zero_byte; e.b_stride = 0; e.b_bcast = true; e.b_const = true;
+  e.y_stride = row_len;
+  e.rows = 1; e.cols = row_len;
+  e.lut = g_copy_lut;
+  e.mult = 1 << 30; e.shift = 1; e.zp = 0; e.act_min = -128; e.act_max = 127;
+  for (int i = 0; i < n; ++i) {
+    e.a = table + (size_t)ids[i] * row_len;
+    e.y = out + (size_t)i * row_len;
+    e.mode = NPU_EW_MODE_ADD | (i > 0 ? NPU_EW_KEEP_LUT : 0u);
+    npu_ewise_launch(e);
+  }
+  npu_finish_output(out, total, inval_after);
+  return true;
+#endif
+}
+
 // ---------------------------------------------------------------------------
 // Transpose that keeps the innermost axis: a set of strided 2-D copies on the
 // NPU (identity elementwise op). The output dimension with the largest extent

@@ -29,6 +29,11 @@ void npu_binary_prewarm(NpuBinOp op, const tflite::ArithmeticParams& p);
 // memcpy replacement for large tensor copies (uses the NPU when n >= 8 KB)
 void npu_copy_bytes(void* dst, const void* src, size_t n);
 
+// out[i] = table[ids[i]] for rows of row_len bytes from a constant [num_rows,
+// row_len] table, on the NPU; false = not handled (no output written)
+bool npu_gather_rows_int8(const int8_t* table, int num_rows, int row_len,
+                          const int32_t* ids, int n, int8_t* out);
+
 // transpose keeping the last axis (perm[n-1] == n-1) on the NPU; false = not handled
 bool npu_transpose_rows_int8(const int* perm, int n, const int* in_dims,
                              const int8_t* in, int8_t* out);
