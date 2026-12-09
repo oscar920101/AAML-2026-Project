@@ -1,5 +1,6 @@
 #include "tflm_ops.h"
 
+#include "attn_pre.h"
 #include "head_bmm.h"
 
 void tflm_register_project_ops(ProjectOpResolver* resolver) {
@@ -23,4 +24,6 @@ void tflm_register_project_ops(ProjectOpResolver* resolver) {
     resolver->AddRelu();
     // model rewrite (tools/model_rewrite): BATCH_MATMUL with folded TRANSPOSEs
     resolver->AddCustom(AAML_HEAD_BMM_NAME, Register_AAML_HEAD_BMM());
+    // model rewrite: MUL -> ADD(mask) -> ADD in front of each softmax
+    resolver->AddCustom(AAML_ATTN_PRE_NAME, Register_AAML_ATTN_PRE());
 }

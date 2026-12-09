@@ -16,6 +16,8 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
 | 5 | 2026-12-09 | exp/clock70 → main | 70 MHz. CPU: `lB_queue` accepts on `~full` only; D-cache fast-path test registered next to `EX_MEM_Reg`; RAS term ORed into `redirect_valid_o` without the `redirect_flush` loop. NPU: `max_fanout` on GEMM `d4`/X-bank write port, ROWOP `NW-1` register, EWISE LUT write registered. | 180,974,065 (2585 ms) | 70 MHz | +0.234 ns | Kept: 5/5 PASS, −8.0% in ms. Same software as round 4b. |
 | 6 | 2026-12-09 | exp/model-fold → main | Offline model rewrite (`tools/model_rewrite`): 32 RESHAPEs folded into the adjacent TRANSPOSEs; the 16 attention BATCH_MATMULs and their `[0,2,1,3]` TRANSPOSEs become the custom op `AAML_HEAD_BMM` (per-head GEMMs on column blocks via row strides). 358 → 294 ops. | 157,581,232 (2251 ms) | 70 MHz | +0.234 ns (same bitstream) | Kept: 5/5 PASS, −12.9%. Per sample 36.2 M → 31.5 M. |
 | 7 | 2026-12-09 | exp/attn-fuse → main | Cache tracking: the CPU kernels for MEAN (fast path) and RSQRT declare their only stores (`npu_note_cpu_write`), so they no longer bump the clean epoch. Inputs the NPU already cleaned (LayerNorm `x`) are not cleaned again. | 154,852,931 (2212 ms) | 70 MHz | +0.234 ns (same bitstream) | Kept: 5/5 PASS, −1.7%. |
+| 8 | 2026-12-09 | exp/attn-pre-cls → main | Model rewrite passes 3–4. `AAML_ATTN_PRE`: the score chain `MUL(0.125) → ADD(mask) → ADD(c2)` is one EWISE table lookup when the mask is uniform (8 layers). [CLS] row only: the 25 row-wise ops of the last layer after P·V run on row 0. 358 → 280 ops. | 137,593,180 (1965 ms) | 70 MHz | +0.234 ns (same bitstream) | Kept: 5/5 PASS, −11.2%. Host simulation: identical to the stock model on 200 random inputs. |
+| 8u | 2026-12-09 | exp/uniform-attn | Round 8 plus `AAML_UNIFORM_ATTN` in 6 of 8 layers (see notes). The Q/K projections, Q·Kᵀ and the softmax are replaced by one softmax row and one p·V row. 249 ops. | 109,514,768 (1564 ms) | 70 MHz | +0.234 ns (same bitstream) | 5/5 PASS, −20% vs round 8. Not merged yet: it removes the Q/K projections, so it waits for the user's decision. |
 
 ## Notes
 
@@ -138,5 +140,32 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
     overlap `[p, p+len)` and stops that node from bumping the epoch.
   - Attention per layer: MUL (×0.125) 119 K, ADD mask 132 K, ADD const
     (3.9e-9, ≈0) 116 K, SOFTMAX 149 K.
+- Round 8 / 8u (attention):
+  - **The finding.** The score scaling `MUL(S, 0.125)` has output scale
+    ≈ 39.3 and zero point 127: the quantizer shared that range with the
+    −10000 mask. For 6 of the 8 layers (all but 2 and 5), TFLM's MUL returns
+    127 for every one of the 256 int8 scores. The mask chain's own
+    `MUL(·, −10000)` is also constant (127 = real 0) for every input. So in
+    those layers every softmax row is identical (uniform over the 125
+    tokens), whatever the scores. Q, K and Q·Kᵀ cannot affect the output.
+  - **8u, `uniform_attn.cc`.** The op computes one softmax row (TFLM ADD and
+    softmax arithmetic on the mask), then one context row `p·V` as `m = 1`
+    GEMMs. The output projection then runs on one row and the residual ADD
+    broadcasts it. Prepare re-checks the constant MUL with TFLM's
+    `MulElementwise`. It is exact for any input and mask (the mask goes
+    through the real chain). This is the TAs' "softmax whose output is
+    constant" case, but it also deletes 12 FC layers' worth of work, so it
+    is kept on a branch until the user decides.
+  - **Board results.** 8u alone: 1710 ms. 8u with [CLS] row: 1598 ms. 8u
+    with [CLS] row and ATTN_PRE: 1564 ms. Round 8 (ATTN_PRE + [CLS] row,
+    without 8u): 1965 ms.
+  - **[CLS] row.** The region is grown backwards from the final
+    STRIDED_SLICE over row-wise ops. Its outside inputs of shape `[1, T, *]`
+    or `[T, *]` are sliced to row 0 by inserted STRIDED_SLICEs. The
+    expected saving was about 2 M cycles; the measured saving was 1.6 M
+    (with 8u).
+  - **Check.** `host_sim -r 200` (random ids, leading-1 masks of random
+    length, random 0/1 masks every 4th trial). The outputs are byte-identical
+    to the stock model for round 8 and for 8u (191 distinct outputs).
 - The host simulation needs a clean build (`rm -rf tools/host_sim/build`) after
   removing a patch file. Otherwise stale objects make it fail misleadingly.

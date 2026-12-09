@@ -7,6 +7,7 @@
 // in seconds instead of re-running on the board.
 //
 // usage: host_sim [num_samples] [-p]      (-p prints per-op time profile)
+//        host_sim -r N                    N random inputs, prints output bytes
 // =============================================================================
 #include <stdint.h>
 #include <stdio.h>
@@ -73,10 +74,11 @@ class HostProfiler : public tflite::MicroProfilerInterface {
 }  // namespace
 
 int main(int argc, char** argv) {
-  int nsamples = -1;
+  int nsamples = -1, random_trials = 0;
   bool prof = false;
   for (int i = 1; i < argc; ++i) {
     if (!strcmp(argv[i], "-p")) prof = true;
+    else if (!strcmp(argv[i], "-r") && i + 1 < argc) random_trials = atoi(argv[++i]);
     else nsamples = atoi(argv[i]);
   }
   setvbuf(stdout, nullptr, _IONBF, 0);
@@ -98,6 +100,36 @@ int main(int argc, char** argv) {
   TfLiteTensor* in0 = interpreter.input(0);
   TfLiteTensor* in1 = interpreter.input(1);
   TfLiteTensor* out = interpreter.output(0);
+  if (random_trials > 0) {
+    // Random inputs: token ids uniform over the vocabulary, attention mask a
+    // run of leading 1s (random length) or, every 4th trial, random 0/1. Prints
+    // the raw output bytes, to diff two builds (e.g. two models).
+    uint32_t seed = 12345;
+    auto rnd = [&seed]() { seed = seed * 1664525u + 1013904223u; return seed >> 8; };
+    for (int r = 0; r < random_trials; ++r) {
+      for (TfLiteTensor* t : {in0, in1}) {
+        const bool is_mask = t->name && strstr(t->name, "mask");
+        const int n = (int)(t->bytes / 4);
+        const int len = 1 + (int)(rnd() % n);
+        for (int i = 0; i < n; ++i) {
+          int32_t v;
+          if (!is_mask) v = (int32_t)(rnd() % 30522);
+          else if (r % 4 == 3) v = (int32_t)(rnd() & 1);
+          else v = i < len ? 1 : 0;
+          if (t->type == kTfLiteInt32) t->data.i32[i] = v;
+          else if (t->type == kTfLiteInt8) t->data.int8[i] = (int8_t)v;
+        }
+      }
+      if (interpreter.Invoke() != kTfLiteOk) {
+        printf("Invoke failed\n");
+        return 1;
+      }
+      printf("trial %d:", r);
+      for (size_t i = 0; i < out->bytes; ++i) printf(" %02x", (unsigned)(uint8_t)out->data.raw[i]);
+      printf("\n");
+    }
+    return 0;
+  }
   size_t n = model_io_sample_count();
   if (nsamples >= 0 && (size_t)nsamples < n) n = nsamples;
   for (size_t s = 0; s < n; ++s) {

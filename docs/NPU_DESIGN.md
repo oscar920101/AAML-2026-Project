@@ -17,21 +17,23 @@ with the golden outputs.
 | + hardware cache coherence | 40.5 M | NPU invalidates the D-cache lines it writes |
 | + all LUTs built in Prepare, hot code grouped by the linker | 36.6 M | sample 0 no longer pays for table builds |
 | + 70 MHz (CPU timing fixes) | 36.2 M | 7.7% shorter period |
-| + model rewrite: RESHAPE / TRANSPOSE folded | **31.5 M** | no copies around the attention BMMs (section 3) |
+| + model rewrite: RESHAPE / TRANSPOSE folded | 31.5 M | no copies around the attention BMMs (section 3) |
+| + CPU kernels declare their stores (cache tracking) | 31.0 M | no re-clean of LayerNorm inputs |
+| + score chain fused (`AAML_ATTN_PRE`), last layer on the [CLS] row only | **28.1 M** | section 3, passes 3–4 |
 
 Full grading-style run (`make run`, 8,000,000-byte arena, unmodified
 `build_SoC.tcl`, WNS +0.234 ns at 70 MHz):
 
 | Samples | Result | Cycles |
 |---|---|---|
-| 0–4 | all PASS | 31.5 M, 31.5 M, 31.4 M, 31.5 M, 31.7 M |
-| Total | 5 / 5 PASS | **157.6 M** (2.251 s) |
+| 0–4 | all PASS | 28.1 M, 27.3 M, 27.3 M, 27.4 M, 27.5 M |
+| Total | 5 / 5 PASS | **137.6 M** (1.965 s) |
 
 Per-round history, including failed attempts, is in [`NOTES.md`](../NOTES.md).
 The rules for which files may change are in [`CLAUDE.md`](../CLAUDE.md).
 
 The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
-(about 4,049 s), so this is about 1,800x faster in wall-clock time.
+(about 4,049 s), so this is about 2,060x faster in wall-clock time.
 
 ## 1. Overview
 
@@ -127,6 +129,7 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
 | FULLY_CONNECTED, BATCH_MATMUL | `npu_gemm()` from the patched reference headers `fully_connected.h`, `batch_matmul.h` |
 | ADD, SUB, MUL, SQUARED_DIFFERENCE | `npu_binary_int8()` (`npu_tflm.cc`): builds the LUTs and folds broadcasts into 2-D; CPU fallback if unsupported |
 | AAML_HEAD_BMM (custom, from the model rewrite) | `head_bmm.cc`: one `npu_gemm_launch()` per head on column blocks of the FC outputs (row stride 512) |
+| AAML_ATTN_PRE (custom, model rewrite) | `attn_pre.cc`: one EWISE table-lookup pass (CPU fallback for a non-uniform mask) |
 | TRANSPOSE | `npu_transpose_rows_int8()`: strided copies on EWISE (none left in the rewritten model) |
 | RESHAPE | `npu_copy_bytes()` for ≥ 8 KB; `memcpy` otherwise (one tiny one left) |
 | SOFTMAX | `fast_softmax_int8()` → ROWOP; table-driven CPU code as fallback |
@@ -152,8 +155,9 @@ copies it over the TFLM tree.
 ### Model rewrite (`tools/model_rewrite/`)
 The board runs `Platform/sw/models/bert_medium_int8_fold.tflite`
 (`MODEL_FILE` in `project.mk`), produced from the stock model by
-`tools/model_rewrite/run.sh`. Both passes only change memory layout, never
-arithmetic, so outputs are identical for any input:
+`tools/model_rewrite/run.sh`. Every pass keeps the outputs byte-identical for
+any input. Passes 1–2 only change memory layout, pass 3 fuses the score
+chain, and pass 4 limits the last layer to the [CLS] row.
 1. 32 RESHAPEs between FULLY_CONNECTED and TRANSPOSE are removed. TRANSPOSE
    reads the FC output, or writes the FC input, directly. The patched
    `transpose.cc` derives the 4-D shape from the side that has the
@@ -165,8 +169,34 @@ arithmetic, so outputs are identical for any input:
    The requantization is TFLM's BATCH_MATMUL multiplier, and `head_bmm.cc`
    has a CPU reference fallback. The heads together write the whole output,
    so cache maintenance is done once per tensor, as for a contiguous output.
+3. **Score chain.** Each `MUL(S, 0.125) → ADD(mask) → ADD(c2)` in front of a
+   softmax becomes `AAML_ATTN_PRE(S, mask, c1, c2)` (`attn_pre.cc`).
+   - If all mask values are equal, the op is one EWISE pass. `LA = G_m` is the
+     composed chain tabulated per int8 score with TFLM's MUL/ADD code,
+     `LB = 0`, and the requant is the identity (`MBQM(x, 2^30, 1) = x`).
+   - The mask values are always equal here, because the mask chain's own
+     `MUL(·, −10000)` returns one value for every input.
+   - Otherwise the CPU evaluates the chain per element.
+   - The tool also has an opt-in `--uniform` pass, whose kernel is not part of
+     this build. See NOTES.md, round 8.
+4. **[CLS] row only.** The classifier slices row 0 of the last encoder output.
+   The tool walks back from that STRIDED_SLICE through row-wise ops (ADD,
+   SUB, MUL, SQD, RSQRT, FC, MEAN over the last axis). This covers the last
+   output projection, residual ADD, both LayerNorms and the FFN: 25 ops.
+   - It inserts a STRIDED_SLICE of row 0 for each `[1, T, *]` or `[T, *]`
+     input that comes from outside the region. There are two: the context
+     and the previous layer's output.
+   - The region's tensors get a row extent of 1.
 
-Result: 358 → 294 ops, about 4.7 M cycles less per inference.
+Unused tensors and buffers are removed (`RemoveUnusedBuffers`). Result:
+358 → 280 ops.
+
+Check: `tools/host_sim/build/host_sim -r N` runs N random inputs (token ids
+uniform over the vocabulary; masks are a leading run of 1s, or random 0/1
+every 4th trial) and prints the raw output bytes. Build it once with
+`MODEL=<abs path>/bert_medium_int8.tflite` and once with the rewritten
+model, then diff the two outputs. They are identical over 200 trials
+(191 distinct outputs).
 
 ## 4. Cache coherence (important when adding kernels)
 
@@ -251,7 +281,11 @@ When you change the RTL, add a case to `tools/hw_sim/gen_tests.cc`. When you
 change an op's semantics, update the C model in
 `tools/host_sim/npu_model.cc` and `npu.h` too.
 
-## 6. Where the time goes now (31.5 M cycles, 70 MHz)
+## 6. Where the time goes (profile at 31.5 M cycles, before rounds 7–8)
+
+Since this profile, round 7 removed the LayerNorm re-cleans and round 8
+fused the attention MUL/ADD/ADD and cut the last layer to one row. See
+NOTES.md.
 
 | Op | Cycles | Notes / ideas |
 |---|---|---|
