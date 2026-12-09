@@ -11,6 +11,8 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
 
 | 2 | 2026-12-09 | exp/lut-rsqrt-tanh → main | int8 RSQRT and TANH: 256-entry tables built in Prepare from the stock code. Profiler: summary covers the last sample only. | 224,756,747 (3457 ms) | 65 MHz | +0.342 ns (same bitstream) | Kept: 5/5 PASS, −4.3%. |
 | 3 | 2026-12-09 | exp/hw-coherence → main | Hardware coherence: the NPU writer invalidates each D-cache line before writing it, through a new non-AXI port (NPU → CPU → `dcache_pro` `COH` state). Software no longer invalidates outputs. | 186,481,696 (2868 ms) | 65 MHz | +0.133 ns | Kept: 5/5 PASS, −17.0%. |
+| 4a | 2026-12-09 | exp/prepare-luts | EWISE / softmax / row-sum LUTs built in the kernels' Prepare instead of on first use. | 187,080,640 | 65 MHz | +0.133 ns (same bitstream) | Not merged alone: sample 0 −3 M, but samples 1–4 +0.9 M each (code-layout effect, see notes). |
+| 4b | 2026-12-09 | exp/prepare-luts → main | 4a + linker.ld: hot Invoke code grouped at the start of `.text`; `.rodata` and `.bss` (tensor arena first) at fixed addresses. | 182,696,280 (2810 ms) | 65 MHz | +0.133 ns (same bitstream) | Kept: 5/5 PASS, −2.0%. Earlier runs gave 182.75 M, and 182.73 M / 182.72 M with code shifted by 0x20 / 0x40. |
 
 ## Notes
 
@@ -57,5 +59,30 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
     still in the CPU. Sample 0 is still about 4 M slower (first-use LUTs).
   - **Board.** The first board run failed with "no current hw_target":
     WSL had lost the USB attach. Re-run `usbipd attach --wsl --busid 4-7`.
+- Round 4: the layout investigation, all on the board with the round-3
+  bitstream.
+  - **Board noise is small.** Re-running the same binary moves the total by
+    about 0.1 M.
+  - **4a's slowdown is layout, not logic.** A runtime flag that switches the
+    Prepare-time builds off, with byte-identical `.text`, gives the same
+    steady state (37.02 M either way). Sample 0 drops from 41.07 M to 37.11 M.
+    So the build in Prepare has no steady-state cost.
+  - **Tensor arena address: ±0.25 M per sample.** The arena moves whenever
+    `.rodata` grows. It is now fixed at 0x62C80000.
+  - **Code position.** Shifting all of `.text` by 0x20 flipped the
+    per-sample total between about 37.1 M and 37.35 M (bimodal). The profile
+    showed the difference was NPU-busy time of EWISE ops only (TRANSPOSE
+    +150 K, MUL +70 K), not GEMM or ROWOP. Likely cause: instruction fetches
+    during WAIT competing with memory-bound NPU traffic.
+  - **Relative layout.** Main happened to sit in a better state, about
+    36.45 M per sample, which 4a's code changes lost.
+  - **Fix.** Group the per-node hot code (driver, interpreter loop, the
+    kernels this model uses) at the start of `.text`. That gives about
+    36.5 M per sample, unchanged by 0x20 / 0x40 shifts.
+  - **Next idea.** The hot block is still about 70 KB, because each kernel
+    Eval inlines its reference fallback. Moving fallbacks into separate cold
+    functions could shrink it below the 16 KB I-cache.
+  - **Tools.** gprof on the host sim (difference of 3-sample and 1-sample
+    runs) gave the list of functions called during Invoke.
 - The host simulation needs a clean build (`rm -rf tools/host_sim/build`) after
   removing a patch file. Otherwise stale objects make it fail misleadingly.

@@ -125,6 +125,8 @@ TfLiteStatus SquaredDifferencePrepare(TfLiteContext* context,
         std::numeric_limits<int8_t>::min();
     data->arithmetic_params.quantized_activation_max =
         std::numeric_limits<int8_t>::max();
+    // build the NPU LUTs ahead of the first Invoke
+    npu_binary_prewarm(NPU_BIN_SQD, data->arithmetic_params);
   }
 
   data->requires_broadcast = !HaveSameShapes(input1, input2);

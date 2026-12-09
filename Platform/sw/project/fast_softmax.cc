@@ -1,6 +1,7 @@
 #include "fast_softmax.h"
 
 #include "npu.h"
+#include "npu_tflm.h"
 #include "tensorflow/lite/kernels/internal/common.h"
 
 namespace {
@@ -52,6 +53,7 @@ const SoftmaxTables* get_tables(const tflite::SoftmaxParams& p) {
   }
   // e[] and s[] are contiguous: they are the NPU's 512-word ROWOP table
   npu_cache_clean(t->e, sizeof(t->e) + sizeof(t->s));
+  ++g_npu_lut_builds;
   return t;
 }
 
@@ -68,6 +70,8 @@ inline int32_t rdbpot_pos(int32_t x, int e) {
 }
 
 }  // namespace
+
+void fast_softmax_prewarm(const tflite::SoftmaxParams& params) { get_tables(params); }
 
 void fast_softmax_int8(const tflite::SoftmaxParams& params, int outer, int depth,
                        const int8_t* in, int8_t* out) {

@@ -6,6 +6,9 @@
 
 #include <stdint.h>
 
+// Called from MEAN Prepare: builds the row-sum table ahead of Invoke.
+void fast_row_sums_prewarm();
+
 // sums[r] = sum_{c < inner} in[r*inner + c]   (signed int8 values)
 void fast_row_sums_int8(const int8_t* in, int rows, int inner, int32_t* sums);
 

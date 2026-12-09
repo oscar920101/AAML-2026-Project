@@ -93,12 +93,43 @@ const LutEntry* get_lut(NpuBinOp op, const tflite::ArithmeticParams& p) {
   victim->key = k;
   victim->valid = true;
   build_lut(op, p, victim);
+  ++g_npu_lut_builds;
   return victim;
+}
+
+// identity LUT + zero byte for the copy / transpose paths
+alignas(32) int32_t g_copy_lut[512];
+bool g_copy_lut_ready = false;
+const int8_t g_zero_byte[4] = {0, 0, 0, 0};
+
+void ensure_copy_lut() {
+  if (g_copy_lut_ready) return;
+  for (int i = 0; i < 256; ++i) {
+    g_copy_lut[i] = (int8_t)(uint8_t)i;
+    g_copy_lut[256 + i] = 0;
+  }
+  npu_cache_clean(g_copy_lut, sizeof(g_copy_lut));
+  npu_cache_clean(g_zero_byte, sizeof(g_zero_byte));
+  g_copy_lut_ready = true;
+  ++g_npu_lut_builds;
 }
 
 }  // namespace
 
-uint32_t g_npu_ew_calls = 0, g_npu_ew_fallbacks = 0;
+uint32_t g_npu_ew_calls = 0, g_npu_ew_fallbacks = 0, g_npu_lut_builds = 0;
+
+void npu_binary_prewarm(NpuBinOp op, const tflite::ArithmeticParams& p) {
+#ifndef NPU_DISABLE_EWISE
+  ensure_copy_lut();
+  // same early-out as npu_binary_int8_impl: such ops never use a LUT
+  if (op != NPU_BIN_MUL &&
+      (p.input1_shift > 0 || p.input2_shift > 0 || p.output_shift > 0))
+    return;
+  get_lut(op, p);
+#else
+  (void)op; (void)p;
+#endif
+}
 
 static bool npu_binary_int8_impl(NpuBinOp op, const tflite::ArithmeticParams& p,
                                  const tflite::RuntimeShape& shape1, const int8_t* in1,
@@ -195,26 +226,12 @@ static bool npu_binary_int8_impl(NpuBinOp op, const tflite::ArithmeticParams& p,
 // broadcast zero, and MBQM(x, 2^30, 1) == x for every int8 x. The NPU moves
 // data in AXI bursts, which beats the CPU's line-by-line cache misses.
 // ---------------------------------------------------------------------------
-namespace {
-alignas(32) int32_t g_copy_lut[512];
-bool g_copy_lut_ready = false;
-const int8_t g_zero_byte[4] = {0, 0, 0, 0};
-}  // namespace
-
 void npu_copy_bytes(void* dst, const void* src, size_t n) {
 #ifndef NPU_DISABLE_EWISE
   const int kCols = NPU_EW_MAX_COLS;
   const size_t rows = n / kCols;
   if (n >= 8192) {
-    if (!g_copy_lut_ready) {
-      for (int i = 0; i < 256; ++i) {
-        g_copy_lut[i] = (int8_t)(uint8_t)i;
-        g_copy_lut[256 + i] = 0;
-      }
-      npu_cache_clean(g_copy_lut, sizeof(g_copy_lut));
-      npu_cache_clean(g_zero_byte, sizeof(g_zero_byte));
-      g_copy_lut_ready = true;
-    }
+    ensure_copy_lut();
     NpuEwise e;
     e.a = (const int8_t*)src; e.a_stride = kCols; e.a_bcast = false;
     e.a_const = npu_is_model_const(src);
@@ -260,12 +277,7 @@ bool npu_transpose_rows_int8(const int* perm, int n, const int* in_dims,
   for (int i = 1; i < n - 1; ++i) if (odim[i] > odim[rdim]) rdim = i;
   if (odim[rdim] > NPU_EW_MAX_ROWS) return false;
 
-  if (!g_copy_lut_ready) {
-    for (int i = 0; i < 256; ++i) { g_copy_lut[i] = (int8_t)(uint8_t)i; g_copy_lut[256 + i] = 0; }
-    npu_cache_clean(g_copy_lut, sizeof(g_copy_lut));
-    npu_cache_clean(g_zero_byte, sizeof(g_zero_byte));
-    g_copy_lut_ready = true;
-  }
+  ensure_copy_lut();
   uint64_t t0 = perf_get_mcycle64();
   if (!npu_is_model_const(in)) npu_prepare_input(in, total);
   const bool inval_after = npu_prepare_output(out, total, true);

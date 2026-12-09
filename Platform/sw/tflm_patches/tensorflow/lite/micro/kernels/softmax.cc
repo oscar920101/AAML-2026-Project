@@ -85,10 +85,24 @@ TfLiteStatus SoftmaxEval(TfLiteContext* context, TfLiteNode* node) {
       return kTfLiteError;
   }
 }
+// Stock Prepare, then build the int8 softmax tables ahead of the first Invoke.
+TfLiteStatus SoftmaxPrepareNpu(TfLiteContext* context, TfLiteNode* node) {
+  TF_LITE_ENSURE_OK(context, SoftmaxPrepare(context, node));
+  MicroContext* micro_context = GetMicroContext(context);
+  TfLiteTensor* input = micro_context->AllocateTempInputTensor(node, 0);
+  TF_LITE_ENSURE(context, input != nullptr);
+  TfLiteTensor* output = micro_context->AllocateTempOutputTensor(node, 0);
+  TF_LITE_ENSURE(context, output != nullptr);
+  if (input->type == kTfLiteInt8 && output->type == kTfLiteInt8)
+    fast_softmax_prewarm(*static_cast<const SoftmaxParams*>(node->user_data));
+  micro_context->DeallocateTempTfLiteTensor(input);
+  micro_context->DeallocateTempTfLiteTensor(output);
+  return kTfLiteOk;
+}
 }  // namespace
 
 TfLiteRegistration Register_SOFTMAX() {
-  return tflite::micro::RegisterOp(SoftmaxInit, SoftmaxPrepare, SoftmaxEval);
+  return tflite::micro::RegisterOp(SoftmaxInit, SoftmaxPrepareNpu, SoftmaxEval);
 }
 
 }  // namespace tflite

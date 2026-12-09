@@ -13,21 +13,22 @@ A7-100T at 65 MHz. All results are bit-exact with the golden outputs.
 | + ROWOP engine | 59 M | SOFTMAX and MEAN row sums on the NPU |
 | + fixed-point MEAN tail | 50.8 M | no soft-float in MEAN |
 | + Prepare-time RSQRT/TANH tables | 48.1 M | |
-| + hardware cache coherence | **40.5 M** | NPU invalidates the D-cache lines it writes |
+| + hardware cache coherence | 40.5 M | NPU invalidates the D-cache lines it writes |
+| + all LUTs built in Prepare, hot code grouped by the linker | **36.6 M** | sample 0 no longer pays for table builds |
 
 Full grading-style run (`make run`, 8,000,000-byte arena, unmodified
 `build_SoC.tcl`, WNS +0.133 ns at 65 MHz):
 
 | Samples | Result | Cycles |
 |---|---|---|
-| 0–4 | all PASS | 40.5 M, 36.4 M, 36.4 M, 36.5 M, 36.6 M |
-| Total | 5 / 5 PASS | **186.5 M** (2.87 s) |
+| 0–4 | all PASS | 36.6 M, 36.5 M, 36.5 M, 36.5 M, 36.7 M |
+| Total | 5 / 5 PASS | **182.7 M** (2.81 s) |
 
 Per-round history, including failed attempts, is in [`NOTES.md`](../NOTES.md).
 The rules for which files may change are in [`CLAUDE.md`](../CLAUDE.md).
 
 The course's baseline log is 263.17 G cycles for 5 samples, so this is about
-1,410x faster.
+1,440x faster.
 
 ## 1. Overview
 
@@ -191,6 +192,24 @@ APP_DEFINES += -DOP_PROFILE -DMODEL_SAMPLE_LIMIT=1   # optional
 `Platform/sw/runtime/linker.ld` also places `.sdata/.sbss/.srodata` inside
 the zeroed `.data/.bss` sections. Before that fix, small static variables
 started with garbage.
+
+**Code and data layout matter (about 2%).** The CPU has a 16 KB 2-way
+I-cache, and the per-node code was spread over about 70 KB. An unrelated
+code change could therefore move the 5-sample total by ±1%. Code placement
+even changed the NPU time of memory-bound EWISE ops. `linker.ld` now handles
+this:
+- It puts the hot code (NPU driver, interpreter loop, the kernels this model
+  uses) first in `.text`.
+- It puts `.rodata` and `.bss` (tensor arena first) at fixed addresses.
+
+If you add a kernel that runs per node, add its object file to the hot list.
+To compare two versions, look at the steady-state samples (1–4). A board
+re-run of the same binary varies by only about 0.1 M.
+
+Every table (EWISE LUTs, softmax exp tables, row-sum table) is built in the
+kernels' Prepare (`npu_binary_prewarm`, `fast_softmax_prewarm`,
+`fast_row_sums_prewarm`). The host simulation prints how many tables were
+built during Invoke, and that number should be 0.
 
 | Flow | Command | Time |
 |---|---|---|

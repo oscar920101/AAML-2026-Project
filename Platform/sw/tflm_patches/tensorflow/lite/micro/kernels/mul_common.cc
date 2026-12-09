@@ -91,7 +91,21 @@ TfLiteStatus MulPrepare(TfLiteContext* context, TfLiteNode* node) {
   TFLITE_DCHECK(node->user_data != nullptr);
   OpDataMul* data = static_cast<OpDataMul*>(node->user_data);
 
-  return CalculateOpDataMul(context, node, params, data);
+  TF_LITE_ENSURE_OK(context, CalculateOpDataMul(context, node, params, data));
+
+  // build the NPU LUTs for this op's quantization ahead of the first Invoke
+  MicroContext* micro_context = GetMicroContext(context);
+  TfLiteTensor* input1 = micro_context->AllocateTempInputTensor(node, 0);
+  TF_LITE_ENSURE(context, input1 != nullptr);
+  if (input1->type == kTfLiteInt8) {
+    tflite::ArithmeticParams p = {};
+    p.input1_offset = -data->input1_zero_point;
+    p.input2_offset = -data->input2_zero_point;
+    p.output_shift = data->output_shift;
+    npu_binary_prewarm(NPU_BIN_MUL, p);
+  }
+  micro_context->DeallocateTempTfLiteTensor(input1);
+  return kTfLiteOk;
 }
 
 TfLiteStatus EvalMulQuantizedReference(TfLiteContext* context, TfLiteNode* node,

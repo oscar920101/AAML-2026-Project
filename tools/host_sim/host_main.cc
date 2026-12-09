@@ -19,6 +19,7 @@
 
 #include "model_data.h"
 #include "model_io.h"
+#include "npu_tflm.h"
 #include "tensorflow/lite/micro/micro_interpreter.h"
 #include "tensorflow/lite/micro/micro_profiler_interface.h"
 #include "tensorflow/lite/schema/schema_generated.h"
@@ -92,6 +93,8 @@ int main(int argc, char** argv) {
     return 1;
   }
   printf("arena used: %u bytes\n", (unsigned)interpreter.arena_used_bytes());
+  const uint32_t lut_builds_prepare = g_npu_lut_builds;
+  printf("LUTs built in Prepare: %u\n", (unsigned)lut_builds_prepare);
   TfLiteTensor* in0 = interpreter.input(0);
   TfLiteTensor* in1 = interpreter.input(1);
   TfLiteTensor* out = interpreter.output(0);
@@ -111,6 +114,10 @@ int main(int argc, char** argv) {
     model_io_verify_output(out, s);
     printf("host time: %.1f ms\n", ms);
   }
+  // every table should come from Prepare; one built in Invoke means a
+  // kernel's Prepare hook missed it (costs cycles in the first sample)
+  printf("LUTs built in Invoke: %u\n",
+         (unsigned)(g_npu_lut_builds - lut_builds_prepare));
   print_profile_summary();
   if (prof) profiler.Print();
   return 0;

@@ -15,6 +15,10 @@
 
 #include "tensorflow/lite/kernels/internal/types.h"
 
+// Called from SOFTMAX Prepare: builds the tables for these parameters ahead
+// of the first Invoke (optional; fast_softmax_int8 builds missing ones).
+void fast_softmax_prewarm(const tflite::SoftmaxParams& params);
+
 // outer rows of 'depth' elements each, int8 in and out
 void fast_softmax_int8(const tflite::SoftmaxParams& params, int outer, int depth,
                        const int8_t* in, int8_t* out);

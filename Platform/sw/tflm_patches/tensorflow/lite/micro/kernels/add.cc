@@ -167,8 +167,33 @@ TfLiteStatus AddEval(TfLiteContext* context, TfLiteNode* node) {
   return kTfLiteOk;
 }
 
+// Stock Prepare, then build the NPU LUTs for this op's quantization so the
+// first Invoke does not have to.
+TfLiteStatus AddPrepareNpu(TfLiteContext* context, TfLiteNode* node) {
+  TF_LITE_ENSURE_OK(context, AddPrepare(context, node));
+  MicroContext* micro_context = GetMicroContext(context);
+  TfLiteTensor* output =
+      micro_context->AllocateTempOutputTensor(node, kAddOutputTensor);
+  TF_LITE_ENSURE(context, output != nullptr);
+  if (output->type == kTfLiteInt8) {
+    const OpDataAdd* data = static_cast<const OpDataAdd*>(node->user_data);
+    tflite::ArithmeticParams p = {};
+    p.left_shift = data->left_shift;
+    p.input1_offset = data->input1_offset;
+    p.input1_multiplier = data->input1_multiplier;
+    p.input1_shift = data->input1_shift;
+    p.input2_offset = data->input2_offset;
+    p.input2_multiplier = data->input2_multiplier;
+    p.input2_shift = data->input2_shift;
+    p.output_shift = data->output_shift;
+    npu_binary_prewarm(NPU_BIN_ADD, p);
+  }
+  micro_context->DeallocateTempTfLiteTensor(output);
+  return kTfLiteOk;
+}
+
 TfLiteRegistration Register_ADD() {
-  return tflite::micro::RegisterOp(AddInit, AddPrepare, AddEval);
+  return tflite::micro::RegisterOp(AddInit, AddPrepareNpu, AddEval);
 }
 
 }  // namespace tflite

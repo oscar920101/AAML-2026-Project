@@ -20,6 +20,12 @@ bool npu_binary_int8(NpuBinOp op, const tflite::ArithmeticParams& p,
                      const tflite::RuntimeShape& shape2, const int8_t* in2,
                      const tflite::RuntimeShape& out_shape, int8_t* out);
 
+// Called from the kernels' Prepare: builds and caches the LUTs that an int8
+// binary op with these parameters will use (and the shared copy LUT), so
+// that this work is not done during the first Invoke. Optional: Eval builds
+// any missing LUT itself.
+void npu_binary_prewarm(NpuBinOp op, const tflite::ArithmeticParams& p);
+
 // memcpy replacement for large tensor copies (uses the NPU when n >= 8 KB)
 void npu_copy_bytes(void* dst, const void* src, size_t n);
 
@@ -29,5 +35,7 @@ bool npu_transpose_rows_int8(const int* perm, int n, const int* in_dims,
 
 // statistics (calls offloaded / calls that fell back to the reference kernel)
 extern uint32_t g_npu_ew_calls, g_npu_ew_fallbacks;
+// number of LUTs built so far (binary-op, copy, softmax and row-sum tables)
+extern uint32_t g_npu_lut_builds;
 
 #endif  // PLATFORM_SW_PROJECT_NPU_TFLM_H_

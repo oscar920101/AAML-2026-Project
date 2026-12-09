@@ -10,6 +10,7 @@
 #endif
 
 #include "npu.h"
+#include "npu_tflm.h"
 
 // Sum of a row of signed bytes, 4 bytes per load. Each byte is biased by 128
 // (x ^ 0x80) so it becomes unsigned; two 16-bit lanes per 32-bit accumulator
@@ -42,14 +43,20 @@ static int32_t g_sum_lut[512];
 static bool g_sum_lut_ready = false;
 #endif
 
+void fast_row_sums_prewarm() {
+#ifndef NPU_DISABLE_ROWOP
+  if (g_sum_lut_ready) return;
+  for (int i = 0; i < 256; ++i) g_sum_lut[256 + i] = (int8_t)i;
+  npu_cache_clean(g_sum_lut, sizeof(g_sum_lut));
+  g_sum_lut_ready = true;
+  ++g_npu_lut_builds;
+#endif
+}
+
 void fast_row_sums_int8(const int8_t* in, int rows, int inner, int32_t* sums) {
 #ifndef NPU_DISABLE_ROWOP
   if (inner >= 1 && inner <= NPU_RO_MAX_COLS) {
-    if (!g_sum_lut_ready) {
-      for (int i = 0; i < 256; ++i) g_sum_lut[256 + i] = (int8_t)i;
-      npu_cache_clean(g_sum_lut, sizeof(g_sum_lut));
-      g_sum_lut_ready = true;
-    }
+    fast_row_sums_prewarm();
     while (rows > 0) {
       const int n = rows < NPU_RO_MAX_ROWS ? rows : NPU_RO_MAX_ROWS;
       NpuRowop r = {};

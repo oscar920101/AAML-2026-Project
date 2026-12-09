@@ -114,6 +114,7 @@ TfLiteStatus PrepareMeanOrSumHelper(TfLiteContext* context, TfLiteNode* node,
     op_data->output_zp = output->params.zero_point;
     op_data->output_scale = output->params.scale;
   }
+  if (input->type == kTfLiteInt8) fast_row_sums_prewarm();
 
   TF_LITE_ENSURE_OK(
       context,
