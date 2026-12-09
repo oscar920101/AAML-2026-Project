@@ -19,6 +19,7 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
 | 8 | 2026-12-09 | exp/attn-pre-cls → main | Model rewrite passes 3–4. `AAML_ATTN_PRE`: the score chain `MUL(0.125) → ADD(mask) → ADD(c2)` is one EWISE table lookup when the mask is uniform (8 layers). [CLS] row only: the 25 row-wise ops of the last layer after P·V run on row 0. 358 → 280 ops. | 137,593,180 (1965 ms) | 70 MHz | +0.234 ns (same bitstream) | Kept: 5/5 PASS, −11.2%. Host simulation: identical to the stock model on 200 random inputs. |
 | 8u | 2026-12-09 | exp/uniform-attn | Round 8 plus `AAML_UNIFORM_ATTN` in 6 of 8 layers (see notes). The Q/K projections, Q·Kᵀ and the softmax are replaced by one softmax row and one p·V row. 249 ops. | 109,514,768 (1564 ms) | 70 MHz | +0.234 ns (same bitstream) | 5/5 PASS, −20% vs round 8. Not merged yet: it removes the Q/K projections, so it waits for the user's decision. |
 | 9 | 2026-12-09 | exp/mean-tail → main | MEAN tail as a threshold table built in Prepare: 255 step positions of `round(sum/inner*scale+bias)+zp`, then an 8-step binary search per row. Also: tools cleanup (model rewrite tool split into files, `run_eval.sh`, `compare_models.sh`, `list_ops.py`). | 132,270,725 (1889 ms) | 70 MHz | +0.234 ns (same bitstream) | Kept: 5/5 PASS, −3.9%. Host simulation: each table checked against the float expression for every possible row sum. |
+| 10 | 2026-12-09 | exp/mean-direct → main | MEAN tail: a byte table indexed by the clamped row sum (built in Prepare from the round-9 steps when they span ≤ 2048 sums). One load per row instead of an 8-step binary search. | 130,554,229 (1865 ms) | 70 MHz | +0.234 ns (same bitstream) | Kept: 5/5 PASS, −1.3%. A first run of the same code with two unused debug globals gave 1864 ms. |
 
 ## Notes
 
@@ -188,3 +189,42 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
     sample. Prepare is not timed.
   - The model's 34 MEANs all have inner = 512. Rows are 125, or 1 in the
     [CLS]-row layer.
+- Round 10 (MEAN direct table) and measurements from the same session:
+  - **MEAN.** A temporary counter showed the round-9 binary search costing
+    about 94 cycles per row (0.375 M per sample), because of data-dependent
+    branches. The 255 steps of this model's MEANs span at most about 1,300
+    consecutive sums, so Prepare now also builds a byte table indexed by the
+    clamped sum (≤ 2048 bytes; binary search otherwise).
+  - **EWISE CPU overhead** (profiled sample 1). ADD/SUB/MUL/SQD cost about
+    5.4 K non-NPU cycles per call (138 calls). About 2 K of that is inside
+    `npu_binary_int8` (shape folding, LUT lookup). The rest is the TFLM kernel
+    wrapper, the interpreter, and about 1.2 K per op of profiler overhead
+    (profiled 26.59 M vs unprofiled 26.26 M for sample 1). Planning in
+    Prepare would save at most about 0.2 M per sample. Not done yet.
+  - **Async NPU (not possible as is).** The idea was to return after START
+    and WAIT only before the next command or a CPU data access, overlapping
+    the 3–6 K per-op CPU overhead with NPU work. But NPU.v raises
+    `coh_req_o` only while the CPU is stalled in WAIT (the D-cache COH state
+    assumes no CPU traffic). So the NPU writer would stall until the WAIT.
+    This needs a change to the coherence arbitration in the CPU, so it
+    waits for the user's decision.
+  - **75 MHz analysis** (70 MHz routed checkpoint, paths with slack < 0.95 ns):
+    - ROWOP `ld_i` → `rmax` / `lmax` (0.234 ns, 13 levels: the row-max
+      compare chain).
+    - D-cache tag lookup: `cs` / `mem_fast_active` → index mux (3 LUTs,
+      fanout 360) → distributed tag RAM → compare → hit → stall → EX
+      register / instruction queue CE / LRU WE / WB load data (0.28–0.85 ns,
+      ~1,000 endpoints).
+    - EX forwarding → branch compare → redirect → instruction queue CE
+      (0.345 ns).
+    - The SRT divider (0.995 ns, borderline).
+    - About 1 ns has to be cut in several places, some of them by changing
+      CPU pipeline timing. Not started.
+  - **Where the remaining time goes** (sample 1, about 26 M):
+    - FC 16.1 M is at about 97% of the 200 MAC/cycle peak.
+    - LayerNorm is about 15 passes over 64 KB each, about 4 M (17 LNs).
+    - HEAD_BMM Q·Kᵀ (K = 64) is limited by the 2 requant lanes (100
+      cycles/tile vs 64 for compute).
+    - Only 14 of 240 DSPs are free, so the hardware options (fused LN
+      engine, wider EWISE, more requant lanes) are resource trade-offs for
+      the user to decide.

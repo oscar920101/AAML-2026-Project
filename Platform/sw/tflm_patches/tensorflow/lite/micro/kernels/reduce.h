@@ -22,6 +22,8 @@ limitations under the License.
 #include "tensorflow/lite/c/common.h"
 #include "tensorflow/lite/kernels/internal/types.h"
 
+struct MeanTailTable;  // project: Platform/sw/project/fast_reduce.h
+
 namespace tflite {
 
 extern const int kMaxNumberOfAxis;
@@ -40,7 +42,7 @@ struct OpDataReduce {
   int num_axis;
   // project: int8 MEAN over the last axis, output as a function of the row
   // sum (fast_reduce.h); nullptr if not applicable. Set in Prepare.
-  const int32_t* mean_tail_table;
+  const ::MeanTailTable* mean_tail_table;
 };
 
 TfLiteStatus PrepareMaxHelper(TfLiteContext* context, TfLiteNode* node,

@@ -119,12 +119,12 @@ static TfLiteStatus PrepareMeanTailTable(TfLiteContext* context,
   }
   const int inner = LastAxisInner(input->dims, GetTensorData<int>(axis), op_data->num_axis);
   if (inner <= 0) return kTfLiteOk;
-  int32_t* table = static_cast<int32_t*>(
-      context->AllocatePersistentBuffer(context, kMeanTailTableSize * sizeof(int32_t)));
+  MeanTailTable* table = static_cast<MeanTailTable*>(
+      context->AllocatePersistentBuffer(context, sizeof(MeanTailTable)));
   TF_LITE_ENSURE(context, table != nullptr);
   const float scale = op_data->input_scale / op_data->output_scale;
   const float bias = -op_data->input_zp * scale;
-  if (fast_mean_tail_table(inner, scale, bias, op_data->output_zp, table)) {
+  if (fast_mean_tail_build(inner, scale, bias, op_data->output_zp, table)) {
     op_data->mean_tail_table = table;
   }
   return kTfLiteOk;
@@ -205,7 +205,7 @@ TfLiteStatus QuantizedMeanOrSum(TfLiteContext* context, TfLiteNode* node,
       fast_row_sums_int8(reinterpret_cast<const int8_t*>(tflite::micro::GetTensorData<T>(input)),
                          rows, inner, temp_sum);
       if (op_data->mean_tail_table != nullptr) {
-        fast_mean_tail_lookup(temp_sum, rows, op_data->mean_tail_table, out);
+        fast_mean_tail_lookup(temp_sum, rows, *op_data->mean_tail_table, out);
       } else {
         const float scale = op_data->input_scale / op_data->output_scale;
         const float bias = -op_data->input_zp * scale;

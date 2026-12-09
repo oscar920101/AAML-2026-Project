@@ -123,31 +123,60 @@ int32_t first_sum_at_least(const MeanTail& f, int v, int32_t lo, int32_t hi,
   }
   return above;
 }
+
+// output for row sum s: the largest k with steps[k] <= s, minus 128
+inline int8_t lookup_steps(const int32_t* steps, int32_t s) {
+  int k = 0;  // steps[0] = INT32_MIN <= s
+  for (int half = kMeanTailSteps / 2; half > 0; half >>= 1)
+    if (steps[k + half] <= s) k += half;
+  return (int8_t)(k - 128);
+}
+
+// Fill the direct table if all steps lie in a narrow range of sums. Below
+// steps[1] the output is -128; from the last finite step on it is constant.
+void build_direct(MeanTailTable* t) {
+  t->direct_len = 0;
+  int kmax = 0;  // last k with a finite step
+  for (int k = 1; k < kMeanTailSteps; ++k)
+    if (t->steps[k] != INT32_MAX) kmax = k;
+  if (kmax == 0) {  // every sum gives -128
+    t->lo = t->hi = 0;
+  } else {
+    t->lo = t->steps[1] - 1;  // output -128 here and below
+    t->hi = t->steps[kmax];   // output kmax - 128 here and above
+  }
+  const int64_t len = (int64_t)t->hi - t->lo + 1;
+  if (len > kMeanTailMaxDirect) return;
+  for (int32_t i = 0; i < (int32_t)len; ++i) t->direct[i] = lookup_steps(t->steps, t->lo + i);
+  t->direct_len = (int32_t)len;
+}
 }  // namespace
 
-bool fast_mean_tail_table(int inner, float scale, float bias, int32_t zp,
-                          int32_t* table) {
+bool fast_mean_tail_build(int inner, float scale, float bias, int32_t zp,
+                          MeanTailTable* t) {
   if (inner <= 0 || !(scale > 0.0f)) return false;
   const MeanTail f = {inner, scale, bias, zp};
   const int32_t lo = -128 * inner, hi = 127 * inner;  // all possible row sums
-  table[0] = INT32_MIN;
-  int32_t from = lo;  // thresholds are non-decreasing
-  for (int k = 1; k < kMeanTailTableSize; ++k) {
+  t->steps[0] = INT32_MIN;
+  int32_t from = lo;  // steps are non-decreasing
+  for (int k = 1; k < kMeanTailSteps; ++k) {
     const int v = k - 128;
     // where round(sum / inner * scale + bias) + zp crosses v - 0.5
     const double est = ((v - 0.5 - zp) - (double)bias) / (double)scale * inner;
     const int32_t guess = est < lo ? lo : (est > hi ? hi : (int32_t)est);
-    const int32_t t = first_sum_at_least(f, v, from, hi, guess);
-    table[k] = t > hi ? INT32_MAX : t;
-    from = t > hi ? hi : t;
+    const int32_t s = first_sum_at_least(f, v, from, hi, guess);
+    t->steps[k] = s > hi ? INT32_MAX : s;
+    from = s > hi ? hi : s;
   }
+  build_direct(t);
 #ifdef HOST_SIM
   // exhaustive check against the reference over every possible row sum
   for (int32_t s = lo; s <= hi; ++s) {
     int8_t got;
-    fast_mean_tail_lookup(&s, 1, table, &got);
-    if (got != mean_tail_ref(s, inner, scale, bias, zp)) {
-      fprintf(stderr, "fast_mean_tail_table mismatch: sum=%d\n", (int)s);
+    fast_mean_tail_lookup(&s, 1, *t, &got);
+    const int8_t want = mean_tail_ref(s, inner, scale, bias, zp);
+    if (got != want || lookup_steps(t->steps, s) != want) {
+      fprintf(stderr, "fast_mean_tail_build mismatch: sum=%d\n", (int)s);
       abort();
     }
   }
@@ -155,14 +184,16 @@ bool fast_mean_tail_table(int inner, float scale, float bias, int32_t zp,
   return true;
 }
 
-void fast_mean_tail_lookup(const int32_t* sums, int rows, const int32_t* table,
+void fast_mean_tail_lookup(const int32_t* sums, int rows, const MeanTailTable& t,
                            int8_t* out) {
-  for (int r = 0; r < rows; ++r) {
-    const int32_t s = sums[r];
-    // largest i with table[i] <= s (table[0] = INT32_MIN, so i >= 0)
-    int i = 0;
-    for (int step = kMeanTailTableSize / 2; step > 0; step >>= 1)
-      if (table[i + step] <= s) i += step;
-    out[r] = (int8_t)(i - 128);
+  if (t.direct_len > 0) {
+    const int32_t lo = t.lo, hi = t.hi;
+    for (int r = 0; r < rows; ++r) {
+      int32_t s = sums[r];
+      s = s < lo ? lo : (s > hi ? hi : s);
+      out[r] = t.direct[s - lo];
+    }
+  } else {
+    for (int r = 0; r < rows; ++r) out[r] = lookup_steps(t.steps, sums[r]);
   }
 }

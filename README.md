@@ -90,7 +90,9 @@ Please specify any additional comment you want the TAs to know when grading your
     `project/fast_reduce.cc`) tabulates its float tail
     `round(sum/inner*scale+bias)+zp`. The output is a non-decreasing step
     function of the row sum, so 255 thresholds describe it completely. They
-    are found by evaluating the stock expression. Eval does an 8-step binary
-    search per row. The host simulation checks the table against the stock
-    expression for every possible row sum.
+    are found by evaluating the stock expression. When they span at most 2048
+    consecutive sums, as in this model, Prepare also expands them into a
+    byte table indexed by the clamped sum. Eval then does one load per row;
+    otherwise it does an 8-step binary search. The host simulation checks
+    both against the stock expression for every possible row sum.
 - **Design notes:** see [`docs/NPU_DESIGN.md`](docs/NPU_DESIGN.md).
