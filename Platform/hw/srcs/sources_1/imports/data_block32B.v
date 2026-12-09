@@ -40,20 +40,22 @@ module data_block32B(
     reg [31:0] data_i[0:7];
     
     // write policy //
+    // cpu_wr (a store hit, IDLE/RECOMP) and mem_wr (a line fill, RMEND) are
+    // never high together. The write data only matters where wea is set, so
+    // it is selected by mem_wr alone (timing: cpu_wr, which comes from the
+    // tag compare, then drives only the byte enables).
     integer i;
     always@(*)begin
         for(i = 0; i < 8 ; i = i + 1)begin
-            if(cpu_wr)begin
-                wea[i] = word_ena[i] ? mask : 0;
-                data_i[i] = word_ena[i] ? cpu_data_i : 0; end
-            else if(mem_wr)begin
+            if(cpu_wr)
+                wea[i] = word_ena[i] ? mask : 4'b0000;
+            else if(mem_wr)
                 wea[i] = 4'hf;
-                data_i[i] = mem_data_i[i*32 + 31 -: 32]; end
-            else begin
-            wea[i] = 4'b0000;
-            data_i[i] = 32'h00000000; end
-        end 
-    end    
+            else
+                wea[i] = 4'b0000;
+            data_i[i] = mem_wr ? mem_data_i[i*32 + 31 -: 32] : cpu_data_i;
+        end
+    end
 
     genvar j;
     generate

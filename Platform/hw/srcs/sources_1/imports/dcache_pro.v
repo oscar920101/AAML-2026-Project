@@ -485,15 +485,21 @@ module dcache_pro(
 	// output logic
     assign dcache_rdy_o = (cs == IDLE);
     
-    // always@(posedge clk or negedge rst_n)begin
-        // if(!rst_n)
-            // data_o_sel <= 0;
-        // else 
-			// data_o_sel <= match1;
-    // end
-    
+	// Way select for the load data (timing). cpu_data_o is only read on the
+	// cycle dcache_data_vld_o is high, i.e. one cycle after data_vld, when the
+	// data BRAMs return the word read at that cycle's index. data_o_sel is
+	// that same cycle's match1 (the old code recomputed it from the tag RAMs
+	// at the held address, which gives the same way: tags are not written
+	// in IDLE or RECOMP, the only states that set data_vld for a read).
+    always@(posedge clk or negedge rst_n)begin
+        if(!rst_n)
+            data_o_sel <= 0;
+        else
+			data_o_sel <= match1;
+    end
+
     always@(*)begin
-            cpu_data_o = match1 ? cpu_data_o1 : cpu_data_o0;
+            cpu_data_o = data_o_sel ? cpu_data_o1 : cpu_data_o0;
     end
 	
 	always@(posedge clk or negedge rst_n)begin

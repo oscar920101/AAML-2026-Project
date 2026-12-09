@@ -93,6 +93,15 @@ module NPU (
     assign M_AXI_ARQOS   = 4'b0000;
     assign M_AXI_ARUSER  = 16'h0000;
 
+    // Local reset tree (timing), as in CPU.v: asserted asynchronously,
+    // released two clock edges after rst_n, replicated next to its loads.
+    reg rst_n_q1;
+    (* max_fanout = 300 *) reg npu_rst_n;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin rst_n_q1 <= 1'b0; npu_rst_n <= 1'b0;     end
+        else        begin rst_n_q1 <= 1'b1; npu_rst_n <= rst_n_q1; end
+    end
+
     // ------------------------------------------------------------------
     // register file
     // ------------------------------------------------------------------
@@ -109,8 +118,8 @@ module NPU (
     reg        gemm_start, ewise_start, rowop_start;
     wire       gemm_done, ewise_done, rowop_done;
 
-    always @(posedge clk or negedge rst_n) begin
-        if (!rst_n) begin
+    always @(posedge clk or negedge npu_rst_n) begin
+        if (!npu_rst_n) begin
             for (i = 0; i < 32; i = i + 1) regs[i] <= 32'd0;
             NPU_out <= 32'd0; NPU_done <= 1'b0;
             op_busy <= 1'b0; wait_pend <= 1'b0; op_cycles <= 32'd0;
@@ -190,7 +199,7 @@ module NPU (
     wire [63:0] seg_data   = e_seg_valid ? e_seg_data   : r_seg_valid ? r_seg_data   : g_seg_data;
 
     npu_rowop u_rowop (
-        .clk(clk), .rst_n(rst_n), .start(rowop_start), .done(rowop_done),
+        .clk(clk), .rst_n(npu_rst_n), .start(rowop_start), .done(rowop_done),
         .cfg_x_addr(regs[0]), .cfg_x_stride(regs[1]),
         .cfg_y_addr(regs[4]), .cfg_y_stride(regs[5]),
         .cfg_lut_addr(regs[6]), .cfg_flags(regs[7]),
@@ -202,7 +211,7 @@ module NPU (
     );
 
     npu_ewise u_ewise (
-        .clk(clk), .rst_n(rst_n), .start(ewise_start), .done(ewise_done),
+        .clk(clk), .rst_n(npu_rst_n), .start(ewise_start), .done(ewise_done),
         .cfg_a_addr(regs[0]), .cfg_a_stride(regs[1]),
         .cfg_b_addr(regs[2]), .cfg_b_stride(regs[3]),
         .cfg_y_addr(regs[4]), .cfg_y_stride(regs[5]),
@@ -217,7 +226,7 @@ module NPU (
     );
 
     npu_gemm u_gemm (
-        .clk(clk), .rst_n(rst_n), .start(gemm_start), .done(gemm_done),
+        .clk(clk), .rst_n(npu_rst_n), .start(gemm_start), .done(gemm_done),
         .cfg_x_addr(regs[0]),  .cfg_x_stride(regs[1]),
         .cfg_w_addr(regs[2]),  .cfg_w_stride(regs[3]),
         .cfg_y_addr(regs[4]),  .cfg_y_stride(regs[5]),
@@ -233,7 +242,7 @@ module NPU (
     );
 
     npu_axi_rd #(.MAX_OUT(4)) u_rd (
-        .clk(clk), .rst_n(rst_n),
+        .clk(clk), .rst_n(npu_rst_n),
         .req_valid(rq_valid), .req_ready(rq_ready), .req_addr(rq_addr), .req_len(rq_len), .req_tag(rq_tag),
         .out_valid(rd_valid), .out_data(rd_data), .out_tag(rd_tag), .idle(rd_idle),
         .M_AXI_ARADDR(M_AXI_ARADDR), .M_AXI_ARLEN(M_AXI_ARLEN), .M_AXI_ARVALID(M_AXI_ARVALID),
@@ -245,7 +254,7 @@ module NPU (
     assign coh_req_o = wr_coh_req & wait_pend;
 
     npu_axi_wr #(.DEPTH_LOG2(3)) u_wr (
-        .clk(clk), .rst_n(rst_n),
+        .clk(clk), .rst_n(npu_rst_n),
         .seg_valid(seg_valid), .seg_addr(seg_addr), .seg_nbytes(seg_nbytes), .seg_data(seg_data),
         .seg_space(seg_space), .idle(wr_idle),
         .coh_req(wr_coh_req), .coh_line(coh_line_o), .coh_ack(coh_ack_i),

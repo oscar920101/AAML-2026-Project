@@ -65,6 +65,15 @@ assign predict_hint_o  = en & is_return & (sp != {PTR_W{1'b0}});
 assign predict_valid_o = predict_hint_o & ~clear;
 assign predict_pc_o    = stack[sp - 1'b1];
 
+// The entry above the top, stack[sp], is written for every call in ID, not
+// only when the push fires (timing: keeps en/clear, i.e. the stall and
+// redirect cones, off the 32-bit write enables). Only sp obeys fire, and an
+// entry at or above sp is never read before a firing push writes it again.
+always @(posedge clk) begin
+    if (is_call & (sp != DEPTH[PTR_W-1:0]))
+        stack[sp] <= id_pc_p4;
+end
+
 always @(posedge clk or negedge rst_n) begin
     if (~rst_n) begin
         sp <= {PTR_W{1'b0}};
@@ -75,10 +84,8 @@ always @(posedge clk or negedge rst_n) begin
             // tracked, so its eventual return falls back to the normal
             // EX-verified flush -- a missed prediction opportunity, not a
             // correctness risk.
-            if (sp != DEPTH[PTR_W-1:0]) begin
-                stack[sp] <= id_pc_p4;
+            if (sp != DEPTH[PTR_W-1:0])
                 sp <= sp + 1'b1;
-            end
         end else if (is_return & (sp != {PTR_W{1'b0}})) begin
             sp <= sp - 1'b1;
         end

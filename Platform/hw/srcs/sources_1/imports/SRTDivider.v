@@ -80,8 +80,23 @@ module SRTDivider (
                       (r_r_sign_o[20] ^ r_d_sign_o[20]) & (~r_unsign_o[20]) ? -q_out : q_out; // divide by 0: q = -1
     assign remain = d_zero ? r_r_o[20] : d_one ? 32'b0 : r_r_sign_o[20] & (~r_unsign_o[20]) ? -r_out[31:0] : r_out[31:0]; // divide by 0: r = r_input
 
-    assign DIV_out = r_rem_o[20] ? remain : quotient;
-    assign DIV_done = r_start_o[20];
+    // Output stage (timing): the sign fix-up, remainder shift and
+    // quotient/remainder select are registered, so DIV_out comes straight from
+    // flip-flops instead of feeding EX's result mux through ~20 logic levels.
+    // Latency is one cycle longer; DIV_out is still valid on the DIV_done cycle.
+    reg [31:0] div_out_r;
+    reg        div_done_r;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            div_out_r  <= 32'b0;
+            div_done_r <= 1'b0;
+        end else begin
+            div_out_r  <= r_rem_o[20] ? remain : quotient;
+            div_done_r <= r_start_o[20];
+        end
+    end
+    assign DIV_out  = div_out_r;
+    assign DIV_done = div_done_r;
 
     // stage EX0
     DivideLeftShift m_DivideLeftShift(

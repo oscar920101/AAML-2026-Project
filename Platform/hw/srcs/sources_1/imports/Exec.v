@@ -391,13 +391,17 @@ BypassUnit m_BypassUnit(
 assign bypass_done = bypass_start;
 
 // Branch Unit =================
+// A branch is resolved on its first EX cycle only (Br_done = Br_start, and
+// EX_en follows EX_done), where started == 0 and reg_fwd_data*_o equals
+// current_fwd_data*. Reading current_fwd_data* directly keeps the `started`
+// mux out of the branch compare -> redirect path (timing).
 wire Br_done;
 BranchUnit m_Branch(
     .is_br(is_br_o),
     .is_j(is_j_o),
     .cmp_op(cmp_op_o),
-    .reg_rd_data1(reg_fwd_data1_o),
-    .reg_rd_data2(reg_fwd_data2_o),
+    .reg_rd_data1(current_fwd_data1),
+    .reg_rd_data2(current_fwd_data2),
 
     .br_taken(br_taken_o)
 );

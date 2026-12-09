@@ -23,6 +23,7 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
 | 11 | 2026-12-09 | exp/gather-npu → main | Embedding GATHER (int8 rows of the constant [30522, 512] table) as one identity EWISE copy per row; launches after the first set `NPU_EW_KEEP_LUT` (first software use of that hardware flag; the host NPU model now honours it). | 129,326,081 (1847 ms) | 70 MHz | +0.234 ns (same bitstream) | Kept: 5/5 PASS, −1.0% (−0.245 M per sample; the CPU copy was bound by cache misses). Out-of-range ids or non-constant tables use the stock code. |
 | 12 | 2026-12-09 | exp/uniform-merge → main | Round 8u on top of round 11 (user approved). The uniform pass is on by default in the model rewrite tool (`--no-uniform` turns it off). Readability: the MUL/ADD parameter code shared by `attn_pre.cc` and `uniform_attn.cc` moved to `op_params.{h,cc}`. 249 ops. | 102,416,636 (1463 ms) | 70 MHz | +0.234 ns (same bitstream) | Kept: 5/5 PASS, −20.8%. Host simulation: identical to the stock model on 200 random inputs. |
 | 13 | 2026-12-09 | exp/clock75 → main | 75 MHz. ROWOP row max in two pipeline stages; D-cache RAM index selected by registers set from the next state (one select copy per way); instruction-queue entries written without the flush in their enable. All timing-only (see notes). | 104,791,626 (1397 ms) | 75 MHz | +0.171 ns (new bitstream `out_v7_75.bit`) | Kept: 5/5 PASS, −4.5% in ms (+2.3% cycles: DDR latency is fixed in ns). RTL testbench `tools/hw_sim` passes. First build at 75 MHz met timing. |
+| 14 | 2026-12-09 | exp/clock80 → main | 80 MHz. CPU: local reset trees (CPU and NPU); SRT divider output registered; RAS stack written without `fire`; D-cache data input selected by `mem_wr` only and the way select of `cpu_data_o` registered; branch unit reads the forwarded operands of the current cycle. See notes. | 105,788,759 (1322 ms) | 80 MHz | +0.045 ns (new bitstream `out_v8_80.bit`) | Kept: 5/5 PASS, −5.4% in ms (+1.0% cycles). First build at 80 MHz: −0.807 ns; second build met timing. |
 
 ## Notes
 
@@ -247,3 +248,53 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
     flush (branch redirect) only resets the pointers and count.
   - **Cycles vs ms.** Cycles rose 2.3% (DDR latency is fixed in ns, so it
     costs more cycles at a higher clock), the period fell 6.7%.
+- Round 14 (80 MHz). The first build failed by −0.807 ns. Fixes:
+  - **Reset trees.** `CPU.v` and `NPU.v` each make a local reset (asserted
+    asynchronously, released after 2 cycles, `max_fanout = 300`). The board
+    reset no longer drives thousands of flops directly.
+  - **SRT divider.** The quotient/remainder select is registered
+    (`div_out_r`, `div_done_r`): one more cycle per divide (21 → 22), same
+    result.
+  - **RAS.** The stack entry is written on a call regardless of `fire`; the
+    stack pointer still obeys `fire`, so a dropped call leaves an unused
+    entry above `sp`.
+  - **D-cache data.** `data_block32B` selects its RAM write data by `mem_wr`
+    only (refill vs CPU store). `data_o_sel <= match1` picks the way of
+    `cpu_data_o` from a register. This is correct because the data is only
+    used on the `dcache_data_vld_o` cycle, one cycle after the lookup.
+  - **Branch unit.** It reads `current_fwd_data1/2` (the forwarded operands
+    of this cycle). A branch resolves only in its first EX cycle
+    (`started == 0`), where these are the same values as before.
+  - Tool: `tools/hw_build_only.sh` builds the bitstream like `make prog`
+    without programming the board.
+- Findings 2026-12-09 night (not implemented):
+  - **Padding skip is not exact for this model.** SUB(1, mask) has scale
+    39.2 / zp 127, so mask 0 and mask 1 quantize to the same value (127). The
+    attention mask has no effect, and padding tokens take part in every
+    softmax. Skipping rows at or after the valid length would have halved
+    the time for the public samples (lengths 12, 2, 20, 45, 125). Do not
+    retry.
+  - **Profile at 75 MHz** (sample 1, 20.9 M): FC 13.5 M (NPU 13.35 M), MUL
+    2.2 M, ADD 1.5 M, MEAN 0.9 M, SUB 0.7 M, SQD 0.66 M, attention ops
+    1.1 M. NPU busy 19.4 M; CPU-only 1.5 M.
+  - **FC efficiency by shape** (trace, sample 0):
+    - 125×512×2048: 97.1%.
+    - 125×2048×512: 90.5%. The 69 K overhead per op is loading X (125×2048 B
+      at 4 B/cycle).
+    - 125×512×512: 90.1% (18 K of X load).
+    - The m = 1 FCs (7× 512×512, 512×2048, 2048×512) take about 1.0 M in
+      total and are bound by weight bandwidth (4 B/cycle over AXI).
+  - **GEMM ordering.** GEMM runs group-outer (8 columns) and pass-inner
+    (25 rows), and compute waits for all of X, so starting early would only
+    overlap group 0 (about 10 K of 64 K). The real fix is to keep X on chip:
+    an FFN1 → FFN2 fusion that writes FC1's output into the X banks would save
+    about 0.45 M per sample (about 2%). Skipping the X reload for Q/K/V,
+    which share one input, would save about 64 K per sample.
+  - **4-lane EWISE.** In 4 of the 6 big LayerNorm passes one input is
+    broadcast (1 B/elem read), so a 4-lane EWISE could run them at 4 elements
+    per cycle. That would save about 1.1–1.3 M per sample (about 6%), but
+    needs about 10 DSPs (14 are free): a decision for the user.
+  - **LayerNorm rows repeat.** `rg = r·γ` has only 4–22 distinct rows out of
+    125, and `m·rg` and `β − m·rg` have 11–81 (host simulation, sample 0).
+    Using this needs a per-row B address in the consumer passes (`x·rg`,
+    `+t`). Estimated at about 2% for a lot of complexity, so not done.

@@ -70,6 +70,18 @@ module CPU(
     output        npu_coh_ack
 );
 
+    // Local reset tree (timing). The block design's reset reached about 12 K
+    // CPU flip-flops from one register over ~12 ns of routing. It is
+    // re-registered here: asserted asynchronously as before, released two
+    // clock edges after the block design releases it. max_fanout lets
+    // synthesis replicate the last register next to its loads.
+    reg rst_n_q1;
+    (* max_fanout = 300 *) reg cpu_rst_n;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin rst_n_q1 <= 1'b0; cpu_rst_n <= 1'b0;     end
+        else        begin rst_n_q1 <= 1'b1; cpu_rst_n <= rst_n_q1; end
+    end
+
     wire        cpu_req_inst;
     wire        cpu_inst_rdy;
     wire [31:0] cpu_inst_pc;
@@ -93,7 +105,7 @@ module CPU(
 
     Frontend_top u_Frontend (
         .clk              (clk),
-        .rst_n            (rst_n),
+        .rst_n            (cpu_rst_n),
 
         .redirect_valid_i (cpu_redirect_valid),
         .redirect_pc_i    (cpu_redirect_pc),
@@ -122,7 +134,7 @@ module CPU(
 
     Backend_top u_Backend (
         .clk              (clk),
-        .rst_n            (rst_n),
+        .rst_n            (cpu_rst_n),
 
         .inst_rdy_i       (cpu_inst_rdy),
         .inst_pc_i        (cpu_inst_pc),
