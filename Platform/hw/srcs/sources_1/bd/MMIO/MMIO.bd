@@ -1741,6 +1741,17 @@
             "direction": "I",
             "left": "31",
             "right": "0"
+          },
+          "coh_req_o": {
+            "direction": "O"
+          },
+          "coh_line_o": {
+            "direction": "O",
+            "left": "26",
+            "right": "0"
+          },
+          "coh_ack_i": {
+            "direction": "I"
           }
         },
         "addressing": {
@@ -2090,6 +2101,17 @@
             "direction": "O",
             "left": "31",
             "right": "0"
+          },
+          "npu_coh_req": {
+            "direction": "I"
+          },
+          "npu_coh_line": {
+            "direction": "I",
+            "left": "26",
+            "right": "0"
+          },
+          "npu_coh_ack": {
+            "direction": "O"
           }
         },
         "addressing": {
@@ -2281,6 +2303,12 @@
           "icache_axiBus_bridge_0/mem_addr"
         ]
       },
+      "CPU_0_npu_coh_ack": {
+        "ports": [
+          "CPU_0/npu_coh_ack",
+          "NPU_0/coh_ack_i"
+        ]
+      },
       "CPU_0_npu_funct3": {
         "ports": [
           "CPU_0/npu_funct3",
@@ -2332,6 +2360,18 @@
         "ports": [
           "NPU_0/NPU_out",
           "CPU_0/npu_out"
+        ]
+      },
+      "NPU_0_coh_line_o": {
+        "ports": [
+          "NPU_0/coh_line_o",
+          "CPU_0/npu_coh_line"
+        ]
+      },
+      "NPU_0_coh_req_o": {
+        "ports": [
+          "NPU_0/coh_req_o",
+          "CPU_0/npu_coh_req"
         ]
       },
       "clk_in_1": {
@@ -2460,10 +2500,10 @@
           "icache_axiBus_bridge_0/aclk",
           "axi_uartlite_0/s_axi_aclk",
           "cpu_psr/slowest_sync_clk",
-          "CPU_0/clk",
           "jtag_axi_0/aclk",
-          "NPU_0/clk",
-          "smartconnect_0/aclk"
+          "smartconnect_0/aclk",
+          "CPU_0/clk",
+          "NPU_0/clk"
         ]
       },
       "mig_7series_0_ui_clk1": {

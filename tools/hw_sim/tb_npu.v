@@ -27,10 +27,16 @@ module tb_npu;
     reg         awready = 0, wready = 0, bvalid = 0, arready = 0, rvalid = 0, rlast = 0;
     reg  [31:0] rdata = 0;
 
+    // D-cache coherence port
+    wire        coh_req;
+    wire [26:0] coh_line;
+    reg         coh_ack = 0;
+
     NPU dut (
         .clk(clk), .rst_n(rst_n),
         .rs1_i(rs1), .rs2_i(rs2), .NPU_out(npu_out), .NPU_start(start), .NPU_done(npu_done),
         .funct3_i(f3), .funct7_i(f7),
+        .coh_req_o(coh_req), .coh_line_o(coh_line), .coh_ack_i(coh_ack),
         .M_AXI_AWADDR(awaddr), .M_AXI_AWLEN(awlen), .M_AXI_AWSIZE(), .M_AXI_AWBURST(),
         .M_AXI_AWLOCK(), .M_AXI_AWCACHE(), .M_AXI_AWPROT(), .M_AXI_AWQOS(), .M_AXI_AWUSER(),
         .M_AXI_AWVALID(awvalid), .M_AXI_AWREADY(awready),
@@ -80,6 +86,33 @@ module tb_npu;
     always @(*) begin
         rdata = {mem[off(r_addr)+3], mem[off(r_addr)+2], mem[off(r_addr)+1], mem[off(r_addr)]};
         rlast = (r_left == 1);
+    end
+
+    // ---------------- D-cache coherence model ----------------
+    // Acks each line request after a random delay (one-cycle pulse) and
+    // records the line; every AXI write burst must only touch lines that
+    // were invalidated earlier in the same case.
+    localparam NLINES = MEM_SIZE / 32;
+    reg inv_done [0:NLINES-1];
+    integer coh_reqs = 0, li, l_lo, l_hi;
+    always @(posedge clk) begin
+        coh_ack <= coh_req && !coh_ack && (STALL ? (($random & 3) == 0) : 1);
+        if (coh_req && coh_ack) begin
+            inv_done[coh_line[16:0]] = 1'b1;   // NLINES = 2^17
+            coh_reqs = coh_reqs + 1;
+        end
+    end
+    always @(posedge clk) begin
+        if (awvalid && awready) begin
+            l_lo = off(awaddr) >> 5;
+            l_hi = (off(awaddr) + 4 * awlen + 3) >> 5;
+            if (l_hi >= NLINES) l_hi = NLINES - 1;
+            for (li = l_lo; li <= l_hi; li = li + 1)
+                if (!inv_done[li]) begin
+                    $display("ERROR: write to line %0d (addr %h) before its invalidation", li, awaddr);
+                    errors = errors + 1;
+                end
+        end
     end
 
     // ---------------- AW / W / B ----------------
@@ -137,6 +170,8 @@ module tb_npu;
         for (c = 0; c < NCASES; c = c + 1) begin
             for (r = 0; r < 18; r = r + 2)
                 cmd(0, r, cfg[c*21 + r], cfg[c*21 + r + 1], res);
+            for (i = 0; i < NLINES; i = i + 1) inv_done[i] = 1'b0;
+            coh_reqs = 0;
             cmd(1, cfg[c*21 + 20], 0, 0, res);
             cmd(2, 0, 0, 0, res);
             yoff = cfg[c*21 + 18]; ylen = cfg[c*21 + 19];
@@ -146,8 +181,9 @@ module tb_npu;
                     if (bad < 8) $display("  case %0d mismatch @%0d: got %h exp %h", c, i, mem[yoff + i], expv[eoff + i]);
                     bad = bad + 1;
                 end
-            $display("case %0d: op=%0d M=%0d K=%0d N=%0d flags=%0d cycles=%0d mismatches=%0d",
-                     c, cfg[c*21+20], cfg[c*21+8], cfg[c*21+9], cfg[c*21+10], cfg[c*21+7], res, bad);
+            $display("case %0d: op=%0d M=%0d K=%0d N=%0d flags=%0d cycles=%0d mismatches=%0d coh_lines=%0d",
+                     c, cfg[c*21+20], cfg[c*21+8], cfg[c*21+9], cfg[c*21+10], cfg[c*21+7], res, bad,
+                     coh_reqs);
             errors = errors + bad;
             eoff = eoff + ylen;
         end

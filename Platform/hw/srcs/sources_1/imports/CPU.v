@@ -60,7 +60,14 @@ module CPU(
     output        npu_start,
     input         npu_done,
     output [3:0]  npu_funct3,
-    output [31:0] npu_funct7
+    output [31:0] npu_funct7,
+
+    //---------------------------------------------------
+    // NPU hardware coherence (non-AXI): D-cache line invalidation
+    //---------------------------------------------------
+    input         npu_coh_req,
+    input  [26:0] npu_coh_line,
+    output        npu_coh_ack
 );
 
     wire        cpu_req_inst;
@@ -172,7 +179,11 @@ module CPU(
         .NPU_start        (npu_start),
         .NPU_done         (npu_done),
         .funct3_o         (npu_funct3),
-        .funct7_o         (npu_funct7)
+        .funct7_o         (npu_funct7),
+
+        .coh_req_i        (npu_coh_req),
+        .coh_line_i       (npu_coh_line),
+        .coh_ack_o        (npu_coh_ack)
     );
 
     assign ibus_req_rm = fe_req_rm & ~cpu_ifetch_hold;

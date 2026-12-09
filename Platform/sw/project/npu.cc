@@ -54,13 +54,35 @@ void npu_prepare_input(const void* p, size_t len) {
   add_clean(p, len);
 }
 
-// Prepare a region the NPU will write. If the NPU overwrites every byte of
-// it (contiguous output), interior lines are simply invalidated and the two
-// partial edge lines written back + invalidated; nothing is needed after the
-// NPU finishes. Otherwise (gaps between rows) clean now and invalidate after.
-// Returns true if an invalidate pass is needed after the NPU op.
+// Prepare a region the NPU will write. Returns true if an invalidate pass is
+// needed after the NPU op.
+//
+// Default (hardware coherence): the NPU invalidates every D-cache line it
+// writes, right before writing it (npu_axi_wr.v -> dcache_pro.v), dropping
+// any dirty copy. Software only has to write back lines the NPU does not
+// overwrite completely, whose other bytes may hold dirty CPU data: the two
+// partial edge lines of a contiguous output, or the whole span of a strided
+// one. Nothing is needed afterwards.
+//
+// -DNPU_SW_COHERENCE (bitstreams without the coherence port): a contiguous
+// output's interior lines are invalidated here and its partial edge lines
+// written back + invalidated; a strided output is cleaned now and
+// invalidated after the op.
 bool npu_prepare_output(void* p, size_t len, bool contiguous) {
   if (len == 0) return false;
+#ifndef NPU_SW_COHERENCE
+#if defined(__riscv)
+  if (!contiguous) {
+    npu_cache_clean(p, len);
+    return false;
+  }
+  const uintptr_t lo = (uintptr_t)p, hi = lo + len;
+  if (lo & (kLine - 1)) cbo_clean((const void*)(lo & ~(kLine - 1)));
+  if (hi & (kLine - 1)) cbo_clean((const void*)((hi - 1) & ~(kLine - 1)));
+#endif
+  (void)contiguous;
+  return false;
+#else   // NPU_SW_COHERENCE
   if (!contiguous) {
     npu_cache_clean(p, len);
     return true;
@@ -82,6 +104,7 @@ bool npu_prepare_output(void* p, size_t len, bool contiguous) {
   for (; a < end; a += kLine) cbo_invalidate((const void*)a);
 #endif
   return false;
+#endif  // NPU_SW_COHERENCE
 }
 
 void npu_finish_output(void* p, size_t len, bool inval_after) {

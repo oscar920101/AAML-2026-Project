@@ -11,21 +11,23 @@ A7-100T at 65 MHz. All results are bit-exact with the golden outputs.
 | + EWISE engine | 156 M | ADD / SUB / MUL / SQUARED_DIFFERENCE on the NPU |
 | + cache tracking, NPU transpose | 136 M | fewer D-cache clean/invalidate passes |
 | + ROWOP engine | 59 M | SOFTMAX and MEAN row sums on the NPU |
-| + fixed-point MEAN tail | **50.8 M** | no soft-float in MEAN |
+| + fixed-point MEAN tail | 50.8 M | no soft-float in MEAN |
+| + Prepare-time RSQRT/TANH tables | 48.1 M | |
+| + hardware cache coherence | **40.5 M** | NPU invalidates the D-cache lines it writes |
 
 Full grading-style run (`make run`, 8,000,000-byte arena, unmodified
-`build_SoC.tcl`, WNS +0.342 ns at 65 MHz):
+`build_SoC.tcl`, WNS +0.133 ns at 65 MHz):
 
 | Samples | Result | Cycles |
 |---|---|---|
-| 0–4 | all PASS | 48.1 M, 44.1 M, 44.1 M, 44.2 M, 44.3 M |
-| Total | 5 / 5 PASS | **224.8 M** (3.46 s) |
+| 0–4 | all PASS | 40.5 M, 36.4 M, 36.4 M, 36.5 M, 36.6 M |
+| Total | 5 / 5 PASS | **186.5 M** (2.87 s) |
 
 Per-round history, including failed attempts, is in [`NOTES.md`](../NOTES.md).
 The rules for which files may change are in [`CLAUDE.md`](../CLAUDE.md).
 
 The course's baseline log is 263.17 G cycles for 5 samples, so this is about
-1,120x faster.
+1,410x faster.
 
 ## 1. Overview
 
@@ -44,8 +46,9 @@ The course's baseline log is 263.17 G cycles for 5 samples, so this is about
   `1 START` launches op `f7` (1 GEMM, 2 EWISE, 3 ROWOP) and returns at once;
   `2 WAIT` blocks until the op finishes and returns its cycle count;
   `3 STATUS` returns the busy bit.
-* The NPU reads and writes DDR directly. The D-cache is not coherent, so the
-  driver cleans and invalidates lines (Section 4).
+* The NPU reads and writes DDR directly. It invalidates the D-cache lines it
+  writes through a dedicated non-AXI port, and the driver cleans the lines
+  the NPU reads (Section 4).
 * The register map and the exact arithmetic of every op are documented in
   [`Platform/sw/project/npu.h`](../Platform/sw/project/npu.h). That header is
   the specification; the RTL, the C model and the testbench all follow it.
@@ -60,7 +63,7 @@ The course's baseline log is 263.17 G cycles for 5 samples, so this is about
 | `npu_rowop.v` | Per-row SOFTMAX (max, exp-sum, reciprocal, scale) and ROWSUM |
 | `npu_requant.v` | Bit-exact TFLM `MultiplyByQuantizedMultiplier` + zero point + clamp (9 stages) |
 | `npu_axi_rd.v` | Read requests {addr, len, tag} → AXI bursts (≤256 beats, no 4 KB crossing); unaligned starts are re-packed |
-| `npu_axi_wr.v` | Byte segments {addr, ≤8 bytes} → AXI writes with strobes |
+| `npu_axi_wr.v` | Byte segments {addr, ≤8 bytes} → AXI writes with strobes; asks the D-cache to invalidate each line before writing it |
 | `npu_ram.v` | BRAM wrappers, X bank (2048+512 words), DSP MAC cell |
 
 ### GEMM (op 1)
@@ -95,8 +98,8 @@ The course's baseline log is 263.17 G cycles for 5 samples, so this is about
 ### Resources and timing (post-route, 65 MHz)
 * The NPU uses 13.0 K LUT, 10.3 K FF, 65 RAMB36, 25 RAMB18 and 226 of the
   240 DSPs.
-* WNS is +0.342 ns with the course's unmodified `build_SoC.tcl` (which must
-  not be changed).
+* WNS is +0.133 ns with the course's unmodified `build_SoC.tcl` (which must
+  not be changed). It was +0.342 ns before the coherence port.
 * The provided CPU's register file used to be written on the falling edge, so
   regfile → ID logic (e.g. the speculative `jalr` target adder) was a
   half-cycle path and the SoC's worst path (−0.002 ns with the NPU added).
@@ -138,15 +141,34 @@ copies it over the TFLM tree.
 ## 4. Cache coherence (important when adding kernels)
 
 The NPU sees DDR, while the CPU may hold dirty lines.
-[`npu.cc`](../Platform/sw/project/npu.cc) handles this:
 
+**Hardware part (writes).**
+* Before `npu_axi_wr` sends the AW for a 32-byte line, it sends that line's
+  address on `coh_req_o/coh_line_o`. The path is NPU → `CPU.v` →
+  `Backend_top.v` → `dcache_pro.v`.
+* The D-cache invalidates the line in a one-cycle `COH` state and acks. Any
+  dirty copy is dropped.
+* Requests go out only while the CPU is stalled in WAIT, and only when the
+  MEM stage is idle (`~mem_busy`). `COH` is entered only from IDLE with no
+  CPU request pending, so the CPU never sees a busy cache. This matters
+  because the cache's ready output is not used by the pipeline.
+* The block design wires this with three extra non-AXI nets.
+
+**Software part, in [`npu.cc`](../Platform/sw/project/npu.cc):**
 * **Inputs:** cleaned before an op, unless the range is *known clean*. A range
   is known clean if it was cleaned or written by the NPU since the last CPU
   kernel ran. Known-clean ranges are tagged with `g_npu_cpu_epoch`.
-* **Outputs:**
-  - Contiguous outputs are invalidated before the op. Partial lines at the
-    edges are cleaned first, and nothing is needed afterwards.
-  - Strided outputs are cleaned before the op and invalidated after it.
+* **Outputs:** only the lines the NPU does not overwrite completely are
+  cleaned (written back) before the op. Their other bytes may hold dirty CPU
+  data, which the hardware invalidate would otherwise drop.
+  - Contiguous outputs: only the two partial lines at the edges.
+  - Strided outputs: the whole span.
+  
+  Nothing is needed after the op.
+* `-DNPU_SW_COHERENCE` restores the old software-only scheme, for a bitstream
+  without the coherence port:
+  - Invalidate contiguous outputs before the op.
+  - Invalidate strided outputs after the op.
 * **Epoch:** the interpreter calls `npu_note_node_done()` after every node
   (patched `micro_graph.cc`). It bumps the epoch unless the node only used
   the NPU.
@@ -187,7 +209,7 @@ change an op's semantics, update the C model in
 |---|---|---|
 | FULLY_CONNECTED | 18.9 M | About 83% of the 200 MAC/cycle peak; compute-bound. More speed needs a higher clock or packing two int8 MACs per DSP. |
 | ADD | 7.5 M | EWISE reads A and B through one 32-bit port. Keep a broadcast row resident instead of re-reading it, and overlap reads and writes better. |
-| npu_cache (all ops) | 7.7 M | Remaining clean/invalidate passes. Track more producer→consumer pairs as known clean. |
+| npu_cache (all ops) | 7.7 M before hardware coherence; most of it is gone now (re-profile) | Remaining input cleans. Track more producer→consumer pairs as known clean. |
 | MUL | 6.1 M | Same as ADD. LayerNorm's gamma/beta are broadcast rows. |
 | TRANSPOSE | 3.4 M | Could be fused into the GEMM X/W loaders (strided reads). |
 | MEAN, SUB, SQD, RSQRT, RESHAPE, BMM, SOFTMAX | 1.5–2.3 M each | LayerNorm is MEAN, SQD, MEAN, ADD, RSQRT, MUL, SUB… and could become one fused NPU op. |

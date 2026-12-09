@@ -140,6 +140,11 @@ extern uint32_t g_npu_cpu_epoch;
 extern bool g_npu_node_npu_only;
 void npu_note_node_done();
 
+// Output coherence: by default the NPU invalidates each D-cache line right
+// before writing it (hardware coherence port, see npu.cc), so outputs only
+// need their partially-written lines cleaned beforehand. Build with
+// -DNPU_SW_COHERENCE for a bitstream without that port.
+//
 // Lower-level pieces for operations made of several NPU calls:
 //   npu_prepare_input(p, len)      clean unless known clean
 //   npu_prepare_output(p, len, contiguous) -> returns 'inval_after'

@@ -23,6 +23,14 @@ module NPU (
     input [ 3:0] funct3_i,
     input [31:0] funct7_i,
 
+    // Hardware coherence (non-AXI, to the CPU's D-cache): before the NPU
+    // writes a 32-byte line, that line is invalidated in the D-cache.
+    // coh_req_o is only raised while the CPU is stalled in WAIT, so the
+    // D-cache has no CPU traffic to arbitrate with.
+    output        coh_req_o,
+    output [26:0] coh_line_o,     // byte address >> 5
+    input         coh_ack_i,      // one-cycle pulse: line invalidated
+
     // AXI4 Master Interface (M_AXI) //
     // AW Channel
     output [31:0] M_AXI_AWADDR,
@@ -233,10 +241,14 @@ module NPU (
         .M_AXI_RVALID(M_AXI_RVALID), .M_AXI_RREADY(M_AXI_RREADY)
     );
 
+    wire wr_coh_req;
+    assign coh_req_o = wr_coh_req & wait_pend;
+
     npu_axi_wr #(.DEPTH_LOG2(3)) u_wr (
         .clk(clk), .rst_n(rst_n),
         .seg_valid(seg_valid), .seg_addr(seg_addr), .seg_nbytes(seg_nbytes), .seg_data(seg_data),
         .seg_space(seg_space), .idle(wr_idle),
+        .coh_req(wr_coh_req), .coh_line(coh_line_o), .coh_ack(coh_ack_i),
         .M_AXI_AWADDR(M_AXI_AWADDR), .M_AXI_AWLEN(M_AXI_AWLEN), .M_AXI_AWVALID(M_AXI_AWVALID),
         .M_AXI_AWREADY(M_AXI_AWREADY), .M_AXI_WDATA(M_AXI_WDATA), .M_AXI_WSTRB(M_AXI_WSTRB),
         .M_AXI_WLAST(M_AXI_WLAST), .M_AXI_WVALID(M_AXI_WVALID), .M_AXI_WREADY(M_AXI_WREADY),

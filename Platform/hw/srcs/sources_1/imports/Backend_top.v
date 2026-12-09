@@ -61,9 +61,14 @@ module Backend_top (
 	output [31:0] rs2_o, 
 	input [31:0] NPU_out,
     output NPU_start, 
-	input NPU_done, 
-	output [ 3:0] funct3_o, 
-	output [31:0] funct7_o
+	input NPU_done,
+	output [ 3:0] funct3_o,
+	output [31:0] funct7_o,
+
+    // NPU hardware coherence: invalidate one D-cache line (see dcache_pro.v)
+    input         coh_req_i,
+    input  [26:0] coh_line_i,
+    output        coh_ack_o
 );
 
 wire EX_done, EX_pc_valid_out, EX_is_br_out, EX_is_j_out, br_taken, EX_fetch_invalid_out;
@@ -683,7 +688,14 @@ wire [4:0]  wb_rd         = MEM_rd;
 wire        wb_reg_wr_en  = mem_writeback_valid ? MEM_mem_rd_en : MEM_reg_wr_en;
 wire [31:0] wb_result     = mem_writeback_valid ? mem_writeback_value : MEM_result;
 
+// NPU line invalidations: the NPU only raises coh_req_i while the CPU is
+// stalled in an NPU WAIT (EX holds the WAIT, so no new mem op can be
+// dispatched); mem_busy (registered) covers an older access still in MEM.
+// dcache_pro.v itself only takes the request in IDLE with no CPU request.
+wire dcache_coh_req = coh_req_i & ~mem_busy;
+
 dcache_pro m_dcache (
+    .coh_req_i         (dcache_coh_req), .coh_line_i        (coh_line_i), .coh_ack_o         (coh_ack_o),
     .clk               (clk), .rst_n             (rst_n), .cpu_daddr_i       (mem_dcache_daddr),
     .cpu_data_i        (mem_dcache_data), .mask_i            (mem_dcache_mask), .cpu_req_wr        (mem_dcache_req_wr),
     .cpu_req_rd        (mem_dcache_req_rd), .cpu_data_o        (dcache_in_value_i), .dcache_rdy_o      (),
