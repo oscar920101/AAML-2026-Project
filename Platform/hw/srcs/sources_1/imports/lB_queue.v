@@ -49,14 +49,25 @@ assign is_full = full;
 assign is_empty = empty;
 assign count_o = count;
 
+// Entry storage. A push writes its entry even on a flush cycle: the flush
+// resets the pointers and the count in the same edge, so that entry is never
+// read. Keeping flush_i (the branch redirect) out of the entries' write enable
+// takes the redirect off the 16 x DATASIZE-bit clock-enable fanout (timing).
+always @(posedge clk_i or negedge rst_n) begin
+    if (~rst_n) begin
+        for (i = 0; i < DEPTH; i = i + 1) begin
+            ram_q[i] <= 0;
+        end
+    end else if (accept && push_i) begin
+        ram_q[wr_ptr] <= data_i;
+    end
+end
+
 always @(posedge clk_i or negedge rst_n) begin
     if (~rst_n) begin
         wr_ptr <= 0;
         rd_ptr <= 0;
         count  <= 0;
-        for (i = 0; i < DEPTH; i = i + 1) begin
-            ram_q[i] <= 0;
-        end
     end else if (flush_i)begin // flush
 		wr_ptr <= 0;
 		rd_ptr <= 0;
@@ -64,7 +75,6 @@ always @(posedge clk_i or negedge rst_n) begin
 	end else begin
         // Push
         if (accept && push_i) begin
-            ram_q[wr_ptr] <= data_i;
             wr_ptr <= (wr_ptr == DEPTH - 1) ? 0 : wr_ptr + 1;
         end
 

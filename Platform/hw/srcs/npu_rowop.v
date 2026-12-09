@@ -148,7 +148,12 @@ module npu_rowop (
     npu_sdp_ram #(.DEPTH(1024), .AW(10)) u_buf (
         .clk(clk), .we({4{buf_we}}), .waddr(buf_wa), .wdata(buf_wd), .raddr(buf_ra), .rdata(buf_rd));
 
-    // max of the valid bytes of an incoming row word
+    // Row max, two pipeline stages (timing):
+    //   stage 1: max of the valid bytes of an incoming row word -> lw_max
+    //   stage 2: running max of the row (lmax); at the row's last word it goes
+    //            to rmax[slot].
+    // rmax is written one cycle after the row counter moves, together with the
+    // buffer write, so it is ready when ld_row_d (below) announces the row.
     wire        ld_last = (ld_i == NWm1);   // NWm1 = NW - 1, registered (timing)
     wire [ 3:0] ld_msk  = ld_last ? tmask : 4'hF;
     wire signed [7:0] lb0 = rd_data[ 7: 0];
@@ -158,12 +163,35 @@ module npu_rowop (
     wire signed [7:0] lm01 = (lb0 > lb1) ? lb0 : lb1;
     wire signed [7:0] lm23 = (lb2 > lb3) ? lb2 : lb3;
     wire signed [7:0] lmw  = (lm01 > lm23) ? lm01 : lm23;
-    wire signed [7:0] lcur = (ld_i == 10'd0 || lmw > lmax) ? lmw : lmax;
+
+    reg               lw_v;       // stage 1 holds a row word
+    reg               lw_first;   // ...that is the row's first word
+    reg               lw_last;    // ...that is the row's last word
+    reg               lw_slot;    // ...of buffer slot ld_row[0]
+    reg  signed [7:0] lw_max;     // max of its valid bytes
+    wire signed [7:0] lcur = (lw_first || lw_max > lmax) ? lw_max : lmax;
+    wire              ld_word = rd_valid && rd_tag == TAG_R && busy && lut_ready && !start;
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            ll_i <= 0; lut_ready <= 1'b0; ld_i <= 0; ld_row <= 0; lmax <= 0;
-            rmax[0] <= 0; rmax[1] <= 0;
+            lw_v <= 1'b0; lw_first <= 1'b0; lw_last <= 1'b0; lw_slot <= 1'b0; lw_max <= 0;
+            lmax <= 0; rmax[0] <= 0; rmax[1] <= 0;
+        end else begin
+            lw_v     <= ld_word;
+            lw_first <= (ld_i == 10'd0);
+            lw_last  <= ld_last;
+            lw_slot  <= ld_row[0];
+            lw_max   <= lmw;
+            if (lw_v) begin
+                if (lw_last) rmax[lw_slot] <= lcur;
+                else         lmax <= lcur;
+            end
+        end
+    end
+
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            ll_i <= 0; lut_ready <= 1'b0; ld_i <= 0; ld_row <= 0;
             buf_we <= 1'b0; buf_wa <= 0; buf_wd <= 0;
         end else begin
             buf_we <= 1'b0;
@@ -181,10 +209,8 @@ module npu_rowop (
                     if (ld_last) begin
                         ld_i <= 0;
                         ld_row <= ld_row + 12'd1;
-                        rmax[ld_row[0]] <= lcur;
                     end else begin
                         ld_i <= ld_i + 10'd1;
-                        lmax <= lcur;
                     end
                 end
             end

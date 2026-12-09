@@ -22,6 +22,7 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
 | 10 | 2026-12-09 | exp/mean-direct → main | MEAN tail: a byte table indexed by the clamped row sum (built in Prepare from the round-9 steps when they span ≤ 2048 sums). One load per row instead of an 8-step binary search. | 130,554,229 (1865 ms) | 70 MHz | +0.234 ns (same bitstream) | Kept: 5/5 PASS, −1.3%. A first run of the same code with two unused debug globals gave 1864 ms. |
 | 11 | 2026-12-09 | exp/gather-npu → main | Embedding GATHER (int8 rows of the constant [30522, 512] table) as one identity EWISE copy per row; launches after the first set `NPU_EW_KEEP_LUT` (first software use of that hardware flag; the host NPU model now honours it). | 129,326,081 (1847 ms) | 70 MHz | +0.234 ns (same bitstream) | Kept: 5/5 PASS, −1.0% (−0.245 M per sample; the CPU copy was bound by cache misses). Out-of-range ids or non-constant tables use the stock code. |
 | 12 | 2026-12-09 | exp/uniform-merge → main | Round 8u on top of round 11 (user approved). The uniform pass is on by default in the model rewrite tool (`--no-uniform` turns it off). Readability: the MUL/ADD parameter code shared by `attn_pre.cc` and `uniform_attn.cc` moved to `op_params.{h,cc}`. 249 ops. | 102,416,636 (1463 ms) | 70 MHz | +0.234 ns (same bitstream) | Kept: 5/5 PASS, −20.8%. Host simulation: identical to the stock model on 200 random inputs. |
+| 13 | 2026-12-09 | exp/clock75 → main | 75 MHz. ROWOP row max in two pipeline stages; D-cache RAM index selected by registers set from the next state (one select copy per way); instruction-queue entries written without the flush in their enable. All timing-only (see notes). | 104,791,626 (1397 ms) | 75 MHz | +0.171 ns (new bitstream `out_v7_75.bit`) | Kept: 5/5 PASS, −4.5% in ms (+2.3% cycles: DDR latency is fixed in ns). RTL testbench `tools/hw_sim` passes. First build at 75 MHz met timing. |
 
 ## Notes
 
@@ -230,3 +231,19 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
     - Only 14 of 240 DSPs are free, so the hardware options (fused LN
       engine, wider EWISE, more requant lanes) are resource trade-offs for
       the user to decide.
+- Round 13 (75 MHz):
+  - **ROWOP.** Stage 1 registers the word max and its flags (first/last
+    word, slot). Stage 2 keeps the running max and writes `rmax[slot]` on the
+    last word. `rmax` now lands one cycle after `ld_row` moves, the same edge
+    as `ld_row_d` and the buffer write, so C_WAIT reads it at the same time
+    as before.
+  - **D-cache index.** `idx_cpu_w0/w1 <= (ns == IDLE)` and `idx_alt` holds the
+    index of the next non-IDLE state: `idx_i` (→ WM/RM, as `hold_idx_i`),
+    the next `walk_idx` (CL_*), or `coh_idx` (COH; the NPU keeps `coh_line`
+    stable while `coh_req` is high). Index = `idx_cpu ? idx_i : idx_alt`:
+    one LUT level instead of three. The duplicated select register
+    (`dont_touch`) splits the 360-load index net per way.
+  - **Instruction queue.** `ram_q` is written on `accept && push_i` alone; the
+    flush (branch redirect) only resets the pointers and count.
+  - **Cycles vs ms.** Cycles rose 2.3% (DDR latency is fixed in ns, so it
+    costs more cycles at a higher clock), the period fell 6.7%.

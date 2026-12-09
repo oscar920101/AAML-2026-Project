@@ -6,7 +6,7 @@
 #
 #   env (all optional):
 #     DEFS      extra APP_DEFINES, e.g. "-DOP_PROFILE -DMODEL_SAMPLE_LIMIT=1"
-#     BIT       bitstream (default: $FINAL/out_v6_70.bit)
+#     BIT       bitstream (default: $FINAL/out_v7_75.bit)
 #     LOG_DIR   where logs go (default: $FINAL/logs/runs)
 #     RISCV_BIN RISC-V gcc bin directory (default: the course toolchain in $HOME)
 #     VIVADO_SETTINGS  Vivado settings64.sh (default: ~/Xilinx/Vivado/2024.1/...)
@@ -15,12 +15,12 @@
 # Output: <LOG_DIR>/final_<name>.log (UART text: PASS lines, cycles, time) and
 # final_<name>.log.console (run_board.py output). The last lines printed are
 #   <name> pass=<n> cycles: <per sample> <total>
-#   Time (70000000 Hz): <ms> ms      <- the number we compare (wall-clock)
+#   Time (75000000 Hz): <ms> ms      <- the number we compare (wall-clock)
 set -u
 NAME=${1:?usage: run_eval.sh <name>}
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 FINAL=$(dirname "$ROOT")
-BIT=${BIT:-$FINAL/out_v6_70.bit}
+BIT=${BIT:-$FINAL/out_v7_75.bit}
 LOG_DIR=${LOG_DIR:-$FINAL/logs/runs}
 RISCV_BIN=${RISCV_BIN:-$HOME/riscv64-unknown-elf-gcc-10.1.0-2020.08.2-x86_64-linux-ubuntu14/bin}
 VIVADO_SETTINGS=${VIVADO_SETTINGS:-$HOME/Xilinx/Vivado/2024.1/settings64.sh}

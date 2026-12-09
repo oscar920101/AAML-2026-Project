@@ -2,8 +2,8 @@
 
 How the accelerator works, how to build and test it, and where the remaining
 time goes. Cycle counts are for one inference (`public_test_0`) on the Arty
-A7-100T (65 MHz up to the last row, then 70 MHz). All results are bit-exact
-with the golden outputs.
+A7-100T (65 MHz, then 70 MHz, then 75 MHz in the last row). All results are
+bit-exact with the golden outputs.
 
 | Version | Cycles / inference | What changed |
 |---|---|---|
@@ -23,21 +23,22 @@ with the golden outputs.
 | + MEAN tail as a Prepare-time threshold table | 27.0 M | no soft-float in MEAN at all |
 | + MEAN tail as a direct byte table | 26.6 M | one load per row |
 | + embedding GATHER as NPU row copies | 26.4 M | no CPU cache misses on the 64 KB copy |
-| + uniform attention (`AAML_UNIFORM_ATTN`, 6 of 8 layers) | **20.6 M** | no Q/K projections, Q·Kᵀ or full softmax there (section 3) |
+| + uniform attention (`AAML_UNIFORM_ATTN`, 6 of 8 layers) | 20.6 M | no Q/K projections, Q·Kᵀ or full softmax there (section 3) |
+| + 75 MHz (CPU and ROWOP timing fixes) | **21.1 M** | 6.7% shorter period; DDR latency costs more cycles |
 
 Full grading-style run (`make run`, 8,000,000-byte arena, unmodified
-`build_SoC.tcl`, WNS +0.234 ns at 70 MHz):
+`build_SoC.tcl`, WNS +0.171 ns at 75 MHz):
 
 | Samples | Result | Cycles |
 |---|---|---|
-| 0–4 | all PASS | 20.6 M, 20.4 M, 20.4 M, 20.4 M, 20.5 M |
-| Total | 5 / 5 PASS | **102.4 M** (1.463 s) |
+| 0–4 | all PASS | 21.1 M, 20.9 M, 20.9 M, 20.9 M, 20.9 M |
+| Total | 5 / 5 PASS | **104.8 M** (1.397 s) |
 
 Per-round history, including failed attempts, is in [`NOTES.md`](../NOTES.md).
 The rules for which files may change are in [`CLAUDE.md`](../CLAUDE.md).
 
 The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
-(about 4,049 s), so this is about 2,770x faster in wall-clock time.
+(about 4,049 s), so this is about 2,900x faster in wall-clock time.
 
 ## 1. Overview
 
@@ -105,20 +106,27 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
 * ROWSUM writes one int32 sum per row. MEAN uses it; its float tail stays on
   the CPU.
 
-### Resources and timing (post-route, 70 MHz)
+### Resources and timing (post-route, 75 MHz)
 * The NPU uses 13.1 K LUT, 11.2 K FF, 65 RAMB36, 25 RAMB18 and 226 of the
-  240 DSPs.
-* WNS is +0.234 ns at 70 MHz with the course's unmodified `build_SoC.tcl`
-  (which must not be changed). At 65 MHz it was +0.133 ns.
+  240 DSPs (70 MHz figures; the 75 MHz changes add a few registers).
+* WNS is +0.171 ns at 75 MHz with the course's unmodified `build_SoC.tcl`
+  (which must not be changed). It was +0.234 ns at 70 MHz and +0.133 ns at
+  65 MHz.
 * Fixes that made 70 MHz fit:
   - NPU: `max_fanout` on the GEMM row-capture enable and X-bank write port;
     `NW - 1` precomputed in ROWOP; EWISE LUT writes registered.
   - CPU: the instruction queue accepts on `~full` only; the D-cache fast-path
     test is registered; the RAS term is ORed into `redirect_valid_o` without
     passing through `redirect_flush` again (README lists the details).
-  - Remaining worst paths at 70 MHz: EX operand forwarding → branch compare
-    → redirect → I-cache/fetch enables, and EX/MEM → D-cache tag lookup →
-    data BRAM write enable. 75 MHz needs about 0.95 ns more.
+* Fixes that made 75 MHz fit (all keep the cycle-level behavior):
+  - ROWOP: the row max is two pipeline stages (word max, then running max).
+  - D-cache: the tag/valid/dirty/LRU RAM index is selected by registers made
+    from the next state, not by decoding `cs` (three LUT levels in front of a
+    360-load net). Each way has its own copy of the select register.
+  - Instruction queue: entries are written without the flush (branch
+    redirect) in their clock enable; a flush resets the pointers anyway.
+  - After these, the worst path reported is inside the MIG memory
+    controller (`u_tempmon`, +0.171 ns).
 * The provided CPU's register file used to be written on the falling edge, so
   regfile → ID logic (e.g. the speculative `jalr` target adder) was a
   half-cycle path and the SoC's worst path (−0.002 ns with the NPU added).
@@ -335,5 +343,6 @@ NOTES.md.
 | SQD, SUB | 1.0 M, 0.8 M | LayerNorm is MEAN, SQD, MEAN, ADD, RSQRT, MUL ×3, SUB, ADD: about 15 passes over a 64 KB tensor. A fused LayerNorm epilogue op would remove most of them. |
 
 * **Clock:** allowed in 5 MHz steps via `PLATFORM_CLOCK_HZ` in
-  `Platform/sw/app/platform_config.h`. Slack must stay ≥ 0. At 70 MHz the
-  CPU's branch-redirect and D-cache tag paths are the limit (section 2).
+  `Platform/sw/app/platform_config.h`. Slack must stay ≥ 0. 75 MHz has
+  +0.171 ns. 80 MHz would need about 0.66 ns more on every path above that
+  slack (section 2).

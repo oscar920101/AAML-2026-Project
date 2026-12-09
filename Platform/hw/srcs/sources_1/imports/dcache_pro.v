@@ -84,7 +84,6 @@ module dcache_pro(
 	reg dty_i;
 	wire dty_0,dty_1;
     reg [17:0]cache_tag_i;
-    reg [8:0]cache_idx_i;
     reg [2:0]cache_ofs_i; 
 	reg [3:0]cache_mask;
     reg [31:0]cache_cpu_data_i;
@@ -163,21 +162,22 @@ module dcache_pro(
 	wire walk_dty1 = vld_1 & dty_1;
 	assign clean_done_o = (cs == CL_DONE);
 
+	wire [8:0] walk_idx_nx = (cs == IDLE) ? 9'd0 :
+	                         (cs == CL_SCAN && !(walk_dty0 | walk_dty1)) ? walk_idx + 9'd1 :
+	                         walk_idx;
+
 	always@(posedge clk or negedge rst_n)begin
 		if(!rst_n)begin
 			walk_idx <= 0;
 			walk_way <= 0;
 			walk_tag <= 0;
 		end
-		else if(cs == IDLE)
-			walk_idx <= 0;
-		else if(cs == CL_SCAN)begin
-			if(walk_dty0 | walk_dty1)begin
+		else begin
+			walk_idx <= walk_idx_nx;
+			if(cs == CL_SCAN && (walk_dty0 | walk_dty1))begin
 				walk_way <= ~walk_dty0;
 				walk_tag <= walk_dty0 ? tag_0 : tag_1;
 			end
-			else
-				walk_idx <= walk_idx + 1;
 		end
 	end
     //reg skip_wb;
@@ -219,6 +219,44 @@ module dcache_pro(
         else
             cs <= ns;
     end
+
+	// RAM index (timing). Decoding cs in front of the tag/valid/dirty/LRU
+	// address (about 360 loads per bit) was the start of the SoC's critical
+	// path, so the selection is registered from the next state instead:
+	//   idx_cpu_w0/w1 == (cs == IDLE): read the CPU request's index idx_i
+	//   idx_alt       == the index of every other state (same as before):
+	//                    hold_idx_i (WM..RECOMP), walk_idx (CL_*), coh_idx (COH)
+	// Each way has its own copy of the select bit, so each way gets its own
+	// index mux and net. CL_DONE, EXC and the IDLE->IDLE cases read
+	// a don't-care index (nothing is written there).
+	(* dont_touch = "true" *) reg idx_cpu_w0;
+	(* dont_touch = "true" *) reg idx_cpu_w1;
+	reg [8:0] idx_alt;
+	reg [8:0] idx_alt_nx;
+	always@(*)begin
+		case(cs)
+			IDLE:    idx_alt_nx = clean_all_i ? walk_idx_nx :                         // -> CL_SCAN
+			                      (comp_mode | flush_i | writeback_i) ? idx_i :      // -> WM / RM
+			                      coh_idx;                                           // -> COH
+			CL_SCAN, CL_WM, CL_WMEND:
+			         idx_alt_nx = walk_idx_nx;
+			default: idx_alt_nx = hold_idx_i;
+		endcase
+	end
+	always@(posedge clk or negedge rst_n)begin
+		if(!rst_n)begin
+			idx_cpu_w0 <= 1'b1;
+			idx_cpu_w1 <= 1'b1;
+			idx_alt    <= 0;
+		end
+		else begin
+			idx_cpu_w0 <= (ns == IDLE);
+			idx_cpu_w1 <= (ns == IDLE);
+			idx_alt    <= idx_alt_nx;
+		end
+	end
+	wire [8:0] cache_idx_w0 = idx_cpu_w0 ? idx_i : idx_alt;
+	wire [8:0] cache_idx_w1 = idx_cpu_w1 ? idx_i : idx_alt;
     
 	// state transfer //
     always@(*)begin
@@ -359,63 +397,54 @@ module dcache_pro(
 	always@(*)begin
 		if(cs == IDLE)begin
 			cache_tag_i = tag_i;
-			cache_idx_i = idx_i;
 			cache_ofs_i = word_ofs_i;
 			cache_mask = mask_i;
 			cache_mem_data_i = rm_data;
 			cache_cpu_data_i = cpu_data_i;end
 		else if(cs == WM)begin //RO cache, tag & data
 			cache_tag_i = hold_tag_i;
-			cache_idx_i = hold_idx_i;
 			cache_ofs_i = 0;
 			cache_mask = 0;
 			cache_mem_data_i = rm_data;
 			cache_cpu_data_i = 0;end
 		else if(cs == WMEND)begin
 			cache_tag_i = hold_tag_i;
-			cache_idx_i = hold_idx_i;
 			cache_ofs_i = 0;
 			cache_mem_data_i = rm_data;
 			cache_mask = 0;
 			cache_cpu_data_i = 0;end
 		else if(cs == RM)begin
 			cache_tag_i = hold_tag_i;
-			cache_idx_i = hold_idx_i;
 			cache_ofs_i = 0;
 			cache_mem_data_i = rm_data;
 			cache_mask = 0;
 			cache_cpu_data_i = 0;end
 		else if(cs == RMEND)begin
 			cache_tag_i = hold_tag_i;
-			cache_idx_i = hold_idx_i;
 			cache_ofs_i = 0;
 			cache_mask = 0;
 			cache_mem_data_i = rm_data;
 			cache_cpu_data_i = 0;end	
 		else if(cs == CL_SCAN || cs == CL_WM || cs == CL_WMEND)begin
 			cache_tag_i = walk_tag;
-			cache_idx_i = walk_idx;
 			cache_ofs_i = 0;
 			cache_mask = 0;
 			cache_mem_data_i = rm_data;
 			cache_cpu_data_i = 0;end
 		else if(cs == COH)begin
 			cache_tag_i = coh_tag;
-			cache_idx_i = coh_idx;
 			cache_ofs_i = 0;
 			cache_mask = 0;
 			cache_mem_data_i = rm_data;
 			cache_cpu_data_i = 0;end
 		else if(cs == RECOMP)begin
 			cache_tag_i = hold_tag_i;
-			cache_idx_i = hold_idx_i;
 			cache_ofs_i = hold_word_ofs;
 			cache_mask = hold_mask;
 			cache_mem_data_i = rm_data;
 			cache_cpu_data_i = hold_data_i;end
 		else begin
 			cache_tag_i = 0;
-			cache_idx_i = 0;
 			cache_ofs_i = 0;
 			cache_mask = 0;
 			cache_mem_data_i = rm_data;
@@ -477,7 +506,7 @@ module dcache_pro(
 
     
     // instance construction //
-    lru_1b lru_arr(clk, do_lru, cache_idx_i, lru);
+    lru_1b lru_arr(clk, do_lru, cache_idx_w0, lru);
 	
     way_32Bx512 way0(
         .clk(clk),
@@ -489,7 +518,7 @@ module dcache_pro(
 		.dty_i(dty_i),
         .mask(cache_mask),
         .tag_i(cache_tag_i),
-        .index(cache_idx_i),
+        .index(cache_idx_w0),
         .word_offset(cache_ofs_i),
         .cpu_data_i(cache_cpu_data_i),
         .mem_data_i(cache_mem_data_i),
@@ -510,7 +539,7 @@ module dcache_pro(
 		.dty_i(dty_i),
         .mask(cache_mask),
         .tag_i(cache_tag_i),
-        .index(cache_idx_i),
+        .index(cache_idx_w1),
         .word_offset(cache_ofs_i),
         .cpu_data_i(cache_cpu_data_i),
         .mem_data_i(cache_mem_data_i),
