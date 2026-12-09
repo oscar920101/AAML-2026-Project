@@ -1,0 +1,53 @@
+# Offline model rewrite
+
+`run.sh` builds the tool and regenerates
+`Platform/sw/models/bert_medium_int8_fold.tflite` (the model the board runs,
+`MODEL_FILE` in `Platform/sw/project.mk`) from the stock
+`bert_medium_int8.tflite`. It needs the TFLM tree from `make sw_build`
+(`Platform/build/sw/src`) for the flatbuffers and schema headers.
+
+Every pass keeps the int8 output bit-identical for **any** input. To check it,
+run `tools/host_sim/compare_models.sh`, which diffs the stock model and the
+rewritten one on random inputs in the host simulation.
+
+| File | Contents |
+|---|---|
+| `main.cc` | argument parsing, pass order, writing the model |
+| `graph.h` | `Graph`: subgraph view with producer / consumer indices, tensor and constant helpers, `MakeCustom` |
+| `tflm_math.h` | TFLM's multiplier rounding (used only to pick candidates; the kernels re-check in Prepare) |
+| `pass_layout.cc` | passes 1–2 |
+| `pass_attention.cc` | pass 3 |
+| `pass_cls_row.cc` | pass 4 |
+| `cleanup.cc` | removes unused tensors and buffers, remaps indices |
+| `list_ops.py` | prints a model's ops and tensors (`pip install tflite`) |
+
+## Passes
+
+1. **Fold RESHAPEs** next to the attention TRANSPOSEs. Two patterns are
+   folded: `FC → RESHAPE → TRANSPOSE` and `TRANSPOSE → RESHAPE → FC`. A RESHAPE
+   only reinterprets a contiguous buffer. The patched `transpose.cc` takes the
+   4-D shape from the side that has the permutation's rank.
+2. **`AAML_HEAD_BMM`** (`head_bmm.cc`). Each BATCH_MATMUL absorbs the
+   `[0, 2, 1, 3]` TRANSPOSEs around it. The custom op reads and writes each
+   head's column block `[h*D, (h+1)*D)` of a `[T, H*D]` tensor through row
+   strides.
+3. **Attention score chain.** In front of each softmax,
+   `MUL(S, c1) → ADD(mask) → ADD(c2)` becomes **`AAML_ATTN_PRE`**
+   (`attn_pre.cc`). When the mask is uniform, the op is one table lookup per
+   score. `--no-pre` turns this off.
+   - With `--uniform`, a block whose MUL gives one value for all 256 int8
+     scores becomes **`AAML_UNIFORM_ATTN`** (`uniform_attn.cc`).
+   - Those blocks run Q/K FC → Q·Kᵀ → MUL/ADD/ADD/SOFTMAX → P·V → output FC.
+     In them the softmax input depends only on the mask, so every row is the
+     same.
+   - The op computes one softmax row and one context row. The output
+     projection runs on that row, and the residual ADD broadcasts it.
+   - The Q/K projections are removed.
+   - The kernel is not in the main build yet; see NOTES.md, round 8u.
+4. **[CLS] row only.** The classifier reads row 0 of the last encoder output
+   (STRIDED_SLICE `[:, 0, :]`). The row-wise ops in front of it run on row 0
+   only. Their inputs from earlier ops are sliced to row 0 by inserted
+   STRIDED_SLICEs. `--no-cls` turns this off.
+
+Only single-consumer intermediates are folded. Unused tensors and buffers are
+removed at the end.

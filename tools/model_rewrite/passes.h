@@ -1,0 +1,33 @@
+// The rewrite passes, in the order main.cc runs them. Each returns how many
+// places it changed. See README.md in this directory for what each does.
+#ifndef TOOLS_MODEL_REWRITE_PASSES_H_
+#define TOOLS_MODEL_REWRITE_PASSES_H_
+
+#include <cstddef>
+
+#include "graph.h"
+
+namespace rewrite {
+
+// pass_layout.cc
+int FoldReshapes(Graph& G);        // pass 1
+int FoldHeadTransposes(Graph& G);  // pass 2: BATCH_MATMUL -> AAML_HEAD_BMM
+
+// pass_attention.cc, pass 3. Score chains become AAML_ATTN_PRE (if `pre`);
+// with `uniform`, blocks whose scores cannot matter become AAML_UNIFORM_ATTN.
+struct AttentionCounts {
+  int pre = 0, uniform = 0;
+};
+AttentionCounts FoldAttention(Graph& G, bool uniform, bool pre);
+
+// pass_cls_row.cc, pass 4: last layer on the [CLS] row only. Returns the
+// number of ops limited to row 0.
+int FoldClsRow(Graph& G);
+
+// cleanup.cc
+size_t RemoveUnusedTensors(ModelT& m);
+size_t RemoveUnusedBuffers(ModelT& m);
+
+}  // namespace rewrite
+
+#endif  // TOOLS_MODEL_REWRITE_PASSES_H_

@@ -1,0 +1,61 @@
+// Offline graph rewrite of the BERT model: reads a .tflite, runs the passes
+// (passes.h; overview in README.md next to this file) and writes the result.
+// Every pass keeps the int8 output bit-identical for any input.
+//
+// usage: rewrite_model [--no-bmm] [--uniform] [--no-pre] [--no-cls] in.tflite out.tflite
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <iterator>
+
+#include "passes.h"
+
+using namespace rewrite;
+
+int main(int argc, char** argv) {
+  bool bmm = true, uniform = false, cls = true, pre = true;
+  std::vector<const char*> files;
+  for (int i = 1; i < argc; ++i) {
+    if (!strcmp(argv[i], "--no-bmm")) bmm = false;
+    else if (!strcmp(argv[i], "--uniform")) uniform = true;
+    else if (!strcmp(argv[i], "--no-cls")) cls = false;
+    else if (!strcmp(argv[i], "--no-pre")) pre = false;
+    else files.push_back(argv[i]);
+  }
+  if (files.size() != 2) {
+    fprintf(stderr,
+            "usage: %s [--no-bmm] [--uniform] [--no-pre] [--no-cls] in.tflite out.tflite\n",
+            argv[0]);
+    return 1;
+  }
+  std::ifstream f(files[0], std::ios::binary);
+  std::vector<char> in((std::istreambuf_iterator<char>(f)), {});
+  flatbuffers::Verifier v(reinterpret_cast<const uint8_t*>(in.data()), in.size());
+  if (!VerifyModelBuffer(v)) { fprintf(stderr, "input does not verify\n"); return 1; }
+  std::unique_ptr<ModelT> m(GetModel(in.data())->UnPack());
+  if (m->subgraphs.size() != 1) { fprintf(stderr, "expected one subgraph\n"); return 1; }
+
+  Graph G(*m);
+  const int reshapes = FoldReshapes(G);
+  const int bmms = bmm ? FoldHeadTransposes(G) : 0;
+  // the attention pass matches the AAML_HEAD_BMM ops made by pass 2
+  const AttentionCounts attn = bmm ? FoldAttention(G, uniform, pre) : AttentionCounts();
+  const int cls_ops = cls ? FoldClsRow(G) : 0;
+  const size_t removed = RemoveUnusedTensors(*m);
+  const size_t removed_bufs = RemoveUnusedBuffers(*m);
+
+  // TFLM's flatbuffers copy has no implicit default allocator: pass one.
+  flatbuffers::DefaultAllocator alloc;
+  flatbuffers::FlatBufferBuilder fbb(64 << 20, &alloc);
+  FinishModelBuffer(fbb, Model::Pack(fbb, m.get()));
+  flatbuffers::Verifier v2(fbb.GetBufferPointer(), fbb.GetSize());
+  if (!VerifyModelBuffer(v2)) { fprintf(stderr, "output does not verify\n"); return 1; }
+  std::ofstream o(files[1], std::ios::binary);
+  o.write(reinterpret_cast<const char*>(fbb.GetBufferPointer()), fbb.GetSize());
+  printf("folded %d RESHAPEs, %d BATCH_MATMULs -> AAML_HEAD_BMM, %d attention blocks -> "
+         "AAML_UNIFORM_ATTN, %d -> AAML_ATTN_PRE, %d ops on the [CLS] row only; "
+         "removed %zu tensors, %zu buffers; %zu ops, %zu bytes\n",
+         reshapes, bmms, attn.uniform, attn.pre, cls_ops, removed, removed_bufs,
+         m->subgraphs[0]->operators.size(), (size_t)fbb.GetSize());
+  return 0;
+}

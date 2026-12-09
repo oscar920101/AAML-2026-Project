@@ -155,7 +155,8 @@ copies it over the TFLM tree.
 ### Model rewrite (`tools/model_rewrite/`)
 The board runs `Platform/sw/models/bert_medium_int8_fold.tflite`
 (`MODEL_FILE` in `project.mk`), produced from the stock model by
-`tools/model_rewrite/run.sh`. Every pass keeps the outputs byte-identical for
+`tools/model_rewrite/run.sh`. `tools/model_rewrite/README.md` maps each
+pass to its source file. Every pass keeps the outputs byte-identical for
 any input. Passes 1–2 only change memory layout, pass 3 fuses the score
 chain, and pass 4 limits the last layer to the [CLS] row.
 1. 32 RESHAPEs between FULLY_CONNECTED and TRANSPOSE are removed. TRANSPOSE
@@ -274,6 +275,10 @@ built during Invoke, and that number should be 0.
 |---|---|---|
 | RTL testbench (24 cases, random AXI stalls) | `tools/hw_sim/run.sh [STALL=1]` — needs Vivado on PATH and a prior `make sw_build` (for gemmlowp headers) | ~15 s |
 | Host simulation (C model of the NPU, 5 samples) | `cd tools/host_sim && make -j16 && ./build/host_sim 5` | ~10 s |
+| Rewritten model vs stock model on random inputs (+ 5 golden) | `tools/host_sim/compare_models.sh [N]` → prints IDENTICAL / DIFFERENT | ~2 min |
+| Regenerate the rewritten model | `tools/model_rewrite/run.sh` (see `tools/model_rewrite/README.md`) | ~10 s |
+| List a model's ops | `tools/model_rewrite/list_ops.py <model.tflite> [first] [last]` | |
+| **Board, grading-style 5 samples** | `tools/board/run_eval.sh <name>` (`DEFS="-DOP_PROFILE ..."` for a profile). Builds with the committed `project.mk`, runs, prints pass count, cycles and `Time (...): N ms`. Logs go to `../logs/runs/final_<name>.log` | ~4 min |
 | Bitstream | `make prog` (or the Vivado batch flow in `Platform/hw/build_SoC.tcl`) | ~13 min |
 | Board, unattended | `tools/board/run_board.py --bin Platform/build/sw/main.bin --bit Platform/build/out.bit --keys t --until "Total for"` | ~10 min (upload) |
 
