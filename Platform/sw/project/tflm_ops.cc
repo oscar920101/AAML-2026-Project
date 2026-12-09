@@ -1,5 +1,7 @@
 #include "tflm_ops.h"
 
+#include "head_bmm.h"
+
 void tflm_register_project_ops(ProjectOpResolver* resolver) {
     resolver->AddAdd();
     resolver->AddBatchMatMul();
@@ -19,4 +21,6 @@ void tflm_register_project_ops(ProjectOpResolver* resolver) {
     resolver->AddTanh();
     resolver->AddTranspose();
     resolver->AddRelu();
+    // model rewrite (tools/model_rewrite): BATCH_MATMUL with folded TRANSPOSEs
+    resolver->AddCustom(AAML_HEAD_BMM_NAME, Register_AAML_HEAD_BMM());
 }

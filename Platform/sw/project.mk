@@ -1,5 +1,5 @@
 MODEL_DIR := models
-MODEL_FILE := bert_medium_int8.tflite
+MODEL_FILE := bert_medium_int8_fold.tflite
 MODEL_PROFILE := bert_stream_fe
 TENSOR_ARENA_SIZE := 8000000
 TARGET_PREFIX := riscv64-unknown-elf

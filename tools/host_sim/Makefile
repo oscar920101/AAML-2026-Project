@@ -44,7 +44,12 @@ $(STAMP): $(PATCHES)
 	rsync -a $(SW)/tflm_patches/ $(SRC)/
 	@touch $@
 
-MODEL := $(SW)/models/bert_medium_int8.tflite
+# Same model as the board build (MODEL_FILE in Platform/sw/project.mk).
+# model_data.o is rebuilt every time so switching models needs no clean.
+MODEL ?= $(SW)/models/$(strip $(shell sed -n 's/^MODEL_FILE *:= *//p' $(SW)/project.mk))
+.PHONY: FORCE
+FORCE:
+$(OBJ)/model_data.o: FORCE
 
 $(B)/gen/model_data.h:
 	@mkdir -p $(B)/gen

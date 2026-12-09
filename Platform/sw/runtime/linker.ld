@@ -27,6 +27,7 @@ SECTIONS
         *project/npu.o(.text .text.*)
         *project/npu_tflm.o(.text .text.*)
         *project/fast_*.o(.text .text.*)
+        *project/head_bmm.o(.text .text.*)
         *app/perf.o(.text .text.*)
         *micro/micro_graph.o(.text._ZN6tflite10MicroGraph14InvokeSubgraphEi)
         *micro/micro_context.o(.text .text.*)

@@ -14,6 +14,7 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
 | 4a | 2026-12-09 | exp/prepare-luts | EWISE / softmax / row-sum LUTs built in the kernels' Prepare instead of on first use. | 187,080,640 | 65 MHz | +0.133 ns (same bitstream) | Not merged alone: sample 0 −3 M, but samples 1–4 +0.9 M each (code-layout effect, see notes). |
 | 4b | 2026-12-09 | exp/prepare-luts → main | 4a + linker.ld: hot Invoke code grouped at the start of `.text`; `.rodata` and `.bss` (tensor arena first) at fixed addresses. | 182,696,280 (2810 ms) | 65 MHz | +0.133 ns (same bitstream) | Kept: 5/5 PASS, −2.0%. Earlier runs gave 182.75 M, and 182.73 M / 182.72 M with code shifted by 0x20 / 0x40. |
 | 5 | 2026-12-09 | exp/clock70 → main | 70 MHz. CPU: `lB_queue` accepts on `~full` only; D-cache fast-path test registered next to `EX_MEM_Reg`; RAS term ORed into `redirect_valid_o` without the `redirect_flush` loop. NPU: `max_fanout` on GEMM `d4`/X-bank write port, ROWOP `NW-1` register, EWISE LUT write registered. | 180,974,065 (2585 ms) | 70 MHz | +0.234 ns | Kept: 5/5 PASS, −8.0% in ms. Same software as round 4b. |
+| 6 | 2026-12-09 | exp/model-fold → main | Offline model rewrite (`tools/model_rewrite`): 32 RESHAPEs folded into the adjacent TRANSPOSEs; the 16 attention BATCH_MATMULs and their `[0,2,1,3]` TRANSPOSEs become the custom op `AAML_HEAD_BMM` (per-head GEMMs on column blocks via row strides). 358 → 294 ops. | 157,581,232 (2251 ms) | 70 MHz | +0.234 ns (same bitstream) | Kept: 5/5 PASS, −12.9%. Per sample 36.2 M → 31.5 M. |
 
 ## Notes
 
@@ -107,5 +108,23 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
     iverilog (no CPU-level simulation exists, the board run is the test).
   - Result: WNS +0.234 ns at 70 MHz. Cycles also dropped slightly
     (182.70 M → 180.97 M) although the DDR clock is unchanged.
+- Round 6 (model rewrite):
+  - **Graph.** Every RESHAPE except the first one was either
+    FC → RESHAPE → TRANSPOSE (Q/K/V) or TRANSPOSE → RESHAPE → FC (context).
+    All TRANSPOSEs use perm `[0,2,1,3]` and feed or consume a BATCH_MATMUL.
+  - **Tool.** C++ against TFLM's `schema_generated.h` object API (no Python
+    TFLite schema was installed). TFLM's flatbuffers copy has no implicit
+    default allocator, so the builder needs an explicit `DefaultAllocator`
+    (otherwise it segfaults).
+  - **Cache.** The 8 per-head GEMMs each write a strided column block. Run
+    one at a time through `npu_gemm`, each would clean the whole 64 KB span
+    (strided output). `head_bmm.cc` instead prepares the output once as a
+    contiguous region and launches the heads with `npu_gemm_launch`. That is
+    safe because together they overwrite every byte.
+  - **Profile (sample 1, 31.5 M).** FC 17.3 M, ADD 3.7 M, MUL 3.4 M, MEAN
+    2.2 M, HEAD_BMM 1.6 M, SOFTMAX 1.2 M, SQD 1.0 M, SUB 0.8 M. Cache
+    maintenance dropped from 1.5 M to 0.8 M.
+  - **Checks.** Host simulation 5/5. The board model is byte-identical to the
+    one `run.sh` produces.
 - The host simulation needs a clean build (`rm -rf tools/host_sim/build`) after
   removing a patch file. Otherwise stale objects make it fail misleadingly.

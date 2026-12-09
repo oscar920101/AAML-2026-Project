@@ -16,21 +16,22 @@ with the golden outputs.
 | + Prepare-time RSQRT/TANH tables | 48.1 M | |
 | + hardware cache coherence | 40.5 M | NPU invalidates the D-cache lines it writes |
 | + all LUTs built in Prepare, hot code grouped by the linker | 36.6 M | sample 0 no longer pays for table builds |
-| + 70 MHz (CPU timing fixes) | **36.2 M** | 7.7% shorter period |
+| + 70 MHz (CPU timing fixes) | 36.2 M | 7.7% shorter period |
+| + model rewrite: RESHAPE / TRANSPOSE folded | **31.5 M** | no copies around the attention BMMs (section 3) |
 
 Full grading-style run (`make run`, 8,000,000-byte arena, unmodified
 `build_SoC.tcl`, WNS +0.234 ns at 70 MHz):
 
 | Samples | Result | Cycles |
 |---|---|---|
-| 0–4 | all PASS | 36.2 M, 36.1 M, 36.1 M, 36.2 M, 36.3 M |
-| Total | 5 / 5 PASS | **181.0 M** (2.585 s) |
+| 0–4 | all PASS | 31.5 M, 31.5 M, 31.4 M, 31.5 M, 31.7 M |
+| Total | 5 / 5 PASS | **157.6 M** (2.251 s) |
 
 Per-round history, including failed attempts, is in [`NOTES.md`](../NOTES.md).
 The rules for which files may change are in [`CLAUDE.md`](../CLAUDE.md).
 
 The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
-(about 4,049 s), so this is about 1,570x faster in wall-clock time.
+(about 4,049 s), so this is about 1,800x faster in wall-clock time.
 
 ## 1. Overview
 
@@ -125,8 +126,9 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
 |---|---|
 | FULLY_CONNECTED, BATCH_MATMUL | `npu_gemm()` from the patched reference headers `fully_connected.h`, `batch_matmul.h` |
 | ADD, SUB, MUL, SQUARED_DIFFERENCE | `npu_binary_int8()` (`npu_tflm.cc`): builds the LUTs and folds broadcasts into 2-D; CPU fallback if unsupported |
-| TRANSPOSE | `npu_transpose_rows_int8()`: strided copies on EWISE |
-| RESHAPE | `npu_copy_bytes()` for ≥ 8 KB; `memcpy` otherwise |
+| AAML_HEAD_BMM (custom, from the model rewrite) | `head_bmm.cc`: one `npu_gemm_launch()` per head on column blocks of the FC outputs (row stride 512) |
+| TRANSPOSE | `npu_transpose_rows_int8()`: strided copies on EWISE (none left in the rewritten model) |
+| RESHAPE | `npu_copy_bytes()` for ≥ 8 KB; `memcpy` otherwise (one tiny one left) |
 | SOFTMAX | `fast_softmax_int8()` → ROWOP; table-driven CPU code as fallback |
 | MEAN (last axis) | `fast_row_sums_int8()` → ROWSUM, then `fast_mean_tail_int8()` |
 | RSQRT, TANH (int8) | 256-entry table built in Prepare from the stock code (`elementwise.cc`, `tanh.cc`) |
@@ -146,6 +148,25 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
 
 **Rule:** every modified TFLM file must live under `tflm_patches/`. The build
 copies it over the TFLM tree.
+
+### Model rewrite (`tools/model_rewrite/`)
+The board runs `Platform/sw/models/bert_medium_int8_fold.tflite`
+(`MODEL_FILE` in `project.mk`), produced from the stock model by
+`tools/model_rewrite/run.sh`. Both passes only change memory layout, never
+arithmetic, so outputs are identical for any input:
+1. 32 RESHAPEs between FULLY_CONNECTED and TRANSPOSE are removed. TRANSPOSE
+   reads the FC output, or writes the FC input, directly. The patched
+   `transpose.cc` derives the 4-D shape from the side that has the
+   permutation's rank.
+2. Each BATCH_MATMUL whose operands or output pass through a `[0, 2, 1, 3]`
+   TRANSPOSE becomes the custom op `AAML_HEAD_BMM` (registered in
+   `tflm_ops.cc`). Head h of a "folded" tensor `[T, H*D]` is its column block
+   `[h*D, (h+1)*D)`, which the GEMM reads or writes through its row stride.
+   The requantization is TFLM's BATCH_MATMUL multiplier, and `head_bmm.cc`
+   has a CPU reference fallback. The heads together write the whole output,
+   so cache maintenance is done once per tensor, as for a contiguous output.
+
+Result: 358 → 294 ops, about 4.7 M cycles less per inference.
 
 ## 4. Cache coherence (important when adding kernels)
 
@@ -230,17 +251,18 @@ When you change the RTL, add a case to `tools/hw_sim/gen_tests.cc`. When you
 change an op's semantics, update the C model in
 `tools/host_sim/npu_model.cc` and `npu.h` too.
 
-## 6. Where the time goes now (50.8 M cycles)
+## 6. Where the time goes now (31.5 M cycles, 70 MHz)
 
 | Op | Cycles | Notes / ideas |
 |---|---|---|
-| FULLY_CONNECTED | 18.9 M | About 83% of the 200 MAC/cycle peak; compute-bound. More speed needs a higher clock or packing two int8 MACs per DSP. |
-| ADD | 7.5 M | EWISE reads A and B through one 32-bit port. Keep a broadcast row resident instead of re-reading it, and overlap reads and writes better. |
-| npu_cache (all ops) | 7.7 M before hardware coherence; most of it is gone now (re-profile) | Remaining input cleans. Track more producer→consumer pairs as known clean. |
-| MUL | 6.1 M | Same as ADD. LayerNorm's gamma/beta are broadcast rows. |
-| TRANSPOSE | 3.4 M | Could be fused into the GEMM X/W loaders (strided reads). |
-| MEAN, SUB, SQD, RSQRT, RESHAPE, BMM, SOFTMAX | 1.5–2.3 M each | LayerNorm is MEAN, SQD, MEAN, ADD, RSQRT, MUL, SUB… and could become one fused NPU op. |
+| FULLY_CONNECTED (50) | 17.3 M | About 83% of the 200 MAC/cycle peak; compute-bound. More speed needs a higher clock or packing two int8 MACs per DSP. |
+| ADD (67) | 3.7 M | Memory-bound (about 4 bytes/cycle). The attention `ADD(x, ~0 constant)` may be an exact identity (check all 256 inputs, then drop it). |
+| MUL (60) | 3.4 M | The attention score scale `MUL(x, const)` is unary: it can be composed into the next ADD's LUT exactly. |
+| MEAN (34) | 2.2 M | ROWSUM on the NPU, then the CPU tail. |
+| AAML_HEAD_BMM (16) | 1.6 M | |
+| SOFTMAX (8) | 1.2 M | |
+| SQD, SUB | 1.0 M, 0.8 M | LayerNorm is MEAN, SQD, MEAN, ADD, RSQRT, MUL ×3, SUB, ADD: about 15 passes over a 64 KB tensor. A fused LayerNorm epilogue op would remove most of them. |
 
 * **Clock:** allowed in 5 MHz steps via `PLATFORM_CLOCK_HZ` in
-  `Platform/sw/app/platform_config.h`. Slack must stay ≥ 0, and the CPU's
-  half-cycle paths are the limit.
+  `Platform/sw/app/platform_config.h`. Slack must stay ≥ 0. At 70 MHz the
+  CPU's branch-redirect and D-cache tag paths are the limit (section 2).

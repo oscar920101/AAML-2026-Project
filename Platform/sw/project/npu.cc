@@ -180,6 +180,26 @@ void npu_gemm(const NpuGemm& g) {
   g_npu_cache_cycles += (t1 - t0) + (t3 - t2);
 }
 
+void npu_gemm_launch(const NpuGemm& g) {
+  const uint32_t flags = (g.bias ? NPU_F_BIAS : 0u) | (g.w_trans ? NPU_F_WTRANS : 0u);
+  NPU_REGW(0, g.x, g.x_stride);
+  NPU_REGW(2, g.w, g.w_stride);
+  NPU_REGW(4, g.y, g.y_stride);
+  NPU_REGW(6, g.bias, flags);
+  NPU_REGW(8, g.m, g.k);
+  NPU_REGW(10, g.n, g.x_off);
+  NPU_REGW(12, g.w_off, g.mult);
+  NPU_REGW(14, g.shift, g.zp);
+  NPU_REGW(16, g.act_min, g.act_max);
+  g_npu_node_npu_only = true;
+  uint64_t t1 = perf_get_mcycle64();
+  NPU_START(NPU_OP_GEMM);
+  NPU_WAIT();
+  g_npu_busy_cycles += perf_get_mcycle64() - t1;
+}
+
+void npu_mark_clean(const void* p, size_t len) { add_clean(p, len); }
+
 void npu_rowop(const NpuRowop& r) {
   uint64_t t0 = perf_get_mcycle64();
   const uint32_t out_row = r.mode == NPU_RO_ROWSUM ? 4u : (uint32_t)r.cols;

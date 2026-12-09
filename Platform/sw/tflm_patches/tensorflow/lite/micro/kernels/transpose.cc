@@ -61,12 +61,18 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
   TF_LITE_ENSURE_TYPES_EQ(context, op_context.input->type,
                           op_context.output->type);
 
-  int dims = NumDimensions(op_context.input);
   const int32_t* perm_data = GetTensorData<int32_t>(op_context.perm);
 
   // Ensure validity of the permutations tensor as a 1D tensor.
   TF_LITE_ENSURE_EQ(context, NumDimensions(op_context.perm), 1);
-  TF_LITE_ENSURE_EQ(context, op_context.perm->dims->data[0], dims);
+  // The offline rewrite (tools/model_rewrite) folds a RESHAPE into either
+  // side of a TRANSPOSE, so only one side needs the permutation's rank; Eval
+  // derives the other side's shape from it (same contiguous bytes).
+  const int dims = op_context.perm->dims->data[0];
+  TF_LITE_ENSURE(context, NumDimensions(op_context.input) == dims ||
+                              NumDimensions(op_context.output) == dims);
+  TF_LITE_ENSURE_EQ(context, NumElements(op_context.input),
+                    NumElements(op_context.output));
   for (int idx = 0; idx < dims; ++idx) {
     TF_LITE_ENSURE_MSG(context, (perm_data[idx] >= 0 && perm_data[idx] < dims),
                        "Transpose op permutations array is out of bounds.");
@@ -136,22 +142,35 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
       tflite::micro::GetEvalInput(context, node, kInputTensor);
   TfLiteEvalTensor* output =
       tflite::micro::GetEvalOutput(context, node, kOutputTensor);
+  // A folded RESHAPE (see Prepare) leaves one side with a different rank:
+  // rebuild it from the other side through the permutation.
+  int32_t in_d[6], out_d[6];
+  const TfLiteIntArray* ind = input->dims;
+  const TfLiteIntArray* outd = output->dims;
+  if (ind->size == size) {
+    for (int i = 0; i < size; ++i) in_d[i] = ind->data[i];
+  } else {
+    for (int i = 0; i < size; ++i) in_d[perm_data[i]] = outd->data[i];
+  }
+  for (int i = 0; i < size; ++i) out_d[i] = in_d[perm_data[i]];
+  const RuntimeShape in_shape(size, in_d);
+  const RuntimeShape out_shape(size, out_d);
   switch (input->type) {
     case kTfLiteFloat32:
-      reference_ops::Transpose(params, tflite::micro::GetTensorShape(input),
+      reference_ops::Transpose(params, in_shape,
                                tflite::micro::GetTensorData<float>(input),
-                               tflite::micro::GetTensorShape(output),
+                               out_shape,
                                tflite::micro::GetTensorData<float>(output));
       break;
     case kTfLiteInt8:
       // fast path: innermost dimension unchanged -> copy contiguous rows
-      if (TransposeRowsInt8(params, tflite::micro::GetTensorShape(input),
+      if (TransposeRowsInt8(params, in_shape,
                             tflite::micro::GetTensorData<int8_t>(input),
                             tflite::micro::GetTensorData<int8_t>(output)))
         break;
-      reference_ops::Transpose(params, tflite::micro::GetTensorShape(input),
+      reference_ops::Transpose(params, in_shape,
                                tflite::micro::GetTensorData<int8_t>(input),
-                               tflite::micro::GetTensorShape(output),
+                               out_shape,
                                tflite::micro::GetTensorData<int8_t>(output));
       break;
     default:

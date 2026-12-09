@@ -154,6 +154,10 @@ void npu_prepare_input(const void* p, size_t len);
 bool npu_prepare_output(void* p, size_t len, bool contiguous);
 void npu_finish_output(void* p, size_t len, bool inval_after);
 void npu_ewise_launch(const NpuEwise& e);
+void npu_gemm_launch(const NpuGemm& g);       // one GEMM, no cache maintenance
+// Record that [p, p+len) has no dirty D-cache line (e.g. the NPU wrote all of
+// it through several launches).
+void npu_mark_clean(const void* p, size_t len);
 
 // D-cache maintenance over [p, p+len)
 void npu_cache_clean(const void* p, size_t len);
