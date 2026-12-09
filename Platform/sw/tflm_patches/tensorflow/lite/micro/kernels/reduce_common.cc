@@ -92,6 +92,44 @@ TfLiteStatus PrepareMaxHelper(TfLiteContext* context, TfLiteNode* node,
   return kTfLiteOk;
 }
 
+// project: if the reduction is over the last axis only, the number of summed
+// elements per output (the last dimension); otherwise 0.
+static int LastAxisInner(const TfLiteIntArray* dims, const int* axis, int num_axis) {
+  const int nd = dims->size;
+  if (nd < 1 || num_axis < 1 || axis == nullptr) return 0;
+  for (int i = 0; i < num_axis; ++i) {
+    const int a = axis[i] < 0 ? axis[i] + nd : axis[i];
+    if (a != nd - 1) return 0;
+  }
+  return dims->data[nd - 1];
+}
+
+// project: the MEAN tail table (fast_reduce.h), built here so that Invoke only
+// does lookups. The scale and bias are the same float expressions as in
+// QuantizedMeanOrSum below. (SUM shares this Prepare; it ignores the table.)
+static TfLiteStatus PrepareMeanTailTable(TfLiteContext* context,
+                                         const TfLiteTensor* input,
+                                         const TfLiteTensor* axis,
+                                         OpDataReduce* op_data) {
+  op_data->mean_tail_table = nullptr;
+  if (input->type != kTfLiteInt8) return kTfLiteOk;
+  if (op_data->input_zp == op_data->output_zp &&
+      op_data->input_scale == op_data->output_scale) {
+    return kTfLiteOk;  // EvalIntegerMean takes the plain Mean path
+  }
+  const int inner = LastAxisInner(input->dims, GetTensorData<int>(axis), op_data->num_axis);
+  if (inner <= 0) return kTfLiteOk;
+  int32_t* table = static_cast<int32_t*>(
+      context->AllocatePersistentBuffer(context, kMeanTailTableSize * sizeof(int32_t)));
+  TF_LITE_ENSURE(context, table != nullptr);
+  const float scale = op_data->input_scale / op_data->output_scale;
+  const float bias = -op_data->input_zp * scale;
+  if (fast_mean_tail_table(inner, scale, bias, op_data->output_zp, table)) {
+    op_data->mean_tail_table = table;
+  }
+  return kTfLiteOk;
+}
+
 TfLiteStatus PrepareMeanOrSumHelper(TfLiteContext* context, TfLiteNode* node,
                                     OpDataReduce* op_data) {
   MicroContext* micro_context = GetMicroContext(context);
@@ -115,7 +153,10 @@ TfLiteStatus PrepareMeanOrSumHelper(TfLiteContext* context, TfLiteNode* node,
     op_data->output_zp = output->params.zero_point;
     op_data->output_scale = output->params.scale;
   }
-  if (input->type == kTfLiteInt8) fast_row_sums_prewarm();
+  if (input->type == kTfLiteInt8) {
+    fast_row_sums_prewarm();
+    TF_LITE_ENSURE_OK(context, PrepareMeanTailTable(context, input, axis, op_data));
+  }
 
   TF_LITE_ENSURE_OK(
       context,
@@ -150,33 +191,29 @@ TfLiteStatus QuantizedMeanOrSum(TfLiteContext* context, TfLiteNode* node,
   TfLiteReducerParams* params =
       static_cast<TfLiteReducerParams*>(node->builtin_data);
 
-  // Fast path: int8 MEAN over the last axis only (row sums with word loads);
-  // the float tail below is the reference code, unchanged.
-  if (std::is_same<T, int8_t>::value && !compute_sum && input->dims->size >= 1) {
-    const int nd = input->dims->size;
-    const int* ax = tflite::micro::GetTensorData<int>(axis);
-    bool last_only = op_data->num_axis >= 1;
-    for (int i = 0; i < op_data->num_axis; ++i) {
-      const int a = ax[i] < 0 ? ax[i] + nd : ax[i];
-      if (a != nd - 1) last_only = false;
-    }
-    if (last_only) {
-      const int inner = input->dims->data[nd - 1];
+  // project fast path: int8 MEAN over the last axis only. Row sums on the NPU,
+  // then the reference float tail via the table built in Prepare (bit-exact,
+  // see fast_reduce.h); the reference expression itself if there is no table.
+  if (std::is_same<T, int8_t>::value && !compute_sum) {
+    const int inner = LastAxisInner(input->dims, tflite::micro::GetTensorData<int>(axis),
+                                    op_data->num_axis);
+    if (inner > 0) {
+      const int nd = input->dims->size;
       int rows = 1;
       for (int i = 0; i < nd - 1; ++i) rows *= input->dims->data[i];
-      if (inner > 0) {
-        T* out = tflite::micro::GetTensorData<T>(output);
-        fast_row_sums_int8((const int8_t*)tflite::micro::GetTensorData<T>(input), rows,
-                           inner, temp_sum);
+      int8_t* out = reinterpret_cast<int8_t*>(tflite::micro::GetTensorData<T>(output));
+      fast_row_sums_int8(reinterpret_cast<const int8_t*>(tflite::micro::GetTensorData<T>(input)),
+                         rows, inner, temp_sum);
+      if (op_data->mean_tail_table != nullptr) {
+        fast_mean_tail_lookup(temp_sum, rows, op_data->mean_tail_table, out);
+      } else {
         const float scale = op_data->input_scale / op_data->output_scale;
         const float bias = -op_data->input_zp * scale;
-        // same result as the reference float loop, see fast_reduce.cc
-        fast_mean_tail_int8(temp_sum, rows, inner, scale, bias, op_data->output_zp,
-                            (int8_t*)out);
-        // CPU stores of this node: the output only (row sums are scratch)
-        npu_note_cpu_write(out, (size_t)rows);
-        return kTfLiteOk;
+        fast_mean_tail_ref(temp_sum, rows, inner, scale, bias, op_data->output_zp, out);
       }
+      // CPU stores of this node: the output only (row sums are scratch)
+      npu_note_cpu_write(out, (size_t)rows);
+      return kTfLiteOk;
     }
   }
 

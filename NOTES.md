@@ -18,6 +18,7 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
 | 7 | 2026-12-09 | exp/attn-fuse → main | Cache tracking: the CPU kernels for MEAN (fast path) and RSQRT declare their only stores (`npu_note_cpu_write`), so they no longer bump the clean epoch. Inputs the NPU already cleaned (LayerNorm `x`) are not cleaned again. | 154,852,931 (2212 ms) | 70 MHz | +0.234 ns (same bitstream) | Kept: 5/5 PASS, −1.7%. |
 | 8 | 2026-12-09 | exp/attn-pre-cls → main | Model rewrite passes 3–4. `AAML_ATTN_PRE`: the score chain `MUL(0.125) → ADD(mask) → ADD(c2)` is one EWISE table lookup when the mask is uniform (8 layers). [CLS] row only: the 25 row-wise ops of the last layer after P·V run on row 0. 358 → 280 ops. | 137,593,180 (1965 ms) | 70 MHz | +0.234 ns (same bitstream) | Kept: 5/5 PASS, −11.2%. Host simulation: identical to the stock model on 200 random inputs. |
 | 8u | 2026-12-09 | exp/uniform-attn | Round 8 plus `AAML_UNIFORM_ATTN` in 6 of 8 layers (see notes). The Q/K projections, Q·Kᵀ and the softmax are replaced by one softmax row and one p·V row. 249 ops. | 109,514,768 (1564 ms) | 70 MHz | +0.234 ns (same bitstream) | 5/5 PASS, −20% vs round 8. Not merged yet: it removes the Q/K projections, so it waits for the user's decision. |
+| 9 | 2026-12-09 | exp/mean-tail → main | MEAN tail as a threshold table built in Prepare: 255 step positions of `round(sum/inner*scale+bias)+zp`, then an 8-step binary search per row. Also: tools cleanup (model rewrite tool split into files, `run_eval.sh`, `compare_models.sh`, `list_ops.py`). | 132,270,725 (1889 ms) | 70 MHz | +0.234 ns (same bitstream) | Kept: 5/5 PASS, −3.9%. Host simulation: each table checked against the float expression for every possible row sum. |
 
 ## Notes
 
@@ -169,3 +170,21 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
     to the stock model for round 8 and for 8u (191 distinct outputs).
 - The host simulation needs a clean build (`rm -rf tools/host_sim/build`) after
   removing a patch file. Otherwise stale objects make it fail misleadingly.
+- Round 9 (MEAN tail table):
+  - **Finding.** In the round-7 trace each MEAN took 37–76 K cycles, but only
+    about 21 K of that was NPU time. In the host simulation, this model's
+    MEAN scales (`input_scale / output_scale`) are 100–2300. The Q32
+    fixed-point tail's safety margin grows with the scale, so 0–64 of 125 rows
+    per call fell back to the soft-float expression (about 1,000 cycles per
+    row).
+  - **Change.** The expression is monotone in the row sum: integer→float,
+    ÷inner, ×scale (> 0), +bias, round, +zp, clamp. So the output is a step
+    function. Prepare finds the first sum of each of the 255 steps by
+    evaluating the stock expression (an estimate, then galloping, then
+    bisection). The table is 1 KB per node in the arena. Invoke does an
+    8-step binary search per row. The Q32 code is gone. Without a table
+    (scale ≤ 0), the stock expression runs row by row.
+  - **Result.** 137.59 M → 132.27 M cycles (1965 → 1889 ms), about 1.06 M per
+    sample. Prepare is not timed.
+  - The model's 34 MEANs all have inner = 512. Rows are 125, or 1 in the
+    [CLS]-row layer.

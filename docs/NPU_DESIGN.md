@@ -19,21 +19,22 @@ with the golden outputs.
 | + 70 MHz (CPU timing fixes) | 36.2 M | 7.7% shorter period |
 | + model rewrite: RESHAPE / TRANSPOSE folded | 31.5 M | no copies around the attention BMMs (section 3) |
 | + CPU kernels declare their stores (cache tracking) | 31.0 M | no re-clean of LayerNorm inputs |
-| + score chain fused (`AAML_ATTN_PRE`), last layer on the [CLS] row only | **28.1 M** | section 3, passes 3–4 |
+| + score chain fused (`AAML_ATTN_PRE`), last layer on the [CLS] row only | 28.1 M | section 3, passes 3–4 |
+| + MEAN tail as a Prepare-time threshold table | **27.0 M** | no soft-float in MEAN at all |
 
 Full grading-style run (`make run`, 8,000,000-byte arena, unmodified
 `build_SoC.tcl`, WNS +0.234 ns at 70 MHz):
 
 | Samples | Result | Cycles |
 |---|---|---|
-| 0–4 | all PASS | 28.1 M, 27.3 M, 27.3 M, 27.4 M, 27.5 M |
-| Total | 5 / 5 PASS | **137.6 M** (1.965 s) |
+| 0–4 | all PASS | 27.0 M, 26.3 M, 26.3 M, 26.3 M, 26.4 M |
+| Total | 5 / 5 PASS | **132.3 M** (1.889 s) |
 
 Per-round history, including failed attempts, is in [`NOTES.md`](../NOTES.md).
 The rules for which files may change are in [`CLAUDE.md`](../CLAUDE.md).
 
 The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
-(about 4,049 s), so this is about 2,060x faster in wall-clock time.
+(about 4,049 s), so this is about 2,140x faster in wall-clock time.
 
 ## 1. Overview
 
@@ -133,15 +134,20 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
 | TRANSPOSE | `npu_transpose_rows_int8()`: strided copies on EWISE (none left in the rewritten model) |
 | RESHAPE | `npu_copy_bytes()` for ≥ 8 KB; `memcpy` otherwise (one tiny one left) |
 | SOFTMAX | `fast_softmax_int8()` → ROWOP; table-driven CPU code as fallback |
-| MEAN (last axis) | `fast_row_sums_int8()` → ROWSUM, then `fast_mean_tail_int8()` |
+| MEAN (last axis) | `fast_row_sums_int8()` → ROWSUM, then `fast_mean_tail_lookup()` with the table from Prepare |
 | RSQRT, TANH (int8) | 256-entry table built in Prepare from the stock code (`elementwise.cc`, `tanh.cc`) |
 | everything else | stock TFLM |
 
-* `fast_mean_tail_int8()` replaces the float tail
-  `round(sum/inner*scale+bias)`. It computes the value in 64-bit fixed point
-  and only runs the float expression when the value lies within a proven
-  error bound of a rounding boundary. The host simulation checks every row
-  against the float code.
+* MEAN tail: the float expression `clamp(round(sum/inner*scale+bias)+zp)` is
+  monotone in the row sum, so for scale > 0 it is a step function with at
+  most 255 steps. `fast_mean_tail_table()` (called from MEAN Prepare) finds
+  each step's first sum by evaluating the expression itself: start at an
+  estimate, gallop outwards, then bisect. Eval then needs only
+  `fast_mean_tail_lookup()`, an 8-step binary search per row. Under
+  `HOST_SIM` the table is checked against the expression for every possible
+  row sum. The previous version used 64-bit fixed point with a float fallback
+  near rounding boundaries. This model's MEAN scales are 100–2300, so 0–64 of
+  125 rows per call fell back to soft-float (about 1,000 cycles each).
 * `fast_memcpy.cc` replaces `memcpy` with word copies.
 * `op_profiler.cc` prints per-op cycles, with the NPU-busy and
   cache-maintenance parts, when built with `-DOP_PROFILE`.
