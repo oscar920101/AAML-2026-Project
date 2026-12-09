@@ -54,6 +54,7 @@ The output must be bit-exact for **any** input, not just the 5 samples.
 - `upstream` is the course template. `origin` is `git@github.com:oscar920101/AAML-2026-Project.git`, branch `main`.
 - Do experiments on `exp/<name>` branches.
 - Merge into `main` and push only if all 4 checks pass **and** total latency for 5 samples beats the current `main`. Otherwise abandon the branch and do not push it.
+- Latency means wall-clock time: the `Time (... Hz): N ms` total for 5 samples, not cycles. A higher clock counts even if cycles go up.
 - Commit messages are in Chinese and state what changed, the latency, the clock, and the slack.
 - Record every round in `NOTES.md`, including failures and why they failed.
 - Never force-push, and never change repo visibility.

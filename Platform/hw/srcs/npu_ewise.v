@@ -132,10 +132,19 @@ module npu_ewise (
     (* ram_style = "distributed" *) reg [31:0] lut_a1 [0:255];
     (* ram_style = "distributed" *) reg [31:0] lut_b0 [0:255];
     (* ram_style = "distributed" *) reg [31:0] lut_b1 [0:255];
+    // LUT writes go through one register stage (the read data bus fans out
+    // to 4 RAM copies across the die). Reads start at least 3 cycles after
+    // lut_ready_d, so the delayed last write is always in place.
+    reg        lw_v;
+    reg [ 8:0] lw_a;
+    reg [31:0] lw_d;
     always @(posedge clk) begin
-        if (rd_valid && rd_tag == TAG_L) begin
-            if (!ll_i[8]) begin lut_a0[ll_i[7:0]] <= rd_data; lut_a1[ll_i[7:0]] <= rd_data; end
-            else          begin lut_b0[ll_i[7:0]] <= rd_data; lut_b1[ll_i[7:0]] <= rd_data; end
+        lw_v <= rd_valid && rd_tag == TAG_L;
+        lw_a <= ll_i;
+        lw_d <= rd_data;
+        if (lw_v) begin
+            if (!lw_a[8]) begin lut_a0[lw_a[7:0]] <= lw_d; lut_a1[lw_a[7:0]] <= lw_d; end
+            else          begin lut_b0[lw_a[7:0]] <= lw_d; lut_b1[lw_a[7:0]] <= lw_d; end
         end
     end
 

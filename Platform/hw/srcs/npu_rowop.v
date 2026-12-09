@@ -56,6 +56,7 @@ module npu_rowop (
     reg [11:0] M;          // rows
     reg [11:0] N;          // cols (1..2048)
     reg [ 9:0] NW;         // words per row  = ceil(N/4)
+    reg [ 9:0] NWm1;       // NW - 1
     reg [10:0] NP;         // pairs per row  = ceil(N/2)
     reg [ 3:0] tmask;      // valid bytes of the last word of a row
 
@@ -148,7 +149,7 @@ module npu_rowop (
         .clk(clk), .we({4{buf_we}}), .waddr(buf_wa), .wdata(buf_wd), .raddr(buf_ra), .rdata(buf_rd));
 
     // max of the valid bytes of an incoming row word
-    wire        ld_last = (ld_i == NW - 10'd1);
+    wire        ld_last = (ld_i == NWm1);   // NWm1 = NW - 1, registered (timing)
     wire [ 3:0] ld_msk  = ld_last ? tmask : 4'hF;
     wire signed [7:0] lb0 = rd_data[ 7: 0];
     wire signed [7:0] lb1 = ld_msk[1] ? rd_data[15: 8] : 8'sh80;
@@ -232,7 +233,7 @@ module npu_rowop (
 
     wire row_ready   = (ld_row_d > cs_row) && lut_ready_d;
     wire sum_issue   = (cst == C_SUM);
-    wire sum_last    = (cs_w == NW - 10'd1);
+    wire sum_last    = (cs_w == NWm1);
     wire o_seg_start = (cs_p[1:0] == 2'd0);
     wire out_issue   = (cst == C_OUT) &&
                        (!o_seg_start || ({1'b0, seg_inflight} < {1'b0, seg_space}));
@@ -508,7 +509,7 @@ module npu_rowop (
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             busy <= 1'b0; done <= 1'b0; fin_cnt <= 0;
-            rowsum <= 0; M <= 0; N <= 0; NW <= 0; NP <= 0; tmask <= 0;
+            rowsum <= 0; M <= 0; N <= 0; NW <= 0; NWm1 <= 0; NP <= 0; tmask <= 0;
         end else begin
             done <= 1'b0;
             if (start) begin
@@ -517,6 +518,7 @@ module npu_rowop (
                 M  <= cfg_m[11:0];
                 N  <= cfg_n[11:0];
                 NW <= (cfg_n[11:0] + 12'd3) >> 2;
+                NWm1 <= ((cfg_n[11:0] + 12'd3) >> 2) - 12'd1;
                 NP <= (cfg_n[11:0] + 12'd1) >> 1;
                 case (cfg_n[1:0])
                     2'd1: tmask <= 4'b0001;

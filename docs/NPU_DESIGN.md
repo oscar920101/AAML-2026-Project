@@ -2,7 +2,8 @@
 
 How the accelerator works, how to build and test it, and where the remaining
 time goes. Cycle counts are for one inference (`public_test_0`) on the Arty
-A7-100T at 65 MHz. All results are bit-exact with the golden outputs.
+A7-100T (65 MHz up to the last row, then 70 MHz). All results are bit-exact
+with the golden outputs.
 
 | Version | Cycles / inference | What changed |
 |---|---|---|
@@ -14,21 +15,22 @@ A7-100T at 65 MHz. All results are bit-exact with the golden outputs.
 | + fixed-point MEAN tail | 50.8 M | no soft-float in MEAN |
 | + Prepare-time RSQRT/TANH tables | 48.1 M | |
 | + hardware cache coherence | 40.5 M | NPU invalidates the D-cache lines it writes |
-| + all LUTs built in Prepare, hot code grouped by the linker | **36.6 M** | sample 0 no longer pays for table builds |
+| + all LUTs built in Prepare, hot code grouped by the linker | 36.6 M | sample 0 no longer pays for table builds |
+| + 70 MHz (CPU timing fixes) | **36.2 M** | 7.7% shorter period |
 
 Full grading-style run (`make run`, 8,000,000-byte arena, unmodified
-`build_SoC.tcl`, WNS +0.133 ns at 65 MHz):
+`build_SoC.tcl`, WNS +0.234 ns at 70 MHz):
 
 | Samples | Result | Cycles |
 |---|---|---|
-| 0–4 | all PASS | 36.6 M, 36.5 M, 36.5 M, 36.5 M, 36.7 M |
-| Total | 5 / 5 PASS | **182.7 M** (2.81 s) |
+| 0–4 | all PASS | 36.2 M, 36.1 M, 36.1 M, 36.2 M, 36.3 M |
+| Total | 5 / 5 PASS | **181.0 M** (2.585 s) |
 
 Per-round history, including failed attempts, is in [`NOTES.md`](../NOTES.md).
 The rules for which files may change are in [`CLAUDE.md`](../CLAUDE.md).
 
-The course's baseline log is 263.17 G cycles for 5 samples, so this is about
-1,440x faster.
+The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
+(about 4,049 s), so this is about 1,570x faster in wall-clock time.
 
 ## 1. Overview
 
@@ -96,20 +98,26 @@ The course's baseline log is 263.17 G cycles for 5 samples, so this is about
 * ROWSUM writes one int32 sum per row. MEAN uses it; its float tail stays on
   the CPU.
 
-### Resources and timing (post-route, 65 MHz)
-* The NPU uses 13.0 K LUT, 10.3 K FF, 65 RAMB36, 25 RAMB18 and 226 of the
+### Resources and timing (post-route, 70 MHz)
+* The NPU uses 13.1 K LUT, 11.2 K FF, 65 RAMB36, 25 RAMB18 and 226 of the
   240 DSPs.
-* WNS is +0.133 ns with the course's unmodified `build_SoC.tcl` (which must
-  not be changed). It was +0.342 ns before the coherence port.
+* WNS is +0.234 ns at 70 MHz with the course's unmodified `build_SoC.tcl`
+  (which must not be changed). At 65 MHz it was +0.133 ns.
+* Fixes that made 70 MHz fit:
+  - NPU: `max_fanout` on the GEMM row-capture enable and X-bank write port;
+    `NW - 1` precomputed in ROWOP; EWISE LUT writes registered.
+  - CPU: the instruction queue accepts on `~full` only; the D-cache fast-path
+    test is registered; the RAS term is ORed into `redirect_valid_o` without
+    passing through `redirect_flush` again (README lists the details).
+  - Remaining worst paths at 70 MHz: EX operand forwarding → branch compare
+    → redirect → I-cache/fetch enables, and EX/MEM → D-cache tag lookup →
+    data BRAM write enable. 75 MHz needs about 0.95 ns more.
 * The provided CPU's register file used to be written on the falling edge, so
   regfile → ID logic (e.g. the speculative `jalr` target adder) was a
   half-cycle path and the SoC's worst path (−0.002 ns with the NPU added).
   [`Register.v`](../Platform/hw/srcs/sources_1/imports/Register.v) now writes
   on the rising edge with a WB → ID write-through bypass, which keeps the
   same behavior and makes these full-cycle paths.
-* The worst path is now in the CPU: EX/MEM `rd` → hazard compare → stall →
-  instruction-queue clock enable (18 logic levels). That path, not the NPU,
-  limits the clock. 70 MHz would need about 1.1 ns more.
 
 ## 3. Software (`Platform/sw/project/`, `Platform/sw/tflm_patches/`)
 

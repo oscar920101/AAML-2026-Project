@@ -199,8 +199,9 @@ module npu_gemm (
 
     // buffer write ports
     reg  [ 3:0] xb_we   [0:R-1];
-    reg  [11:0] xb_wa;
-    reg  [31:0] xb_wd;
+    // write port shared by the 25 X banks: replicate to shorten the routes
+    (* max_fanout = 8 *) reg  [11:0] xb_wa;
+    (* max_fanout = 8 *) reg  [31:0] xb_wd;
     reg  [ 3:0] wb_we   [0:C-1];
     reg  [ 9:0] wb_wa;
     reg  [31:0] wb_wd   [0:C-1];
@@ -438,7 +439,9 @@ module npu_gemm (
                 .raddr(cxa), .rdata(xrd));
 
             reg [1:0] sel1;
-            reg       v1, f1, l1, v2, f2, l2, v3, f3, l3, d4;
+            reg       v1, f1, l1, v2, f2, l2, v3, f3, l3;
+            // d4 gates the 256-bit row capture: let synthesis replicate it
+            (* max_fanout = 32 *) reg d4;
             reg signed [8:0] xv;
             always @(posedge clk) begin
                 sel1 <= cs;

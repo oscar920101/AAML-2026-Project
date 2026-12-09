@@ -172,7 +172,13 @@ wire EX_has_result = EX_done && EX_pc_valid_out && EX_is_impl_out;
 wire pc_en, ID_en, ID_clear, EX_en, EX_clear, MEM_en, MEM_clear, WB_en, WB_clear;
 wire ras_clear;
 
-assign redirect_valid_o = redirect_flush | ras_predict_valid;
+// Timing (70 MHz): ras_predict_valid = ras_hint & ~(redirect_flush | ras_block),
+// so redirect_flush | ras_predict_valid == redirect_flush | (ras_hint & ~ras_block).
+// The right-hand form keeps the branch-compare -> redirect_flush cone one LUT
+// away from the frontend instead of routing it back through RAS's clear.
+wire ras_hint, ras_block;
+wire ras_redirect_nf = ras_hint & ~ras_block;
+assign redirect_valid_o = redirect_flush | ras_redirect_nf;
 assign redirect_pc_o    = redirect_flush
     ? (control_mispredict ? control_next_pc : EX_pc_p4_out)
     : ras_predict_pc;
@@ -209,7 +215,8 @@ PipelineCtrl m_PipelineCtrl(
     .buffer_valid_i (buffer_pending_now_or_soon), .ID_is_mem_op_i (ID_is_mem_op),
     .mem_confirmed_hit_i (mem_confirmed_hit),
     .ID_load_use_hazard_i (ID_reads_pending_load),
-    .ras_redirect_valid_i (ras_predict_valid),
+    // only ever ORed with redirect_flush (ID_clear), so the flush-free form is equivalent
+    .ras_redirect_valid_i (ras_redirect_nf),
 
     .req_inst_o (req_inst_o),
     .pc_en      (pc_en),
@@ -217,7 +224,7 @@ PipelineCtrl m_PipelineCtrl(
     .EX_en      (EX_en),  .EX_clear  (EX_clear),
     .MEM_en     (MEM_en), .MEM_clear (MEM_clear),
     .WB_en      (WB_en),  .WB_clear  (WB_clear),
-    .ras_clear_o (ras_clear)
+    .ras_clear_o (ras_clear), .ras_block_o (ras_block)
 );
 
 wire        ID_pc_valid_out;
@@ -257,7 +264,8 @@ RAS m_RAS(
     .id_valid   (ID_pc_valid_out), .id_inst    (ID_inst_out),
     .id_rd      (decode_rd), .id_rs1     (decode_rs1),
     .id_pc_p4   (ID_pc_p4_out),
-    .predict_valid_o (ras_predict_valid), .predict_pc_o    (ras_predict_pc)
+    .predict_valid_o (ras_predict_valid), .predict_pc_o    (ras_predict_pc),
+    .predict_hint_o  (ras_hint)
 );
 
 // Prediction metadata follows the same enables and clears as the instruction
@@ -544,6 +552,24 @@ EX_MEM_Reg m_EX_MEM(
     .mem_cacheable_o (MEM_mem_cacheable)
 );
 
+// Timing (70 MHz): MEM.v's fast-path test used to be decoded from EX_MEM_Reg's
+// held fields every cycle, which put four LUT levels between EX_MEM_Reg and the
+// D-cache tag-RAM address. Decode it from the same input EX_MEM_Reg captures
+// and register it with the same en/clear, so MEM_mem_fast always equals the
+// old decode of MEM_* (a cleared or reset register is 0, and so is the decode
+// of all-zero fields).
+wire        exm_rd_in   = buffer_valid ? pending_mem_rd_en     : EX_mem_rd_en_out;
+wire        exm_wr_in   = buffer_valid ? pending_mem_wr_en     : EX_mem_wr_en_out;
+wire [ 2:0] exm_ctrl_in = buffer_valid ? pending_mem_ctrl[2:0] : EX_mem_ctrl_out[2:0];
+wire [ 1:0] exm_a_in    = buffer_valid ? pending_mem_addr[1:0] : EX_mem_addr_out[1:0];
+wire        exm_c_in    = buffer_valid ? pending_mem_cacheable : EX_mem_cacheable_out;
+wire        exm_misal_in = ((exm_a_in == 2'b11) & (exm_ctrl_in == 3'b010)) |
+                           ((exm_a_in != 2'b00) & (exm_ctrl_in == 3'b100));
+wire        exm_fast_in = (exm_rd_in | exm_wr_in) & exm_c_in & ~exm_misal_in;
+wire        MEM_mem_fast;
+PipelineRegister #(.WIDTH(1)) r_MEM_fast (.clk(clk), .rst_n(rst_n), .clear(MEM_clear), .en(MEM_en),
+    .data_i(exm_fast_in), .data_o(MEM_mem_fast));
+
 // NPU dispatch is decoupled from NPU_start_raw by one cycle so NPU always
 // samples registered, forward-mux-free operands. Root cause: NPU's own
 // multiply-accumulate is un-pipelined, and its critical path used to run
@@ -627,6 +653,7 @@ MEM m_MEM (
     .reg_mem_ctrl_i      (MEM_mem_ctrl), .reg_mem_addr_i      (MEM_mem_addr),
     .reg_mem_data_wr_i   (MEM_mem_data_wr), .reg_mem_mask_i      (MEM_mem_mask),
     .reg_mem_cacheable_i (MEM_mem_cacheable),
+    .reg_mem_fast_i      (MEM_mem_fast),
 
     .mem_writeback_value_o (mem_writeback_value), .mem_writeback_valid_o (mem_writeback_valid),
     .mem_hit_o             (mem_hit),

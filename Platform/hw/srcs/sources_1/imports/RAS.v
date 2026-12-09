@@ -39,7 +39,11 @@ module RAS #(
     input  wire [31:0] id_pc_p4,
 
     output wire        predict_valid_o,
-    output wire [31:0] predict_pc_o
+    output wire [31:0] predict_pc_o,
+    // predict_valid_o without the clear term: predict_valid_o ==
+    // predict_hint_o & ~clear. Lets Backend_top.v OR the RAS redirect into
+    // redirect_valid_o without going through clear's redirect_flush cone.
+    output wire        predict_hint_o
 );
 
 localparam PTR_W = $clog2(DEPTH + 1);
@@ -57,7 +61,8 @@ wire is_return = id_valid & is_jalr & rs1_is_link & ~rd_is_link;
 
 wire fire = en & ~clear;
 
-assign predict_valid_o = fire & is_return & (sp != {PTR_W{1'b0}});
+assign predict_hint_o  = en & is_return & (sp != {PTR_W{1'b0}});
+assign predict_valid_o = predict_hint_o & ~clear;
 assign predict_pc_o    = stack[sp - 1'b1];
 
 always @(posedge clk or negedge rst_n) begin

@@ -13,6 +13,7 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
 | 3 | 2026-12-09 | exp/hw-coherence → main | Hardware coherence: the NPU writer invalidates each D-cache line before writing it, through a new non-AXI port (NPU → CPU → `dcache_pro` `COH` state). Software no longer invalidates outputs. | 186,481,696 (2868 ms) | 65 MHz | +0.133 ns | Kept: 5/5 PASS, −17.0%. |
 | 4a | 2026-12-09 | exp/prepare-luts | EWISE / softmax / row-sum LUTs built in the kernels' Prepare instead of on first use. | 187,080,640 | 65 MHz | +0.133 ns (same bitstream) | Not merged alone: sample 0 −3 M, but samples 1–4 +0.9 M each (code-layout effect, see notes). |
 | 4b | 2026-12-09 | exp/prepare-luts → main | 4a + linker.ld: hot Invoke code grouped at the start of `.text`; `.rodata` and `.bss` (tensor arena first) at fixed addresses. | 182,696,280 (2810 ms) | 65 MHz | +0.133 ns (same bitstream) | Kept: 5/5 PASS, −2.0%. Earlier runs gave 182.75 M, and 182.73 M / 182.72 M with code shifted by 0x20 / 0x40. |
+| 5 | 2026-12-09 | exp/clock70 → main | 70 MHz. CPU: `lB_queue` accepts on `~full` only; D-cache fast-path test registered next to `EX_MEM_Reg`; RAS term ORed into `redirect_valid_o` without the `redirect_flush` loop. NPU: `max_fanout` on GEMM `d4`/X-bank write port, ROWOP `NW-1` register, EWISE LUT write registered. | 180,974,065 (2585 ms) | 70 MHz | +0.234 ns | Kept: 5/5 PASS, −8.0% in ms. Same software as round 4b. |
 
 ## Notes
 
@@ -84,5 +85,27 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
     functions could shrink it below the 16 KB I-cache.
   - **Tools.** gprof on the host sim (difference of 3-sample and 1-sample
     runs) gave the list of functions called during Invoke.
+- Round 5 (70 MHz). Method: open the routed checkpoint at 65 MHz and list
+  every path with slack < 1.099 ns (the 70 MHz margin), grouped by
+  source → destination. Failing groups and fixes:
+  - EX_MEM → instruction queue (1066 endpoints, 0.133 ns): the queue's
+    `accept = ~full | pop` put the whole stall chain on the queue write
+    enable. `Inst_buf` stops at count ≥ 14 and only one fetch is in flight,
+    so the queue never fills: `accept = ~full`.
+  - EX_MEM → D-cache (0.483 ns, 15 levels): `dispatch_is_fast` was decoded
+    from the held EX_MEM fields every cycle in front of the tag-RAM address
+    mux. Now decoded from EX_MEM_Reg's input and registered with the same
+    en/clear (`r_MEM_fast`), which is the same value at all times.
+  - EX → I-cache / fetch PC enables (0.485 / 0.795 ns, 18–19 levels): after
+    the branch compare the path went `redirect_flush` → RAS clear → RAS
+    predict → `redirect_valid_o`. Rewritten as
+    `redirect_flush | (ras_hint & ~ras_block)` (same function).
+  - NPU: GEMM `d4` → 256-bit row capture (fanout), ROWOP `NW` compare
+    (precomputed `NW-1`), EWISE LUT write (registered; reads start ≥ 3 cycles
+    after `lut_ready`), X-bank write port (fanout).
+  - Checks: NPU testbench 24/24 with STALL 1 and 0; the CPU RTL compiles in
+    iverilog (no CPU-level simulation exists, the board run is the test).
+  - Result: WNS +0.234 ns at 70 MHz. Cycles also dropped slightly
+    (182.70 M → 180.97 M) although the DDR clock is unchanged.
 - The host simulation needs a clean build (`rm -rf tools/host_sim/build`) after
   removing a patch file. Otherwise stale objects make it fail misleadingly.

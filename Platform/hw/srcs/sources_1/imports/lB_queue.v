@@ -33,7 +33,13 @@ reg [CNT_WIDTH-1:0] count;
 
 wire empty = (count == 0);
 wire full  = (count == DEPTH);
-wire accept = ~full | pop_i;
+// Push only when not full. The old "~full | pop_i" let a push into a full
+// queue ride on a same-cycle pop, which put the backend's stall/hit logic
+// (pop_i = req_inst) on the write enable of every entry: the SoC's critical
+// path. Inst_buf stops fetching at count >= DEPTH-2 and the I-bus has at most
+// one fetch in flight, so the queue never reaches DEPTH and behaviour is
+// unchanged.
+wire accept = ~full;
 wire valid  = ~empty;
 
 integer i;
