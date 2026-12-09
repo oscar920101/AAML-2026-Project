@@ -15,6 +15,7 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
 | 4b | 2026-12-09 | exp/prepare-luts → main | 4a + linker.ld: hot Invoke code grouped at the start of `.text`; `.rodata` and `.bss` (tensor arena first) at fixed addresses. | 182,696,280 (2810 ms) | 65 MHz | +0.133 ns (same bitstream) | Kept: 5/5 PASS, −2.0%. Earlier runs gave 182.75 M, and 182.73 M / 182.72 M with code shifted by 0x20 / 0x40. |
 | 5 | 2026-12-09 | exp/clock70 → main | 70 MHz. CPU: `lB_queue` accepts on `~full` only; D-cache fast-path test registered next to `EX_MEM_Reg`; RAS term ORed into `redirect_valid_o` without the `redirect_flush` loop. NPU: `max_fanout` on GEMM `d4`/X-bank write port, ROWOP `NW-1` register, EWISE LUT write registered. | 180,974,065 (2585 ms) | 70 MHz | +0.234 ns | Kept: 5/5 PASS, −8.0% in ms. Same software as round 4b. |
 | 6 | 2026-12-09 | exp/model-fold → main | Offline model rewrite (`tools/model_rewrite`): 32 RESHAPEs folded into the adjacent TRANSPOSEs; the 16 attention BATCH_MATMULs and their `[0,2,1,3]` TRANSPOSEs become the custom op `AAML_HEAD_BMM` (per-head GEMMs on column blocks via row strides). 358 → 294 ops. | 157,581,232 (2251 ms) | 70 MHz | +0.234 ns (same bitstream) | Kept: 5/5 PASS, −12.9%. Per sample 36.2 M → 31.5 M. |
+| 7 | 2026-12-09 | exp/attn-fuse → main | Cache tracking: the CPU kernels for MEAN (fast path) and RSQRT declare their only stores (`npu_note_cpu_write`), so they no longer bump the clean epoch. Inputs the NPU already cleaned (LayerNorm `x`) are not cleaned again. | 154,852,931 (2212 ms) | 70 MHz | +0.234 ns (same bitstream) | Kept: 5/5 PASS, −1.7%. |
 
 ## Notes
 
@@ -126,5 +127,16 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
     maintenance dropped from 1.5 M to 0.8 M.
   - **Checks.** Host simulation 5/5. The board model is byte-identical to the
     one `run.sh` produces.
+- Round 7 (per-node trace, sample 0, before the change):
+  - LayerNorm, 17 instances of about 391 K each (about 21% of the total):
+    MEAN 49 K (NPU 20.8 K + CPU tail), SQD 59 K, MEAN 37 K, ADD eps 12 K,
+    RSQRT 5 K, then MUL 40 K, MUL 61 K, MUL 40 K, SUB 45 K, ADD 43 K.
+  - SQD and MUL x·g each spent about 19 K re-cleaning `x`. The CPU nodes in
+    between (MEAN tail, RSQRT) had bumped the clean epoch, although their only
+    stores are their own small outputs.
+  - The fix: `npu_note_cpu_write(p, len)` drops just the clean records that
+    overlap `[p, p+len)` and stops that node from bumping the epoch.
+  - Attention per layer: MUL (×0.125) 119 K, ADD mask 132 K, ADD const
+    (3.9e-9, ≈0) 116 K, SOFTMAX 149 K.
 - The host simulation needs a clean build (`rm -rf tools/host_sim/build`) after
   removing a patch file. Otherwise stale objects make it fail misleadingly.

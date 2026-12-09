@@ -139,6 +139,10 @@ void npu_rowop(const NpuRowop& r);
 extern uint32_t g_npu_cpu_epoch;
 extern bool g_npu_node_npu_only;
 void npu_note_node_done();
+// For a CPU kernel whose only stores to live tensor memory are [p, p+len):
+// drops just the known-clean records overlapping it, so the node does not
+// bump the epoch. Call it on the exact path that made those stores.
+void npu_note_cpu_write(const void* p, size_t len);
 
 // Output coherence: by default the NPU invalidates each D-cache line right
 // before writing it (hardware coherence port, see npu.cc), so outputs only

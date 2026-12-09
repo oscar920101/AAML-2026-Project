@@ -26,6 +26,7 @@ limitations under the License.
 #include "tensorflow/lite/micro/micro_log.h"
 #include "tensorflow/lite/micro/micro_utils.h"
 #include "fast_reduce.h"
+#include "npu.h"  // npu_note_cpu_write
 
 namespace tflite {
 
@@ -172,6 +173,8 @@ TfLiteStatus QuantizedMeanOrSum(TfLiteContext* context, TfLiteNode* node,
         // same result as the reference float loop, see fast_reduce.cc
         fast_mean_tail_int8(temp_sum, rows, inner, scale, bias, op_data->output_zp,
                             (int8_t*)out);
+        // CPU stores of this node: the output only (row sums are scratch)
+        npu_note_cpu_write(out, (size_t)rows);
         return kTfLiteOk;
       }
     }

@@ -15,6 +15,8 @@ limitations under the License.
 
 #include <cmath>
 
+#include "npu.h"  // npu_note_cpu_write
+
 #include "tensorflow/lite/c/common.h"
 #include "tensorflow/lite/kernels/internal/common.h"
 #include "tensorflow/lite/kernels/internal/quantization_util.h"
@@ -388,6 +390,7 @@ TfLiteStatus RsqrtEval(TfLiteContext* context, TfLiteNode* node) {
           TF_LITE_ENSURE_OK(context, validate_input_func<int8_t>(context, node, in[i]));
           out[i] = lut[(uint8_t)in[i]];
         }
+        npu_note_cpu_write(out, n);  // the only CPU stores of this node
         return kTfLiteOk;
       }
       return EvalImplQuantized<int8_t>(context, node,

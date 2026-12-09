@@ -132,9 +132,29 @@ void npu_cache_inval(const void* p, size_t len) {
 #endif
 }
 
+// A CPU kernel that knows its only stores to live tensor memory were
+// [p, p+len) declares them here. Instead of invalidating every known-clean
+// record (epoch bump), only records sharing a cache line with that range are
+// dropped. Other CPU stores of such a node (scratch buffers) cannot overlap a
+// live tensor, and an NPU write to that memory later invalidates the lines.
+namespace {
+bool g_node_cpu_declared = false;
+}
+
+void npu_note_cpu_write(const void* p, size_t len) {
+  const uintptr_t lo = (uintptr_t)p & ~(kLine - 1);
+  const uintptr_t hi = ((uintptr_t)p + len + kLine - 1) & ~(kLine - 1);
+  for (int i = 0; i < kRanges; ++i) {
+    CleanRange& r = g_ranges[i];
+    if (r.lo < hi && lo < r.hi) r.hi = r.lo;  // overlaps: forget it
+  }
+  g_node_cpu_declared = true;
+}
+
 void npu_note_node_done() {
-  if (!g_npu_node_npu_only) ++g_npu_cpu_epoch;
+  if (!g_npu_node_npu_only && !g_node_cpu_declared) ++g_npu_cpu_epoch;
   g_npu_node_npu_only = false;
+  g_node_cpu_declared = false;
 }
 
 bool npu_gemm_supported(int m, int k, int n, bool w_trans) {
