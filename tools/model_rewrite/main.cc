@@ -2,7 +2,8 @@
 // (passes.h; overview in README.md next to this file) and writes the result.
 // Every pass keeps the int8 output bit-identical for any input.
 //
-// usage: rewrite_model [--no-bmm] [--uniform] [--no-pre] [--no-cls] in.tflite out.tflite
+// usage: rewrite_model [--no-bmm] [--no-uniform] [--no-pre] [--no-cls] in.tflite out.tflite
+// Every pass is on by default; each flag turns one off.
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -13,18 +14,18 @@
 using namespace rewrite;
 
 int main(int argc, char** argv) {
-  bool bmm = true, uniform = false, cls = true, pre = true;
+  bool bmm = true, uniform = true, cls = true, pre = true;
   std::vector<const char*> files;
   for (int i = 1; i < argc; ++i) {
     if (!strcmp(argv[i], "--no-bmm")) bmm = false;
-    else if (!strcmp(argv[i], "--uniform")) uniform = true;
+    else if (!strcmp(argv[i], "--no-uniform")) uniform = false;
     else if (!strcmp(argv[i], "--no-cls")) cls = false;
     else if (!strcmp(argv[i], "--no-pre")) pre = false;
     else files.push_back(argv[i]);
   }
   if (files.size() != 2) {
     fprintf(stderr,
-            "usage: %s [--no-bmm] [--uniform] [--no-pre] [--no-cls] in.tflite out.tflite\n",
+            "usage: %s [--no-bmm] [--no-uniform] [--no-pre] [--no-cls] in.tflite out.tflite\n",
             argv[0]);
     return 1;
   }

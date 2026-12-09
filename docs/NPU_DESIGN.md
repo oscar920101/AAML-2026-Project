@@ -22,21 +22,22 @@ with the golden outputs.
 | + score chain fused (`AAML_ATTN_PRE`), last layer on the [CLS] row only | 28.1 M | section 3, passes 3–4 |
 | + MEAN tail as a Prepare-time threshold table | 27.0 M | no soft-float in MEAN at all |
 | + MEAN tail as a direct byte table | 26.6 M | one load per row |
-| + embedding GATHER as NPU row copies | **26.4 M** | no CPU cache misses on the 64 KB copy |
+| + embedding GATHER as NPU row copies | 26.4 M | no CPU cache misses on the 64 KB copy |
+| + uniform attention (`AAML_UNIFORM_ATTN`, 6 of 8 layers) | **20.6 M** | no Q/K projections, Q·Kᵀ or full softmax there (section 3) |
 
 Full grading-style run (`make run`, 8,000,000-byte arena, unmodified
 `build_SoC.tcl`, WNS +0.234 ns at 70 MHz):
 
 | Samples | Result | Cycles |
 |---|---|---|
-| 0–4 | all PASS | 26.4 M, 25.7 M, 25.7 M, 25.7 M, 25.7 M |
-| Total | 5 / 5 PASS | **129.3 M** (1.847 s) |
+| 0–4 | all PASS | 20.6 M, 20.4 M, 20.4 M, 20.4 M, 20.5 M |
+| Total | 5 / 5 PASS | **102.4 M** (1.463 s) |
 
 Per-round history, including failed attempts, is in [`NOTES.md`](../NOTES.md).
 The rules for which files may change are in [`CLAUDE.md`](../CLAUDE.md).
 
 The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
-(about 4,049 s), so this is about 2,190x faster in wall-clock time.
+(about 4,049 s), so this is about 2,770x faster in wall-clock time.
 
 ## 1. Overview
 
@@ -133,6 +134,7 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
 | ADD, SUB, MUL, SQUARED_DIFFERENCE | `npu_binary_int8()` (`npu_tflm.cc`): builds the LUTs and folds broadcasts into 2-D; CPU fallback if unsupported |
 | AAML_HEAD_BMM (custom, from the model rewrite) | `head_bmm.cc`: one `npu_gemm_launch()` per head on column blocks of the FC outputs (row stride 512) |
 | AAML_ATTN_PRE (custom, model rewrite) | `attn_pre.cc`: one EWISE table-lookup pass (CPU fallback for a non-uniform mask) |
+| AAML_UNIFORM_ATTN (custom, model rewrite) | `uniform_attn.cc`: one softmax row (`fast_softmax_int8`), then p·V as an m = 1 GEMM per 256 output columns (CPU fallback) |
 | TRANSPOSE | `npu_transpose_rows_int8()`: strided copies on EWISE (none left in the rewritten model) |
 | RESHAPE | `npu_copy_bytes()` for ≥ 8 KB; `memcpy` otherwise (one tiny one left) |
 | SOFTMAX | `fast_softmax_int8()` → ROWOP; table-driven CPU code as fallback |
@@ -171,8 +173,8 @@ The board runs `Platform/sw/models/bert_medium_int8_fold.tflite`
 (`MODEL_FILE` in `project.mk`), produced from the stock model by
 `tools/model_rewrite/run.sh`. `tools/model_rewrite/README.md` maps each
 pass to its source file. Every pass keeps the outputs byte-identical for
-any input. Passes 1–2 only change memory layout, pass 3 fuses the score
-chain, and pass 4 limits the last layer to the [CLS] row.
+any input. Passes 1–2 only change memory layout, pass 3 fuses attention, and
+pass 4 limits the last layer to the [CLS] row.
 1. 32 RESHAPEs between FULLY_CONNECTED and TRANSPOSE are removed. TRANSPOSE
    reads the FC output, or writes the FC input, directly. The patched
    `transpose.cc` derives the 4-D shape from the side that has the
@@ -184,16 +186,32 @@ chain, and pass 4 limits the last layer to the [CLS] row.
    The requantization is TFLM's BATCH_MATMUL multiplier, and `head_bmm.cc`
    has a CPU reference fallback. The heads together write the whole output,
    so cache maintenance is done once per tensor, as for a contiguous output.
-3. **Score chain.** Each `MUL(S, 0.125) → ADD(mask) → ADD(c2)` in front of a
-   softmax becomes `AAML_ATTN_PRE(S, mask, c1, c2)` (`attn_pre.cc`).
-   - If all mask values are equal, the op is one EWISE pass. `LA = G_m` is the
-     composed chain tabulated per int8 score with TFLM's MUL/ADD code,
-     `LB = 0`, and the requant is the identity (`MBQM(x, 2^30, 1) = x`).
-   - The mask values are always equal here, because the mask chain's own
-     `MUL(·, −10000)` returns one value for every input.
-   - Otherwise the CPU evaluates the chain per element.
-   - The tool also has an opt-in `--uniform` pass, whose kernel is not part of
-     this build. See NOTES.md, round 8.
+3. **Attention.** In front of each softmax is the chain
+   `MUL(S, 0.125) → ADD(mask) → ADD(c2)`.
+   - **Uniform attention (6 of 8 layers).** In these layers the MUL gives
+     one int8 value for all 256 scores: `s_S · c1 / s_A` is tiny. The
+     softmax input then depends only on the mask, so every softmax row is
+     the same, and so is every row of the context P·V.
+     - The block (Q/K projections, Q·Kᵀ, chain, softmax, P·V) becomes
+       `AAML_UNIFORM_ATTN(V, mask, c1, c2)` (`uniform_attn.cc`).
+     - It computes one softmax row (TFLM ADD and SOFTMAX parameters) and
+       one context row: an NPU GEMM with m = 1 that reads V in place as a
+       transposed weight.
+     - The output projection then runs on that single row, and the residual
+       ADD broadcasts it.
+     - Prepare checks the MUL property again with TFLM's MUL arithmetic and
+       fails otherwise.
+   - **The other 2 layers.** The chain becomes
+     `AAML_ATTN_PRE(S, mask, c1, c2)` (`attn_pre.cc`).
+     - If all mask values are equal, the op is one EWISE pass. `LA = G_m` is
+       the composed chain tabulated per int8 score with TFLM's MUL/ADD code,
+       `LB = 0`, and the requant is the identity (`MBQM(x, 2^30, 1) = x`).
+     - The mask values are always equal here, because the mask chain's own
+       `MUL(·, −10000)` returns one value for every input.
+     - Otherwise the CPU evaluates the chain per element.
+   - Both kernels take the parameters of the replaced MUL/ADD ops from
+     `op_params.{h,cc}`, which calls the same TFLM functions as the stock
+     kernels.
 4. **[CLS] row only.** The classifier slices row 0 of the last encoder output.
    The tool walks back from that STRIDED_SLICE through row-wise ops (ADD,
    SUB, MUL, SQD, RSQRT, FC, MEAN over the last axis). This covers the last
@@ -204,7 +222,7 @@ chain, and pass 4 limits the last layer to the [CLS] row.
    - The region's tensors get a row extent of 1.
 
 Unused tensors and buffers are removed (`RemoveUnusedBuffers`). Result:
-358 → 280 ops.
+358 → 249 ops.
 
 Check: `tools/host_sim/build/host_sim -r N` runs N random inputs (token ids
 uniform over the vocabulary; masks are a leading run of 1s, or random 0/1

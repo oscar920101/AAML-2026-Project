@@ -35,15 +35,15 @@ rewritten one on random inputs in the host simulation.
    `MUL(S, c1) → ADD(mask) → ADD(c2)` becomes **`AAML_ATTN_PRE`**
    (`attn_pre.cc`). When the mask is uniform, the op is one table lookup per
    score. `--no-pre` turns this off.
-   - With `--uniform`, a block whose MUL gives one value for all 256 int8
-     scores becomes **`AAML_UNIFORM_ATTN`** (`uniform_attn.cc`).
+   - First, a block whose MUL gives one value for all 256 int8 scores becomes
+     **`AAML_UNIFORM_ATTN`** (`uniform_attn.cc`). With this model's
+     quantization that is 6 of the 8 layers. `--no-uniform` turns this off.
    - Those blocks run Q/K FC → Q·Kᵀ → MUL/ADD/ADD/SOFTMAX → P·V → output FC.
      In them the softmax input depends only on the mask, so every row is the
      same.
    - The op computes one softmax row and one context row. The output
      projection runs on that row, and the residual ADD broadcasts it.
    - The Q/K projections are removed.
-   - The kernel is not in the main build yet; see NOTES.md, round 8u.
 4. **[CLS] row only.** The classifier reads row 0 of the last encoder output
    (STRIDED_SLICE `[:, 0, :]`). The row-wise ops in front of it run on row 0
    only. Their inputs from earlier ops are sliced to row 0 by inserted

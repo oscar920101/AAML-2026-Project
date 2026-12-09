@@ -6,37 +6,29 @@
 //
 // fused into one pass. For a fixed mask value m, C = G_m[S] is a function of
 // the int8 score alone: G_m[s] = ADD(ADD(MUL(s, c1), m), c2), tabulated with
-// TFLM's own MUL / ADD arithmetic (bit-exact). When all T mask values are the
-// same (with this model's quantization the mask tensor is constant for any
-// input), C is one table lookup per element: a single NPU elementwise pass
-// with LA = G_m, LB = 0 and an identity requantization (MBQM(x, 2^30, 1) = x),
-// instead of three passes. Otherwise the CPU evaluates the chain per element.
+// TFLM's own MUL / ADD arithmetic (bit-exact, op_params.h). When all T mask
+// values are the same (with this model's quantization the mask tensor is
+// constant for any input), C is one table lookup per element: a single NPU
+// elementwise pass with LA = G_m, LB = 0 and an identity requantization
+// (MBQM(x, 2^30, 1) = x), instead of three passes. Otherwise the CPU evaluates
+// the chain per element.
 //
 // inputs: S [.., T], mask (T elements), c1, c2 (scalars); output C (shape of S)
 // custom_options (little endian): u8 version (1), u8 0, u16 0,
-//   then float scale / int32 zero point of A and of B.
+//   then the quantization (float scale, int32 zero point) of A and of B.
 #include "attn_pre.h"
 
 #include <string.h>
 
 #include "npu.h"
-#include "tensorflow/lite/c/builtin_op_data.h"
+#include "op_params.h"
 #include "tensorflow/lite/c/common.h"
-#include "tensorflow/lite/kernels/internal/common.h"
-#include "tensorflow/lite/kernels/internal/quantization_util.h"
 #include "tensorflow/lite/kernels/internal/reference/integer_ops/add.h"
 #include "tensorflow/lite/kernels/internal/reference/integer_ops/mul.h"
 #include "tensorflow/lite/kernels/kernel_util.h"
-#include "tensorflow/lite/micro/kernels/add.h"
 #include "tensorflow/lite/micro/kernels/kernel_util.h"
-#include "tensorflow/lite/micro/micro_log.h"
 
 namespace {
-
-struct Quant {
-  float scale;
-  int32_t zp;
-};
 
 struct OpData {
   bool valid;
@@ -55,46 +47,11 @@ void* Init(TfLiteContext* context, const char* buffer, size_t length) {
   if (d == nullptr) return nullptr;
   d->valid = false;
   if (buffer != nullptr && length >= 4 + 16 && buffer[0] == 1) {
-    memcpy(&d->qa.scale, buffer + 4, 4);
-    memcpy(&d->qa.zp, buffer + 8, 4);
-    memcpy(&d->qb.scale, buffer + 12, 4);
-    memcpy(&d->qb.zp, buffer + 16, 4);
+    d->qa = ReadQuant(buffer + 4);
+    d->qb = ReadQuant(buffer + 12);
     d->valid = true;
   }
   return d;
-}
-
-TfLiteTensor FakeTensor(const Quant& q) {
-  TfLiteTensor t;
-  memset(&t, 0, sizeof(t));
-  t.type = kTfLiteInt8;
-  t.params.scale = q.scale;
-  t.params.zero_point = q.zp;
-  return t;
-}
-
-// as TFLM's add.cc builds them (CalculateOpDataAdd + EvalAddQuantized)
-TfLiteStatus AddParams(TfLiteContext* context, const Quant& in1, const Quant& in2,
-                       const Quant& out, tflite::ArithmeticParams* p) {
-  TfLiteTensor t1 = FakeTensor(in1), t2 = FakeTensor(in2), to = FakeTensor(out);
-  TfLiteAddParams ap = {};
-  ap.activation = kTfLiteActNone;
-  tflite::OpDataAdd d = {};
-  TF_LITE_ENSURE_STATUS(tflite::CalculateOpDataAdd(context, &ap, &t1, &t2, &to, &d));
-  *p = {};
-  p->left_shift = d.left_shift;
-  p->input1_offset = d.input1_offset;
-  p->input1_multiplier = d.input1_multiplier;
-  p->input1_shift = d.input1_shift;
-  p->input2_offset = d.input2_offset;
-  p->input2_multiplier = d.input2_multiplier;
-  p->input2_shift = d.input2_shift;
-  p->output_offset = d.output_offset;
-  p->output_multiplier = d.output_multiplier;
-  p->output_shift = d.output_shift;
-  p->quantized_activation_min = d.output_activation_min;
-  p->quantized_activation_max = d.output_activation_max;
-  return kTfLiteOk;
 }
 
 inline int8_t Chain(const OpData& d, int8_t s, int8_t m) {
@@ -108,59 +65,38 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
   TF_LITE_ENSURE_EQ(context, tflite::NumInputs(node), 4);
   TF_LITE_ENSURE_EQ(context, tflite::NumOutputs(node), 1);
   tflite::MicroContext* mc = tflite::GetMicroContext(context);
-  TfLiteTensor* s = mc->AllocateTempInputTensor(node, 0);
+  TfLiteTensor* scores = mc->AllocateTempInputTensor(node, 0);
   TfLiteTensor* mask = mc->AllocateTempInputTensor(node, 1);
   TfLiteTensor* c1 = mc->AllocateTempInputTensor(node, 2);
   TfLiteTensor* c2 = mc->AllocateTempInputTensor(node, 3);
   TfLiteTensor* out = mc->AllocateTempOutputTensor(node, 0);
-  TF_LITE_ENSURE(context, s && mask && c1 && c2 && out);
-  TF_LITE_ENSURE(context, s->type == kTfLiteInt8 && mask->type == kTfLiteInt8 &&
+  TF_LITE_ENSURE(context, scores && mask && c1 && c2 && out);
+  TF_LITE_ENSURE(context, scores->type == kTfLiteInt8 && mask->type == kTfLiteInt8 &&
                               c1->type == kTfLiteInt8 && c2->type == kTfLiteInt8 &&
                               out->type == kTfLiteInt8);
   TF_LITE_ENSURE(context, tflite::IsConstantTensor(c1) && tflite::IsConstantTensor(c2));
   TF_LITE_ENSURE_EQ(context, tflite::NumElements(c1), 1);
   TF_LITE_ENSURE_EQ(context, tflite::NumElements(c2), 1);
-  const int sr = tflite::NumDimensions(s);
+  const int sr = tflite::NumDimensions(scores);
   TF_LITE_ENSURE(context, sr >= 1);
-  d->T = s->dims->data[sr - 1];
-  d->n = (int)tflite::NumElements(s);
+  d->T = scores->dims->data[sr - 1];
+  d->n = (int)tflite::NumElements(scores);
   TF_LITE_ENSURE_EQ(context, (int)tflite::NumElements(out), d->n);
   TF_LITE_ENSURE_EQ(context, (int)tflite::NumElements(mask), d->T);
   const int mr = tflite::NumDimensions(mask);
   TF_LITE_ENSURE(context, mr >= 1 && mask->dims->data[mr - 1] == d->T);
 
-  // A = MUL(S, c1), TFLM's MUL arithmetic (mul_common.cc)
-  {
-    const Quant qs = {s->params.scale, s->params.zero_point};
-    int32_t act_min, act_max;
-    TfLiteTensor ta = FakeTensor(d->qa);
-    TF_LITE_ENSURE_STATUS(tflite::CalculateActivationRangeQuantized(
-        context, kTfLiteActNone, &ta, &act_min, &act_max));
-    const double real = static_cast<double>(qs.scale) *
-                        static_cast<double>(c1->params.scale) /
-                        static_cast<double>(d->qa.scale);
-    int32_t m;
-    int sh;
-    tflite::QuantizeMultiplier(real, &m, &sh);
-    tflite::ArithmeticParams mp = {};
-    mp.quantized_activation_min = act_min;
-    mp.quantized_activation_max = act_max;
-    mp.input1_offset = -qs.zp;
-    mp.input2_offset = -c1->params.zero_point;
-    mp.output_offset = d->qa.zp;
-    mp.output_multiplier = m;
-    mp.output_shift = sh;
-    const int8_t c1v = c1->data.int8[0];
-    for (int v = -128; v < 128; ++v) {
-      const int8_t in = (int8_t)v;
-      tflite::reference_integer_ops::MulElementwise(1, mp, &in, &c1v, &d->t1[(uint8_t)in]);
-    }
+  // t1[s] = A = MUL(S, c1) for every int8 score
+  tflite::ArithmeticParams mp;
+  TF_LITE_ENSURE_STATUS(MulOpParams(context, QuantOf(scores), QuantOf(c1), d->qa, &mp));
+  const int8_t c1v = c1->data.int8[0];
+  for (int v = -128; v < 128; ++v) {
+    const int8_t in = (int8_t)v;
+    tflite::reference_integer_ops::MulElementwise(1, mp, &in, &c1v, &d->t1[(uint8_t)in]);
   }
-  const Quant qmask = {mask->params.scale, mask->params.zero_point};
-  const Quant qc2 = {c2->params.scale, c2->params.zero_point};
-  const Quant qc = {out->params.scale, out->params.zero_point};
-  TF_LITE_ENSURE_STATUS(AddParams(context, d->qa, qmask, d->qb, &d->p1));
-  TF_LITE_ENSURE_STATUS(AddParams(context, d->qb, qc2, qc, &d->p2));
+  // the two ADDs: B = A + mask, C = B + c2
+  TF_LITE_ENSURE_STATUS(AddOpParams(context, d->qa, QuantOf(mask), d->qb, &d->p1));
+  TF_LITE_ENSURE_STATUS(AddOpParams(context, d->qb, QuantOf(c2), QuantOf(out), &d->p2));
   d->c2 = c2->data.int8[0];
 
   // NPU table, 32-byte aligned; LB stays zero
@@ -170,7 +106,7 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
   memset(d->lut, 0, 512 * 4);
   d->lut_mask = -1;
 
-  mc->DeallocateTempTfLiteTensor(s);
+  mc->DeallocateTempTfLiteTensor(scores);
   mc->DeallocateTempTfLiteTensor(mask);
   mc->DeallocateTempTfLiteTensor(c1);
   mc->DeallocateTempTfLiteTensor(c2);

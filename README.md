@@ -21,7 +21,18 @@ Please specify any additional comment you want the TAs to know when grading your
     `AAML_HEAD_BMM` (`head_bmm.cc`). It computes the same per-head matmul with
     TFLM's BATCH_MATMUL requantization, reading and writing each head's
     column block in place instead of transposing.
-  - **`AAML_ATTN_PRE` (`attn_pre.cc`), all 8 layers.** In front of each
+  - **`AAML_UNIFORM_ATTN` (`uniform_attn.cc`), 6 of 8 layers.** In these
+    layers the score chain's `MUL(scores, 0.125)` gives the same int8 value
+    for all 256 possible scores, so the softmax input depends only on the
+    mask. Every softmax row, and every row of the context P·V, is then the
+    same.
+    - The block (Q/K projections, Q·Kᵀ, score chain, softmax, P·V) becomes
+      one op. It computes one softmax row and one context row (an NPU GEMM
+      with one row).
+    - The output projection runs on that row, and the residual ADD
+      broadcasts it.
+    - Prepare checks the MUL property again with TFLM's arithmetic.
+  - **`AAML_ATTN_PRE` (`attn_pre.cc`), the other 2 layers.** In front of each
     softmax, the `MUL(scores, 0.125) → ADD(mask) → ADD(c2)` chain becomes one
     custom op.
     - When the mask tensor is uniform, the chain is a single 256-entry table
@@ -34,7 +45,10 @@ Please specify any additional comment you want the TAs to know when grading your
     (output projection, residual ADD, two LayerNorms, FFN) therefore run on
     row 0 only, behind inserted STRIDED_SLICEs. The TAs allow computing only
     the [CLS] row in the last layer.
-  - The rewritten model has 280 ops instead of 358, and its tensor buffers
+  - Both attention ops get the parameters of the MUL/ADD ops they replace
+    from `op_params.{h,cc}`, which calls the same TFLM functions as the stock
+    kernels.
+  - The rewritten model has 249 ops instead of 358, and its tensor buffers
     are 16-byte aligned (the converter's were 4-byte aligned).
   - Check: `tools/host_sim` with `-r N` runs N random inputs (random token
     ids; masks with a leading run of 1s or random 0/1). The original and the
