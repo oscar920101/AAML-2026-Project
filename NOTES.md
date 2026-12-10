@@ -485,6 +485,8 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
     completion cycle while an access is in flight. **+0.022 ns.**
   - Board: 5/5 PASS, 95,051,498 cycles, 950 ms (−1.2%). The CPU stress test
     (temporary menu item, reverted) matched the host on every checksum.
+  - Grading flow from a fresh clone of the commit (`make prog`, full
+    upload, `t`): +0.102 ns, 5/5 PASS, 95,060,255 cycles, 950 ms.
 - Findings 2026-12-09 night (not implemented):
   - **Padding skip is not exact for this model.** SUB(1, mask) has scale
     39.2 / zp 127, so mask 0 and mask 1 quantize to the same value (127). The
