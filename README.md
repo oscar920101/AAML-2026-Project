@@ -132,7 +132,19 @@ Please specify any additional comment you want the TAs to know when grading your
   them, and `LO = c·2^16 + p[15:0]`, `HI = p[43:16] − c` exactly. Results
   are the same integers as before for any input; other GEMMs (attention
   BMMs) keep one channel per DSP. FULLY_CONNECTED takes about half the
-  cycles (board: 125×512×512 from 181.9 K to 101.1 K cycles).
+  cycles (board: 125×512×512 from 181.9 K to 101.1 K cycles). CPU changes
+  that keep 100 MHz with it (timing only, same instruction behavior, same
+  cycle count):
+  - `dcache_pro.v` / `way_32Bx512.v` / `lru_1b.v` / `DistributedRAM.v`
+    (D-cache): the valid / dirty / LRU updates of the IDLE state (flush,
+    invalidate, a store hit's dirty bit, the LRU bit on a hit) are written
+    one cycle later from registers, through LUT RAMs with separate read and
+    write addresses (`DistributedRAM_DP`). If the next cycle reads the same
+    set, it gets the pending value through a bypass. The other states,
+    whose writes never fall in that cycle, write as before.
+  - `Exec.v`: the destination register number `reg_rd` is not cleared on a
+    bubble. Every use of it is gated by a control bit that a bubble does
+    clear (register write / memory read enables).
 - **CPU changes for 95 MHz (timing only, same instruction behavior):**
   - `DSP_Multiplier.v`: the operands are registered before the DSP
     multiply, so MUL/MULH/MULHSU/MULHU take one more cycle. Results are

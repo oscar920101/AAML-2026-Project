@@ -38,7 +38,7 @@ bit-exact with the golden outputs.
 | + two GEMM channels per DSP | 13.4 M | every FULLY_CONNECTED at 400 MACs/cycle (DSP pre-adder packing, section 2) |
 
 Full board run (8,000,000-byte arena, unmodified `build_SoC.tcl`,
-WNS +0.182 ns at 100 MHz):
+WNS +0.115 ns at 100 MHz, built from a fresh clone with `make prog`):
 
 | Samples | Result | Cycles |
 |---|---|---|
@@ -153,9 +153,12 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
   tiles; 50.6 K of 63.4 K LUTs in the whole design). Packed GEMM added
   about 8 K LUTs (wrap counters, wider row capture and drain FIFO) and 8
   RAMB36 (16 W banks).
-* WNS is +0.182 ns at 100 MHz with the course's unmodified `build_SoC.tcl`
-  (which must not be changed); +0.022 ns before packed GEMM (placement
-  noise), +0.079 ns before the 4-lane EWISE. At 95 MHz
+* WNS is +0.115 ns at 100 MHz with the course's unmodified `build_SoC.tcl`
+  (which must not be changed), built from a fresh clone. Packed GEMM alone
+  gave +0.182 ns in the development tree but −0.428 ns from a fresh clone
+  (the tree's regenerated block-design files change placement); the two CPU
+  fixes below closed it. +0.022 ns before packed GEMM, +0.079 ns before the
+  4-lane EWISE. At 95 MHz
   it was +0.023 ns, at 90 MHz +0.119 ns, at 85 MHz +0.045 ns (+0.205 ns for
   the same logic before dead code was removed: placement noise). At 80 MHz
   it was +0.248 ns; +0.337 ns before the EWISE B row table
@@ -232,6 +235,16 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
   - Board: 96,245,415 cycles (+0.48%), 962 ms. Golden plus the CPU stress
     test, extended with control flow (recursion deeper than the RAS,
     indirect calls, data-dependent branches).
+* Fixes that kept 100 MHz with packed GEMM (from −0.428 ns, fresh clone;
+  no cycle change):
+  - D-cache: IDLE's valid / dirty / LRU updates (flush, invalidate,
+    store-hit dirty, LRU on a hit) are written one cycle later from
+    registers, through LUT RAMs with separate read and write addresses; a
+    read of the same set in that cycle takes the pending value (bypass).
+    The tag compare no longer drives these write enables.
+  - EX: the destination register `reg_rd` is not cleared on a bubble, so the
+    branch mispredict no longer reaches its D input.
+  - Board: golden 5/5 and the CPU stress test matched.
 * Keeping 100 MHz with the 4-lane EWISE (from −0.283 ns over builds a–e):
   the larger NPU moved the CPU's placement and its thinnest paths failed.
   - EWISE lookup tables in block RAM instead of 8 distributed-RAM copies
