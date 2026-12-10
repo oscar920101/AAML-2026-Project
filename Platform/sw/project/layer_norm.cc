@@ -202,6 +202,18 @@ void Step(const OpData& d, int s, const RuntimeShape& s1, const int8_t* in1,
   npu_note_cpu_write(out, so.FlatSize());
 }
 
+// Lookup tables for finding the distinct r values and (m, r) pairs. They are
+// shared by all LayerNorm calls and kept between them, so no per-call clear is
+// needed and they stay in the D-cache: an entry counts only if its upper 16
+// bits equal the current call's stamp.
+struct DedupTables {
+  uint32_t r_slot[256];     // r value -> (stamp << 16) | index into ur
+  uint32_t pair_slot[512];  // open-addressing hash of (m, r) -> (stamp << 16) | pair
+  uint16_t pair_key[NPU_EW_MAX_TABLE_ROWS];
+  uint16_t stamp;
+};
+DedupTables g_dedup;
+
 // rg, xs, ms, t and y with row sharing (see the header comment). m, r: [R];
 // a, b, c: [R, C] buffers.
 TfLiteStatus SharedRowsTail(const OpData& d, uint8_t* scratch, const int8_t* x,
@@ -214,27 +226,40 @@ TfLiteStatus SharedRowsTail(const OpData& d, uint8_t* scratch, const int8_t* x,
   uintptr_t* pair_rg = row_rg + R;                                         // pair -> rg row
   uintptr_t* row_t = pair_rg + R;                                          // row -> t row
 
-  int16_t r_index[256];        // r value -> index into ur, or -1
-  int16_t pair_slot[512];      // open-addressing hash of (m, r) -> pair index, or -1
-  uint16_t pair_key[NPU_EW_MAX_TABLE_ROWS];
-  memset(r_index, 0xff, sizeof(r_index));
-  memset(pair_slot, 0xff, sizeof(pair_slot));
+  DedupTables& tab = g_dedup;
+  if (++tab.stamp == 0) {  // stamp wrapped: forget every old entry
+    memset(&tab, 0, sizeof(tab));
+    tab.stamp = 1;
+  }
+  const uint32_t tag = (uint32_t)tab.stamp << 16;
   int k1 = 0, k2 = 0;
   for (int i = 0; i < R; ++i) {
     const uint8_t rv = (uint8_t)r[i];
-    if (r_index[rv] < 0) { r_index[rv] = k1; ur[k1++] = r[i]; }
-    const uintptr_t rg_row = (uintptr_t)(a + (size_t)r_index[rv] * C);
+    uint32_t re = tab.r_slot[rv];
+    if ((re & 0xffff0000u) != tag) {
+      re = tag | (uint32_t)k1;
+      tab.r_slot[rv] = re;
+      ur[k1++] = r[i];
+    }
+    const uintptr_t rg_row = (uintptr_t)(a + (size_t)(re & 0xffff) * C);
     const uint16_t key = (uint16_t)(((uint8_t)m[i] << 8) | rv);
     unsigned h = ((key * 40503u) >> 7) & 511;
-    while (pair_slot[h] >= 0 && pair_key[pair_slot[h]] != key) h = (h + 1) & 511;
-    if (pair_slot[h] < 0) {
-      pair_slot[h] = k2;
-      pair_key[k2] = key;
-      um[k2] = m[i];
-      pair_rg[k2++] = rg_row;
+    uint32_t pe;
+    for (;;) {
+      pe = tab.pair_slot[h];
+      if ((pe & 0xffff0000u) != tag) {  // empty: a new pair
+        pe = tag | (uint32_t)k2;
+        tab.pair_slot[h] = pe;
+        tab.pair_key[k2] = key;
+        um[k2] = m[i];
+        pair_rg[k2++] = rg_row;
+        break;
+      }
+      if (tab.pair_key[pe & 0xffff] == key) break;
+      h = (h + 1) & 511;
     }
     row_rg[i] = rg_row;
-    row_t[i] = (uintptr_t)(b + (size_t)pair_slot[h] * C);
+    row_t[i] = (uintptr_t)(b + (size_t)(pe & 0xffff) * C);
   }
   npu_note_cpu_write(ur, d.off_a - d.off_ur);  // ur, um and the tables
 

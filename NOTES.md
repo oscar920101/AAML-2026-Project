@@ -27,6 +27,7 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
 | 15 | 2026-12-10 | exp/ln-fuse → main | Model rewrite pass 5: each LayerNorm (10 ops) → `AAML_LAYER_NORM` (`layer_norm.cc`), same steps with the stock arithmetic; ADD(v, eps) → RSQRT as one Prepare-time table. SQUARED_DIFFERENCE parameters and the RSQRT table code shared with the stock kernels via `op_params`. 249 → 96 ops. | 102,316,516 (1278 ms) | 80 MHz | +0.045 ns (same bitstream `out_v8_80.bit`) | Kept: 5/5 PASS, −3.3%. Host simulation: identical to the stock model on 200 random inputs. |
 | 16 | 2026-12-10 | exp/wr-coalesce80 → main | NPU write engine merges aligned 8-byte segments of one 32-byte line into one burst (≤ 8 beats); FIFO entries hold a line; `seg_space` counts the merge buffer. CPU: EX forwarding select computed in ID from the next MEM / WB state and registered; I-cache output register loads in every IDLE cycle. | 98,854,893 (1235 ms) | 80 MHz | +0.337 ns | Kept: 5/5 PASS, −3.4% (main 1278 ms). Earlier: 75 MHz alone 1360 ms vs 1397 ms (+0.011 ns); 80 MHz without the forwarding change −0.267 / −0.494 ns. |
 | 17 | 2026-12-10 | exp/ln-dedup → main | EWISE B row table (flag 5, table address in reg 9): B row r read from T[r]. LayerNorm computes `r·γ` once per distinct `r` and `m·r·γ`, `β − m·r·γ` once per distinct (`m`, `r`); `x·rg` and `xs + t` read those rows through the table. Driver: `npu_binary_rows_int8()`, `npu_binary_supported()`; EWISE register writes and op setup shared. | 95,087,362 (1188 ms) | 80 MHz | +0.248 ns | Kept: 5/5 PASS, −3.8% (main 1235 ms). Host sim identical on 200 random inputs; NPU testbench (6 new table cases, STALL 0/1) passes. |
+| 18 | 2026-12-10 | exp/ln-cpu → main | LayerNorm row dedup: the r → index and (m, r) → pair lookup tables are static and kept between calls; an entry is valid only if it carries the current call's 16-bit stamp. No 1.5 KB stack clear per call, and the tables stay in the D-cache. | 94,899,534 (1186 ms) | 80 MHz | +0.248 ns (same bitstream `out_v10_80.bit`) | Kept: 5/5 PASS, −0.2% (main 1188 ms). The dedup step was ~12.6 K cycles per LayerNorm (see notes). |
 
 ## Notes
 
@@ -321,6 +322,14 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
   - The table shares read tag 7 with ROWOP; each engine only takes data
     while it is busy.
   - 85 MHz probe on the round-16 hardware: −0.212 ns (to be analyzed).
+- Round 18 (LayerNorm CPU part). mcycle counters per section (temporary
+  build, average of 34 calls, cycles): row sum 1 20.1 K, MEAN tail 3.6 K, SQD
+  33.4 K, row sum 2 19.6 K, MEAN tail 3.6 K, RSQRT loop 2.8 K, dedup 12.6 K,
+  rg 6.1 K, ms 13.4 K, t 14.6 K, xs 36 K, y 36.2 K. Dedup was ~100 cycles
+  per row, mostly D-cache misses on freshly cleared stack tables. With
+  persistent stamped tables: −188 K cycles over 5 samples (~5.5 K per
+  LayerNorm). Running the dedup on the CPU while the NPU computes `xs` would
+  hide the rest, but that is the async-NPU change the user has to decide on.
 - Findings 2026-12-09 night (not implemented):
   - **Padding skip is not exact for this model.** SUB(1, mask) has scale
     39.2 / zp 127, so mask 0 and mask 1 quantize to the same value (127). The
