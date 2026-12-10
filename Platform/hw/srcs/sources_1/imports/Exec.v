@@ -63,12 +63,13 @@ module Exec(
     // fence
     ,input wire fetch_invalid_i
 
-    // forwarding
-    ,input [4:0]  MEM_rd_i
-    ,input        MEM_reg_wr_en_i
+    // forwarding: MEM / WB rd and "writes rd != 0" as they will be after the
+    // next edge (EX_MEM_Reg.v / Writeback.v rd_next_o, fwd_en_next_o)
+    ,input [4:0]  MEM_rd_next_i
+    ,input        MEM_fwd_en_next_i
     ,input [31:0] MEM_fwd_data_i
-    ,input [4:0] WB_rd_i
-    ,input WB_reg_wr_en_i
+    ,input [4:0]  WB_rd_next_i
+    ,input        WB_fwd_en_next_i
     ,input [31:0] wb_data_i
 //=================================
     // output
@@ -206,14 +207,26 @@ PipelineRegister #(.WIDTH(1))  reg_fetch_invalid (.clk(clk), .rst_n(rst_n), .cle
 
 
 // Forwarding
+//
+// The select is computed while the instruction is still in ID, from ID's
+// rs1/rs2 and the MEM / WB contents that will be there after this edge, and
+// registered with the instruction. In the instruction's first EX cycle it
+// therefore equals what ForwardUnit would compute from rs1_o/rs2_o and the
+// live MEM / WB registers. Only that cycle reads current_fwd_data*: later
+// cycles use held_fwd_data* (captured while !started), and a branch resolves
+// in its first cycle. This keeps the rd == rs compare out of the EX paths
+// (forward mux -> branch compare -> redirect, ALU, multiplier).
+wire [1:0] fwd1_sel_next, fwd2_sel_next;
+ForwardUnit m_Forward(
+    .EX_rs1(rs1_i), .EX_rs2(rs2_i), .EX_rs3(rs3_i),
+    .MEM_rd(MEM_rd_next_i), .MEM_fwd_en(MEM_fwd_en_next_i),
+    .WB_rd(WB_rd_next_i),   .WB_fwd_en(WB_fwd_en_next_i),
+    .EX_fwd_sel1(fwd1_sel_next), .EX_fwd_sel2(fwd2_sel_next)
+);
 wire [1:0] EX_fwd1_sel;
 wire [1:0] EX_fwd2_sel;
-ForwardUnit m_Forward(
-    .EX_rs1(rs1_o), .EX_rs2(rs2_o), .EX_rs3(rs3_o),
-    .MEM_rd(MEM_rd_i), .MEM_reg_wr_en(MEM_reg_wr_en_i),
-    .WB_rd(WB_rd_i),   .WB_reg_wr_en(WB_reg_wr_en_i),
-    .EX_fwd_sel1(EX_fwd1_sel), .EX_fwd_sel2(EX_fwd2_sel)
-);
+PipelineRegister #(.WIDTH(4))  reg_fwd_sel   (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en),
+    .data_i({fwd1_sel_next, fwd2_sel_next}), .data_o({EX_fwd1_sel, EX_fwd2_sel}));
 
 wire [31:0] current_fwd_data1;
 wire [31:0] current_fwd_data2;

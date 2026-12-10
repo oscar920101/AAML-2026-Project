@@ -25,7 +25,7 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
 | 13 | 2026-12-09 | exp/clock75 → main | 75 MHz. ROWOP row max in two pipeline stages; D-cache RAM index selected by registers set from the next state (one select copy per way); instruction-queue entries written without the flush in their enable. All timing-only (see notes). | 104,791,626 (1397 ms) | 75 MHz | +0.171 ns (new bitstream `out_v7_75.bit`) | Kept: 5/5 PASS, −4.5% in ms (+2.3% cycles: DDR latency is fixed in ns). RTL testbench `tools/hw_sim` passes. First build at 75 MHz met timing. |
 | 14 | 2026-12-09 | exp/clock80 → main | 80 MHz. CPU: local reset trees (CPU and NPU); SRT divider output registered; RAS stack written without `fire`; D-cache data input selected by `mem_wr` only and the way select of `cpu_data_o` registered; branch unit reads the forwarded operands of the current cycle. See notes. | 105,788,759 (1322 ms) | 80 MHz | +0.045 ns (new bitstream `out_v8_80.bit`) | Kept: 5/5 PASS, −5.4% in ms (+1.0% cycles). First build at 80 MHz: −0.807 ns; second build met timing. |
 | 15 | 2026-12-10 | exp/ln-fuse → main | Model rewrite pass 5: each LayerNorm (10 ops) → `AAML_LAYER_NORM` (`layer_norm.cc`), same steps with the stock arithmetic; ADD(v, eps) → RSQRT as one Prepare-time table. SQUARED_DIFFERENCE parameters and the RSQRT table code shared with the stock kernels via `op_params`. 249 → 96 ops. | 102,316,516 (1278 ms) | 80 MHz | +0.045 ns (same bitstream `out_v8_80.bit`) | Kept: 5/5 PASS, −3.3%. Host simulation: identical to the stock model on 200 random inputs. |
-| 16a | 2026-12-10 | exp/wr-coalesce | NPU write engine merges aligned 8-byte segments of one 32-byte line into one burst (≤ 8 beats); FIFO entries hold a line; `seg_space` counts the merge buffer. | 102,041,917 (1360 ms) at 75 MHz on round-13 software | 75 MHz | +0.011 ns | 5/5 PASS, −2.6% vs round 13 (1397 ms): EWISE was bound by one 2-beat AXI burst per 8 bytes (~320 cycles/row vs 256). Testbench passes (STALL 0/1). At 80 MHz the build failed (−0.267, then −0.494 with CPU forwarding/I-cache changes): CPU paths only (see notes). |
+| 16 | 2026-12-10 | exp/wr-coalesce80 → main | NPU write engine merges aligned 8-byte segments of one 32-byte line into one burst (≤ 8 beats); FIFO entries hold a line; `seg_space` counts the merge buffer. CPU: EX forwarding select computed in ID from the next MEM / WB state and registered; I-cache output register loads in every IDLE cycle. | 98,854,893 (1235 ms) | 80 MHz | +0.337 ns | Kept: 5/5 PASS, −3.4% (main 1278 ms). Earlier: 75 MHz alone 1360 ms vs 1397 ms (+0.011 ns); 80 MHz without the forwarding change −0.267 / −0.494 ns. |
 
 ## Notes
 
@@ -281,7 +281,7 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
     unfused model on 200 random inputs, and 5/5 golden on the board.
   - `docs/NPU_DESIGN.md` now also carries the round-14 (80 MHz) numbers;
     the round-14 edit of that file had silently failed.
-- Round 16a (write coalescing, not merged):
+- Round 16 (write coalescing + registered forwarding select):
   - Before: every 8-byte EWISE output segment was one 2-beat AXI burst, so
     EWISE was bound by write transactions (~320 cycles per row instead of
     256). The merge buffer joins contiguous segments of one 32-byte line
@@ -294,7 +294,21 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
     EX_MEM → DSP. The NPU change only moves the placement. A second build
     with a precomputed forwarding enable (`rd != 0` folded into the
     pipeline register) and `cpu_inst_o` loaded only in IDLE got −0.494 ns:
-    placement noise (about ±0.3 ns) is bigger than these fixes.
+    placement noise (about ±0.3 ns) is bigger than these fixes. Worst path
+    then: WB `rd` (fanout 68) → two LUTs of rd == rs compare / priority →
+    forwarding mux → branch compare (carry chain) → redirect → `pc_en`.
+  - Fix: register the select. ForwardUnit now runs on ID's rs1/rs2 and on
+    `rd_next_o` / `fwd_en_next_o` of EX_MEM_Reg and Writeback (= en ? D :
+    Q, cleared by clear, the PipelineRegister rule), and the 4-bit select is
+    a PipelineRegister next to rs1/rs2 in Exec. Only the first EX cycle reads
+    `current_fwd_data*` (later cycles use `held_fwd_data*`, branches resolve
+    in the first cycle), and in that cycle the registered select equals the
+    old combinational one. Result +0.337 ns, the best margin at 80 MHz so
+    far, so 85 MHz may be worth a try.
+  - Board: 98,854,893 cycles, 1235 ms (round 15 software).
+  - Profile before this round (sample 1, 20.41 M): FC 13.46 M (66%),
+    AAML_LAYER_NORM 4.91 M (24%), ADD 0.69 M, attention ops 0.95 M, the
+    rest 0.4 M; NPU busy 19.55 M.
 - Findings 2026-12-09 night (not implemented):
   - **Padding skip is not exact for this model.** SUB(1, mask) has scale
     39.2 / zp 127, so mask 0 and mask 1 quantize to the same value (127). The

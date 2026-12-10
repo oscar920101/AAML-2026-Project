@@ -10,16 +10,20 @@
 //   WB  -> EX : producer two instructions ahead, result in the MEM/WB register.
 //
 // MEM wins over WB when both match: it holds the newer value.
+//
+// MEM_fwd_en / WB_fwd_en are "writes rd, and rd != x0". Exec.v feeds this
+// unit with ID's rs and the MEM / WB values of the next cycle, and registers
+// the result, so the select is ready at the start of the EX cycle.
 module ForwardUnit (
     input wire [4:0] EX_rs1,
     input wire [4:0] EX_rs2,
     input wire [4:0] EX_rs3,
 
     input wire [4:0] MEM_rd,
-    input wire       MEM_reg_wr_en,
+    input wire       MEM_fwd_en,
 
     input wire [4:0] WB_rd,
-    input wire       WB_reg_wr_en,
+    input wire       WB_fwd_en,
 
     output reg [1:0] EX_fwd_sel1,   // 0 = WB, 1 = regfile, 2 = MEM
     output reg [1:0] EX_fwd_sel2
@@ -29,12 +33,12 @@ localparam SEL_WB = 2'd0, SEL_REG = 2'd1, SEL_MEM = 2'd2;
 
 always @(*) begin
     EX_fwd_sel1 = SEL_REG;
-    if (MEM_reg_wr_en && (MEM_rd != 5'd0) && (MEM_rd == EX_rs1))     EX_fwd_sel1 = SEL_MEM;
-    else if (WB_reg_wr_en && (WB_rd != 5'd0) && (WB_rd == EX_rs1))   EX_fwd_sel1 = SEL_WB;
+    if (MEM_fwd_en && (MEM_rd == EX_rs1))     EX_fwd_sel1 = SEL_MEM;
+    else if (WB_fwd_en && (WB_rd == EX_rs1))  EX_fwd_sel1 = SEL_WB;
 
     EX_fwd_sel2 = SEL_REG;
-    if (MEM_reg_wr_en && (MEM_rd != 5'd0) && (MEM_rd == EX_rs2))     EX_fwd_sel2 = SEL_MEM;
-    else if (WB_reg_wr_en && (WB_rd != 5'd0) && (WB_rd == EX_rs2))   EX_fwd_sel2 = SEL_WB;
+    if (MEM_fwd_en && (MEM_rd == EX_rs2))     EX_fwd_sel2 = SEL_MEM;
+    else if (WB_fwd_en && (WB_rd == EX_rs2))  EX_fwd_sel2 = SEL_WB;
 end
 
 endmodule

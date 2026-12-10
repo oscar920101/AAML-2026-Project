@@ -97,6 +97,10 @@ wire        EX_mem_cacheable_out;
 wire        MEM_reg_wr_en, MEM_mem_rd_en;
 wire [31:0] MEM_result;
 wire [4:0]  MEM_rd;
+// MEM / WB "writes rd != 0" and rd after the next edge, for EX's registered
+// forwarding select (see Exec.v)
+wire        MEM_fwd_en_next, WB_fwd_en_next;
+wire [4:0]  MEM_rd_next, WB_rd_next;
 
 wire ID_reads_pending_load;
 wire mem_pending_now_or_soon, buffer_valid, buffer_pending_now_or_soon;
@@ -342,8 +346,8 @@ Exec m_EX(
     .ALU_sel2_i       (ALU_sel2), .ALU_ctrl_i       (ALU_ctrl), .is_MUL_DIV_i     (is_MUL_DIV),
     .MUL_DIV_ctrl_i   (MUL_DIV_ctrl), .csr_addr_i       (decode_csr_addr), .is_csr_i         (is_csr),
     .is_npu_i         (is_npu), .bypass_sel_i     (bypass_sel), .fetch_invalid_i  (fetch_invalid),
-    .MEM_rd_i         (MEM_rd), .MEM_reg_wr_en_i  (MEM_reg_wr_en), .MEM_fwd_data_i   (MEM_result),
-    .WB_rd_i          (WB_rd_out), .WB_reg_wr_en_i   (WB_reg_wr_en_out), .wb_data_i        (wb_data_in),
+    .MEM_rd_next_i    (MEM_rd_next), .MEM_fwd_en_next_i (MEM_fwd_en_next), .MEM_fwd_data_i (MEM_result),
+    .WB_rd_next_i     (WB_rd_next), .WB_fwd_en_next_i (WB_fwd_en_next), .wb_data_i (wb_data_in),
 
     .is_impl_o        (EX_is_impl_out), .pc_valid_o       (EX_pc_valid_out), .inst_o           (EX_inst_out),
     .pc_o             (EX_pc_out), .pc_p4_o          (EX_pc_p4_out), .reg_fwd_data1_o  (EX_fwd_data1), .reg_fwd_data2_o  (EX_fwd_data2),
@@ -543,7 +547,8 @@ EX_MEM_Reg m_EX_MEM(
 
     .pc_valid_o  (MEM_pc_valid), .is_impl_o   (MEM_is_impl),
     .pc_p4_o     (MEM_pc_p4), .rd_o        (MEM_rd),
-    .reg_wr_en_o (MEM_reg_wr_en), .result_o    (MEM_result),
+    .reg_wr_en_o (MEM_reg_wr_en), .result_o    (MEM_result), .fwd_en_o (),
+    .rd_next_o   (MEM_rd_next), .fwd_en_next_o (MEM_fwd_en_next),
 
     .mem_rd_en_o    (MEM_mem_rd_en), .mem_wr_en_o    (MEM_mem_wr_en),
     .mem_ctrl_o     (MEM_mem_ctrl), .mem_addr_o     (MEM_mem_addr),
@@ -760,6 +765,7 @@ Writeback m_WB(
 
     .is_impl_o   (WB_is_impl_out), .pc_valid_o  (WB_pc_valid_out),
     .pc_o        (WB_pc_out), .rd_o        (WB_rd_out),
-    .wb_data_o   (wb_data_in), .reg_wr_en_o (WB_reg_wr_en_out)
+    .wb_data_o   (wb_data_in), .reg_wr_en_o (WB_reg_wr_en_out), .fwd_en_o (),
+    .rd_next_o   (WB_rd_next), .fwd_en_next_o (WB_fwd_en_next)
 );
 endmodule

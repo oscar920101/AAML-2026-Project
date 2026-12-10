@@ -79,6 +79,16 @@ Please specify any additional comment you want the TAs to know when grading your
   - `Exec.v`: the branch unit reads the forwarded operands of the current
     cycle (`current_fwd_data1/2`). A branch resolves only in its first EX
     cycle, where these are the same values.
+  - `Exec.v` / `ForwardUnit.v` / `EX_MEM_Reg.v` / `Writeback.v` /
+    `Backend_top.v`: the forwarding select is computed one cycle early, from
+    ID's rs1/rs2 and what MEM / WB will hold after the clock edge
+    (`rd_next_o`, `fwd_en_next_o`, the same update rule as the pipeline
+    registers), and registered with the instruction. In the instruction's
+    first EX cycle it equals the old select; later cycles use the held
+    operands, as before.
+  - `icache_plus.v`: the instruction output register loads in every IDLE
+    cycle instead of only on a hit. It is only read with `icache_vld_o`,
+    which is set by that same hit, so the extra loads are never seen.
 - **CPU changes for 75 MHz (timing only, same behavior):**
   - `dcache_pro.v`: the tag/valid/dirty/LRU RAM index is selected by
     registers set from the next state (`idx_cpu_w0/w1`, `idx_alt`) instead of

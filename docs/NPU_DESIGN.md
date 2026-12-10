@@ -26,21 +26,22 @@ bit-exact with the golden outputs.
 | + uniform attention (`AAML_UNIFORM_ATTN`, 6 of 8 layers) | 20.6 M | no Q/K projections, Q·Kᵀ or full softmax there (section 3) |
 | + 75 MHz (CPU and ROWOP timing fixes) | 21.1 M | 6.7% shorter period; DDR latency costs more cycles |
 | + 80 MHz (reset trees, CPU timing fixes) | 21.3 M | 6.3% shorter period |
-| + fused LayerNorm (`AAML_LAYER_NORM`) | **20.6 M** | ten ops → one per LayerNorm (section 3) |
+| + fused LayerNorm (`AAML_LAYER_NORM`) | 20.6 M | ten ops → one per LayerNorm (section 3) |
+| + NPU write bursts per 32-byte line | **19.9 M** | element-wise outputs no longer one AXI burst per 8 bytes |
 
 Full grading-style run (`make run`, 8,000,000-byte arena, unmodified
-`build_SoC.tcl`, WNS +0.045 ns at 80 MHz):
+`build_SoC.tcl`, WNS +0.337 ns at 80 MHz):
 
 | Samples | Result | Cycles |
 |---|---|---|
-| 0–4 | all PASS | 20.6 M, 20.4 M, 20.4 M, 20.4 M, 20.4 M |
-| Total | 5 / 5 PASS | **102.3 M** (1.278 s) |
+| 0–4 | all PASS | 19.9 M, 19.7 M, 19.7 M, 19.7 M, 19.8 M |
+| Total | 5 / 5 PASS | **98.9 M** (1.235 s) |
 
 Per-round history, including failed attempts, is in [`NOTES.md`](../NOTES.md).
 The rules for which files may change are in [`CLAUDE.md`](../CLAUDE.md).
 
 The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
-(about 4,049 s), so this is about 2,900x faster in wall-clock time.
+(about 4,049 s), so this is about 3,300x faster in wall-clock time.
 
 ## 1. Overview
 
@@ -76,7 +77,7 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
 | `npu_rowop.v` | Per-row SOFTMAX (max, exp-sum, reciprocal, scale) and ROWSUM |
 | `npu_requant.v` | Bit-exact TFLM `MultiplyByQuantizedMultiplier` + zero point + clamp (9 stages) |
 | `npu_axi_rd.v` | Read requests {addr, len, tag} → AXI bursts (≤256 beats, no 4 KB crossing); unaligned starts are re-packed |
-| `npu_axi_wr.v` | Byte segments {addr, ≤8 bytes} → AXI writes with strobes; asks the D-cache to invalidate each line before writing it |
+| `npu_axi_wr.v` | Byte segments {addr, ≤8 bytes} → AXI writes with strobes. Consecutive segments of one 32-byte line are merged into one burst (≤8 beats; flushed when the line is full, the next segment does not continue it, or after 15 idle cycles). Asks the D-cache to invalidate each line before writing it |
 | `npu_ram.v` | BRAM wrappers, X bank (2048+512 words), DSP MAC cell |
 
 ### GEMM (op 1)
@@ -111,8 +112,9 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
 ### Resources and timing (post-route, 80 MHz)
 * The NPU uses 13.1 K LUT, 11.2 K FF, 65 RAMB36, 25 RAMB18 and 226 of the
   240 DSPs (70 MHz figures; the 75/80 MHz changes add a few registers).
-* WNS is +0.045 ns at 80 MHz with the course's unmodified `build_SoC.tcl`
-  (which must not be changed). It was +0.171 ns at 75 MHz, +0.234 ns at
+* WNS is +0.337 ns at 80 MHz with the course's unmodified `build_SoC.tcl`
+  (which must not be changed). It was +0.045 ns at 80 MHz before the EX
+  forwarding select was registered, +0.171 ns at 75 MHz, +0.234 ns at
   70 MHz and +0.133 ns at 65 MHz.
 * Fixes that made 70 MHz fit:
   - NPU: `max_fanout` on the GEMM row-capture enable and X-bank write port;
@@ -136,9 +138,13 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
   - RAS stack write without `fire`; D-cache RAM write data selected by
     `mem_wr` only; way select of the load data registered.
   - Branch unit on the current cycle's forwarded operands.
-  - The remaining critical paths (±0.3 ns between builds) all start at the
-    EX forwarding select: forwarding mux → branch compare → redirect →
-    fetch-side clock enables, and forwarding mux → ALU / multiplier.
+  - Then the critical paths all started at the EX forwarding select
+    (rd == rs compare → forwarding mux → branch compare → redirect →
+    fetch-side clock enables, or → ALU / multiplier), at −0.27 to −0.49 ns
+    once the write-burst change moved the placement. The select is now
+    computed while the instruction is in ID, from the MEM / WB contents of
+    the next cycle, and registered with it; the I-cache output register no
+    longer has the redirect in its clock enable. +0.337 ns.
 * The provided CPU's register file used to be written on the falling edge, so
   regfile → ID logic (e.g. the speculative `jalr` target adder) was a
   half-cycle path and the SoC's worst path (−0.002 ns with the NPU added).

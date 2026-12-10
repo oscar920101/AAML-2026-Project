@@ -63,6 +63,13 @@ module EX_MEM_Reg (
     ,output [31:0] inst_o
     ,output [31:0] rb_data_o
     ,output        mem_cacheable_o
+    // reg_wr_en && rd != 0, registered with the same en / clear
+    ,output        fwd_en_o
+    // rd_o / fwd_en_o as they will be after the next clock edge. Exec.v
+    // computes the forwarding select from these one cycle early (timing).
+    // rd_next_o may be stale when fwd_en_next_o is 0; it is unused then.
+    ,output [ 4:0] rd_next_o
+    ,output        fwd_en_next_o
 );
 
 PipelineRegister #(.WIDTH( 1)) r_pc_valid   (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en), .data_i(pc_valid_i),    .data_o(pc_valid_o));
@@ -81,5 +88,11 @@ PipelineRegister #(.WIDTH(32)) r_mem_dwr    (.clk(clk), .rst_n(rst_n), .clear(cl
 PipelineRegister #(.WIDTH(32)) r_inst       (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en), .data_i(inst_i),        .data_o(inst_o));
 PipelineRegister #(.WIDTH(32)) r_rb_data    (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en), .data_i(rb_data_i),     .data_o(rb_data_o));
 PipelineRegister #(.WIDTH( 1)) r_mem_cacheable (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en), .data_i(mem_cacheable_i), .data_o(mem_cacheable_o));
+wire fwd_en_d = reg_wr_en_i & (rd_i != 5'd0);
+PipelineRegister #(.WIDTH( 1)) r_fwd_en     (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en), .data_i(fwd_en_d), .data_o(fwd_en_o));
+
+// Same update rule as PipelineRegister (en, then clear).
+assign rd_next_o     = en ? rd_i : rd_o;
+assign fwd_en_next_o = en ? (~clear & fwd_en_d) : fwd_en_o;
 
 endmodule
