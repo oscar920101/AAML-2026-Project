@@ -453,6 +453,9 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
     up to depth 19 against the 8-entry RAS with data-dependent second
     calls, indirect calls through a table, 400k data-dependent branches and
     a switch), matched the host build on every checksum.
+  - Grading flow from a fresh clone of the commit (`make prog`, full
+    upload, `t`): +0.128 ns (the same sources build slightly differently
+    from a clean tree), 5/5 PASS, 96,248,927 cycles, 962 ms.
 - Findings 2026-12-09 night (not implemented):
   - **Padding skip is not exact for this model.** SUB(1, mask) has scale
     39.2 / zp 127, so mask 0 and mask 1 quantize to the same value (127). The
