@@ -35,20 +35,21 @@ bit-exact with the golden outputs.
 | + 95 MHz (two-stage multiplier, delayed D-cache store write) | 19.3 M | 5.3% shorter period, +0.24% cycles |
 | + 100 MHz (registered EX redirect, two-cycle wrong-path squash) | 19.4 M | 5.0% shorter period, +0.48% cycles |
 | + 4-lane EWISE | 19.1 M | broadcast-input passes (LayerNorm `x − m`, attention pre-chain, GATHER copies) at 4 elements/cycle |
+| + two GEMM channels per DSP | 13.4 M | every FULLY_CONNECTED at 400 MACs/cycle (DSP pre-adder packing, section 2) |
 
-Full grading-style run (`make run`, 8,000,000-byte arena, unmodified
-`build_SoC.tcl`, WNS +0.022 ns at 100 MHz):
+Full board run (8,000,000-byte arena, unmodified `build_SoC.tcl`,
+WNS +0.182 ns at 100 MHz):
 
 | Samples | Result | Cycles |
 |---|---|---|
-| 0–4 | all PASS | 19.1 M, 18.8 M, 19.0 M, 19.0 M, 19.1 M |
-| Total | 5 / 5 PASS | **95.1 M** (0.950 s) |
+| 0–4 | all PASS | 13.4 M, 13.2 M, 13.3 M, 13.3 M, 13.4 M |
+| Total | 5 / 5 PASS | **66.7 M** (0.666 s) |
 
 Per-round history, including failed attempts, is in [`NOTES.md`](../NOTES.md).
 The rules for which files may change are in [`CLAUDE.md`](../CLAUDE.md).
 
 The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
-(about 4,049 s), so this is about 4,260x faster in wall-clock time.
+(about 4,049 s), so this is about 6,080x faster in wall-clock time.
 
 ## 1. Overview
 
@@ -79,21 +80,42 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
 | File | Role |
 |---|---|
 | `NPU.v` | Top: register file, command decode, engine muxing, AXI reader and writer |
-| `npu_gemm.v` | int8 GEMM, 25 x 8 DSP MAC array, bias, requantization |
+| `npu_gemm.v` | int8 GEMM, 25 x 8 DSP array (two channels per DSP for FULLY_CONNECTED), bias, requantization |
 | `npu_ewise.v` | Element-wise ops via two 256-entry int32 LUTs, 4 elements/cycle (4 lanes) |
 | `npu_rowop.v` | Per-row SOFTMAX (max, exp-sum, reciprocal, scale) and ROWSUM |
 | `npu_requant.v` | Bit-exact TFLM `MultiplyByQuantizedMultiplier` + zero point + clamp (9 stages) |
 | `npu_axi_rd.v` | Read requests {addr, len, tag} → AXI bursts (≤256 beats, no 4 KB crossing); unaligned starts are re-packed |
 | `npu_axi_wr.v` | Byte segments {addr, ≤8 bytes} → AXI writes with strobes. Consecutive segments of one 32-byte line are merged into one burst (≤8 beats; flushed when the line is full, the next segment does not continue it, or after 15 idle cycles). Asks the D-cache to invalidate each line before writing it |
-| `npu_ram.v` | BRAM wrappers, X bank (2048+512 words), DSP MAC cell |
+| `npu_ram.v` | BRAM wrappers, X bank (2048+512 words), GEMM DSP cell (`npu_mac2`, a DSP48E1 instance) |
 
 ### GEMM (op 1)
 `Y = clamp(MBQM(sum_k (X+x_off)(W+w_off) + bias) + zp)`, with W either
 `[N][K]` or transposed `[K][N]`.
 * Each of the 25 rows holds one token's X in its own bank. W streams down the
-  rows in groups of 8 output channels with systolic skew. Each row has 8 MACs,
-  so 200 MACs per cycle.
-* Normal W is double-buffered per group; transposed W is loaded once.
+  rows in groups with systolic skew. Each row has 8 DSPs.
+* **Packed mode** (`w_off == 0`, W not transposed: every FULLY_CONNECTED):
+  a group is 16 channels and DSP j gets two weights, `lo = W(16g+2j, k)` and
+  `hi = W(16g+2j+1, k)`. Its pre-adder forms `hi·2^16 + lo`, so the
+  accumulator holds `p = HI·2^16 + LO`. 400 MACs per cycle.
+  - `|lo·x| ≤ 128·255 < 2^15`. When the low 16-bit field wraps, bit 15
+    goes 1 → 0 for a positive product (carry) or 0 → 1 for a negative one
+    (borrow); a product that does not wrap cannot move bit 15 that way. So a
+    12-bit counter `c` per DSP, fed by bit 15 before / after each update and
+    the product's sign (`sign(lo) ^ sign(x)`), counts the net carries, and
+    exactly `LO = c·2^16 + p[15:0]`, `HI = p[43:16] − c`. The drain computes
+    both (one subtract) before requantization.
+  - Synthesis did not use the DSP's own pre-adder for behavioral code (it
+    took a second DSP and spilled the rest of the multipliers into ~24 K
+    LUTs), so `npu_mac2` instantiates `DSP48E1` (AD, B, M, P registers;
+    OPMODE picks load or accumulate). The testbench links `unisims_ver`.
+* **Plain mode** (other GEMMs: attention BMMs with a nonzero `w_off`,
+  transposed W): `hi = 0`, one channel per DSP, 8 per group, 200 MACs per
+  cycle, as before. Channel c of a group sits in W bank 2c.
+* Normal W is double-buffered per group (16 banks); transposed W is loaded
+  once.
+* Board (100 MHz, cycles): 125×512×512 181.9 K → 101.1 K, 125×2048×512
+  724 K → 401 K, 125×512×2048 675 K → 348 K. M = 1 is bound by the W
+  stream (3.9 B/cycle) and unchanged.
 * Limits: M ≤ 125, 25 ≤ K ≤ 2048, N ≤ 4096.
 
 ### EWISE (op 2)
@@ -126,11 +148,14 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
   the CPU.
 
 ### Resources and timing (post-route, 100 MHz)
-* The NPU uses 13.9 K LUT, 13.5 K FF, 69 RAMB36, 25 RAMB18 and 236 DSPs;
-  with the CPU's 4 that is all 240 DSPs of the device (100.5 of 135 BRAM
-  tiles).
-* WNS is +0.022 ns at 100 MHz with the course's unmodified `build_SoC.tcl`
-  (which must not be changed); +0.079 ns before the 4-lane EWISE. At 95 MHz
+* The NPU uses 22.0 K LUT, 21.2 K FF, 77 RAMB36, 25 RAMB18 and 236 DSPs;
+  with the CPU's 4 that is all 240 DSPs of the device (108.5 of 135 BRAM
+  tiles; 50.6 K of 63.4 K LUTs in the whole design). Packed GEMM added
+  about 8 K LUTs (wrap counters, wider row capture and drain FIFO) and 8
+  RAMB36 (16 W banks).
+* WNS is +0.182 ns at 100 MHz with the course's unmodified `build_SoC.tcl`
+  (which must not be changed); +0.022 ns before packed GEMM (placement
+  noise), +0.079 ns before the 4-lane EWISE. At 95 MHz
   it was +0.023 ns, at 90 MHz +0.119 ns, at 85 MHz +0.045 ns (+0.205 ns for
   the same logic before dead code was removed: placement noise). At 80 MHz
   it was +0.248 ns; +0.337 ns before the EWISE B row table
@@ -430,8 +455,9 @@ change an op's semantics, update the C model in
 ## 6. Where the time goes (profile at 31.5 M cycles, before rounds 7–8)
 
 Since this profile, round 7 removed the LayerNorm re-cleans and round 8
-fused the attention MUL/ADD/ADD and cut the last layer to one row. See
-NOTES.md.
+fused the attention MUL/ADD/ADD and cut the last layer to one row, and
+round 25 packed two channels per DSP (FULLY_CONNECTED about 2x faster,
+now mostly bound by reading W and X at about 3.9 B/cycle). See NOTES.md.
 
 | Op | Cycles | Notes / ideas |
 |---|---|---|
@@ -445,6 +471,6 @@ NOTES.md.
 
 * **Clock:** allowed in 5 MHz steps via `PLATFORM_CLOCK_HZ` in
   `Platform/sw/app/platform_config.h`. Slack must stay ≥ 0. 100 MHz has
-  +0.079 ns. 105 MHz shortens the period by 0.48 ns, so it would need about
+  +0.182 ns. 105 MHz shortens the period by 0.48 ns, so it would need about
   0.4 ns more on every path above that slack, and builds vary by about
   ±0.3 ns (section 2).

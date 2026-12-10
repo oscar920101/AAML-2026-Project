@@ -51,22 +51,52 @@ module npu_xbank (
 endmodule
 
 // =============================================================================
-// npu_mac -- one int9 x int9 multiply-accumulate on a DSP48
-//   m <= a * b;  if (ce) p <= load ? m : p + m
-// (small multipliers are otherwise implemented in LUTs by synthesis)
+// npu_mac2 -- multiply-accumulate on one DSP48 with its pre-adder:
+//   ad <= hi * 2^16 + lo;  m <= ad * x;  if (ce) p <= load ? m : p + m
+// With hi = 0 it is a plain int9 x int9 MAC. With two int8 weights hi, lo it
+// accumulates two channels at once: p = HI * 2^16 + LO, where
+// HI = sum hi*x and LO = sum lo*x (npu_gemm.v separates them).
+// Latency: inputs at t0, p updated at the end of t2 (ce/load sampled at t2).
+// A DSP48E1 instance, because synthesis does not infer the pre-adder from
+// behavioral code here (it put the add in a second DSP). Registers used:
+// AD (pre-adder out), B, M, P; A and D come straight from fabric registers.
+// Simulation needs the unisims library (tools/hw_sim/run.sh).
 // =============================================================================
-(* use_dsp = "yes" *)
-module npu_mac (
-    input                    clk,
-    input      signed [ 8:0] a,
-    input      signed [ 8:0] b,
-    input                    ce,
-    input                    load,
-    output reg signed [31:0] p
+module npu_mac2 (
+    input                clk,
+    input  signed [ 8:0] x,
+    input  signed [ 7:0] hi,
+    input  signed [ 8:0] lo,
+    input                ce,
+    input                load,
+    output signed [43:0] p
 );
-    reg signed [17:0] m;
-    always @(posedge clk) begin
-        m <= a * b;
-        if (ce) p <= load ? {{14{m[17]}}, m} : p + {{14{m[17]}}, m};
-    end
+    wire [47:0] p48;
+    assign p = p48[43:0];
+    DSP48E1 #(
+        .A_INPUT("DIRECT"), .B_INPUT("DIRECT"),
+        .USE_DPORT("TRUE"), .USE_MULT("MULTIPLY"), .USE_SIMD("ONE48"),
+        .AUTORESET_PATDET("NO_RESET"), .MASK(48'h3FFFFFFFFFFF), .PATTERN(48'h0),
+        .SEL_MASK("MASK"), .SEL_PATTERN("PATTERN"), .USE_PATTERN_DETECT("NO_PATDET"),
+        .ACASCREG(0), .AREG(0), .ADREG(1), .ALUMODEREG(0), .BCASCREG(1), .BREG(1),
+        .CARRYINREG(0), .CARRYINSELREG(0), .CREG(0), .DREG(0), .INMODEREG(0),
+        .MREG(1), .OPMODEREG(0), .PREG(1)
+    ) u_dsp (
+        .CLK(clk),
+        // A = hi * 2^16 (25 bits, sign-extended to 30), D = lo; INMODE: AD = D + A, B2
+        .A({{5{hi[7]}}, hi, 16'd0}), .D({{16{lo[8]}}, lo}), .B({{9{x[8]}}, x}),
+        .C(48'd0), .CARRYIN(1'b0),
+        .INMODE(5'b00100), .ALUMODE(4'b0000), .CARRYINSEL(3'b000),
+        // P = M (load) or P + M; X = M, Y = M, Z = 0 / P
+        .OPMODE(load ? 7'b0000101 : 7'b0100101),
+        .CEA1(1'b0), .CEA2(1'b0), .CEB1(1'b0), .CEB2(1'b1), .CEC(1'b0), .CED(1'b0),
+        .CEAD(1'b1), .CEM(1'b1), .CEP(ce),
+        .CEALUMODE(1'b0), .CECARRYIN(1'b0), .CECTRL(1'b0), .CEINMODE(1'b0),
+        .RSTA(1'b0), .RSTB(1'b0), .RSTC(1'b0), .RSTD(1'b0), .RSTM(1'b0), .RSTP(1'b0),
+        .RSTALLCARRYIN(1'b0), .RSTALUMODE(1'b0), .RSTCTRL(1'b0), .RSTINMODE(1'b0),
+        .ACIN(30'd0), .BCIN(18'd0), .PCIN(48'd0), .CARRYCASCIN(1'b0), .MULTSIGNIN(1'b0),
+        .P(p48),
+        .ACOUT(), .BCOUT(), .PCOUT(), .CARRYCASCOUT(), .MULTSIGNOUT(), .CARRYOUT(),
+        .OVERFLOW(), .UNDERFLOW(), .PATTERNDETECT(), .PATTERNBDETECT()
+    );
 endmodule

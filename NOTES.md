@@ -33,6 +33,8 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
 | 21 | 2026-12-10 | exp/clock95 → main | 95 MHz. CPU: two-stage multiplier (+1 cycle per MUL); `req_inst` without the redirect term; refill/write-back states use a registered LRU bit; D-cache store hits write the data RAM one cycle later from registered copies. Dev tool: `run_board.py` warm runs write back the D-cache first. | 95,789,010 (1008 ms) | 95 MHz | +0.023 ns (`out_v13_95.bit`) | Kept: 5/5 PASS, −5.0% (main 1061 ms; +0.24% cycles). Builds a/b/c: −0.425, −0.233, −0.428 ns (see notes). |
 | 22 | 2026-12-10 | exp/clock100 → main | 100 MHz. CPU: EX redirect, `fence.i` invalidate and BTB training reach the frontend one cycle later from registers (+1 cycle per mispredict); ID and EX drop the wrong path on the next cycle; EX bubbles clear only control bits; RAS undoes wrong-path moves; I-cache tag/valid read through a register; D-cache `COH` in two cycles; smaller ALU / divider / D-cache / ROWOP fixes. | 96,245,415 (962 ms) | 100 MHz | +0.079 ns (`out_v14_100.bit`) | Kept: 5/5 PASS, −4.6% (main 1008 ms; +0.48% cycles). Builds a–h: −0.753 … −0.031 ns (see notes). |
 | 23 | 2026-12-10 | exp/ewise4 → main | 4-lane EWISE (one buffer word of A and B per cycle, LUTs in block RAM, 236 DSPs). CPU timing to keep 100 MHz: forwarding select not cleared on a bubble; fast-path load result with early-decoded byte/sign selects and a WB result mux on registered state. | 95,051,498 (950 ms) | 100 MHz | +0.022 ns (`out_v15_100.bit`) | Kept: 5/5 PASS, −1.2% (main 962 ms). Builds a–d: −0.283 … −0.175 ns (see notes). |
+| 24 | 2026-12-10 | exp/ewblock | EWISE B block mode (flag 64: B loaded once into a 64 KB buffer, rows picked by the row table) and a 32-entry NPU write FIFO. | 95,180,313 (951 ms) | 100 MHz | +0.107 ns | Not merged: no faster than main (950 ms). Board bench in the notes. |
+| 25 | 2026-12-11 | exp/ewsum → main | GEMM packed mode: two output channels per DSP for every FULLY_CONNECTED (`w_off = 0`, W not transposed): DSP48E1 pre-adder `w_a·2^16 + w_b`, per-DSP wrap counter recovers both sums exactly; 16 W banks, two segments per row. | 66,652,592 (666 ms) | 100 MHz | +0.182 ns (`out_v16_100.bit`) | Kept: 5/5 PASS, −29.9% (main 950 ms). hw_sim incl. 7 new packed / extreme-value cases, both stall modes; CPU stress test matched. |
 
 ## Notes
 
@@ -487,6 +489,46 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
     (temporary menu item, reverted) matched the host on every checksum.
   - Grading flow from a fresh clone of the commit (`make prog`, full
     upload, `t`): +0.102 ns, 5/5 PASS, 95,060,255 cycles, 950 ms.
+- Round 24 (EWISE B block + 32-entry write FIFO, exp/ewblock). Not merged.
+  - Idea: LayerNorm `x·rg` / `xs + t` read B rows through the row table, so
+    B row reads interleave with A. Block mode loads all of B (≤ 64 KB) into
+    the B buffer once, then streams only A. The write FIFO went from 16 to
+    32 entries so more writes could be outstanding.
+  - hw_sim passed (8 new block cases, both stall modes; the testbench's AW
+    queue had to grow to 64 with back-pressure). Board: 5/5 PASS,
+    95,180,313 cycles, 951 ms (main 950 ms).
+  - Board bench (temporary menu item, 125×512 int8, cycles): write-only copy
+    24.4 K (main 26.2 K), i.e. about 2.6 B/cycle written; ROWSUM read-only
+    21.5 K (3 B/cycle). Table mode k=81: 33.4 K (35.9 K); block mode k=81:
+    42.6 K, slower, because the block load is not overlapped with A. ADD
+    35.6 K → 33.2 K with the deeper FIFO, but `x − m` 29.8 K → 32.4 K and
+    ATTN_PRE +23%: the board's DDR path, not the NPU, sets these rates, and
+    xsim (no DDR model) does not predict them.
+  - Lesson: element-wise passes are at the board's memory rate (≈ 3 B/cycle
+    read, ≈ 2.6 B/cycle write); only removing passes or bytes helps.
+- Round 25 (packed GEMM, exp/ewsum). FC was 13.35 M of 19.16 M cycles per
+  sample at about 95% of the 200 MAC/cycle peak, with no DSPs left.
+  - Packing: DSP48E1 A port takes `w_a·2^16`, D takes `w_b`, the pre-adder
+    sums them, B takes `x + x_off` (9 bits). `|w_b·x| ≤ 32640 < 2^15`, so the
+    low field's wraps are visible on bit 15 (1→0 with a positive product,
+    0→1 with a negative one); a 12-bit counter per DSP tracks them and the
+    drain recovers `LO = c·2^16 + p[15:0]`, `HI = p[43:16] − c`. No guard
+    bits and no weight range limit (any int8 weights, any `x_off`).
+  - Board bench before (main) / after, cycles: 125×512×512 181,891 /
+    101,082; 125×2048×512 724,482 / 400,985; 125×512×2048 675,027 /
+    348,386; 1×512×2048 267,143 / 267,150 (W stream at 3.93 B/cycle);
+    plain mode (`w_off = 1`) unchanged; output CRC of the packed run equals
+    main's. Read rate by request size (ROWSUM): 64 B-beat rows 2.44 B/cycle,
+    128 2.98, 512 3.49: ROWOP pays about 40 cycles per row request.
+  - Build a failed placement (needed 69.9 K LUTs): the behavioral pre-adder
+    was mapped to a second DSP ("C+A:B"), so 200 multipliers spilled into
+    LUTs. Build b instantiates DSP48E1: NPU 22.0 K LUT (+8 K), +8 RAMB36,
+    WNS +0.182 ns on the first try.
+  - hw_sim (now linked with `unisims_ver`, about 5.5 min per stall mode):
+    7 new packed cases including K = 2048 with every product +32640 (the
+    largest sums) and with ±32640 products (many wraps both ways).
+  - Board: 5/5 PASS, 66,652,592 cycles, 666 ms (−29.9%). CPU stress test
+    matched the host.
 - Findings 2026-12-09 night (not implemented):
   - **Padding skip is not exact for this model.** SUB(1, mask) has scale
     39.2 / zp 127, so mask 0 and mask 1 quantize to the same value (127). The

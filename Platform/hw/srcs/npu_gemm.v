@@ -4,21 +4,33 @@
 //
 //   Y[t, n] = clamp(MBQM(sum_k (X[t,k]+xo)(W(n,k)+wo) + bias[n]) + zp)
 //
-// Array: R=25 rows (tokens) x C=8 columns (output channels) = 200 DSP MACs.
-// One "tile" = 25 rows x 8 columns, K cycles (one k per cycle).
-// Order: for group g (8 columns) { for pass p (25 rows) { tile } }.
+// Array: R=25 rows (tokens) x C=8 DSP columns = 200 DSPs.
+// Two modes, chosen per op:
+//   packed (w_off == 0, W not transposed; every FULLY_CONNECTED): each DSP
+//     computes two output channels, so a group has GW=16 channels. DSP j of
+//     a group gets lo = W(16g+2j, k), hi = W(16g+2j+1, k) and accumulates
+//     p = sum (hi*2^16 + lo) * x = HI*2^16 + LO (pre-adder, see npu_mac2).
+//     |lo*x| <= 128*255 < 2^15, so every time the low 16-bit field of p
+//     wraps, its bit 15 flips in the direction opposite to the product's
+//     sign; a 12-bit counter c tracks those wraps. Then exactly
+//       LO = c*2^16 + p[15:0],   HI = p[43:16] - c.
+//   plain: one channel per DSP (hi = 0), GW=8 channels, as before.
+// One "tile" = 25 rows x GW channels, K cycles (one k per cycle).
+// Order: for group g (GW channels) { for pass p (25 rows) { tile } }.
 //
 // Buffers
 //   X  : 25 banks (bank r = token t%25), slot j = t/25 at j*KW (KW = ceil(K/4))
-//   W  : 8 banks (bank c = column n%8)
+//   W  : 16 banks; channel n%16 of the group in bank n%16 (packed), or
+//        channel n%8 in bank 2*(n%8) (plain; odd banks unused)
 //          normal : group g at (g%2)*512, double-buffered, streamed per group
-//          trans  : group g at g*KW, whole matrix loaded up front
+//          trans  : group g at g*KW, whole matrix loaded up front (plain only)
 //   B  : bias, 2 banks (n%2), 2048 deep each
 //
 // Systolic skew: W values flow down the rows with one register per row; row r
 // reads its X bank r cycles later, so rows finish on consecutive cycles. Each
-// finished row (8 x int32) goes into a 64-deep drain FIFO, then through two
-// requant lanes (4 cycles/row) and out to the AXI writer as an 8-byte segment.
+// finished row (8 x {c, p}) goes into a 64-deep drain FIFO, then through two
+// requant lanes (2 channels/cycle) and out to the AXI writer as 8-byte
+// segments (one per row in plain mode, up to two in packed mode).
 // =============================================================================
 module npu_gemm (
     input             clk,
@@ -63,7 +75,9 @@ module npu_gemm (
     input             wr_idle
 );
     localparam R = 25;
-    localparam C = 8;
+    localparam C = 8;             // DSP columns
+    localparam NB = 16;           // W banks
+    localparam CW = 56;           // captured bits per DSP: {c[11:0], p[43:0]}
     localparam FD = 64;           // drain FIFO depth (rows)
 
     localparam TAG_B = 3'd0, TAG_X = 3'd1, TAG_W = 3'd2, TAG_WT = 3'd3;
@@ -73,19 +87,23 @@ module npu_gemm (
     // ------------------------------------------------------------------
     reg        busy;
     reg        has_bias, wtrans;
+    reg        pk;         // packed mode (two channels per DSP)
     reg [ 6:0] M;          // 1..125
     reg [11:0] K;          // 25..2048
     reg [12:0] N;          // 1..4096
     reg [ 9:0] KW;         // ceil(K/4)  (<= 512)
-    reg [ 9:0] NG;         // ceil(N/8)  (<= 512)
+    reg [ 9:0] NG;         // ceil(N/GW) (<= 512)
     reg [10:0] NWT;        // ceil(N/4)  words per transposed W row
     reg [ 2:0] NP;         // ceil(M/25) (1..5)
-    reg [ 3:0] last_nc;    // columns in the last group (1..8)
+    reg [ 4:0] GW;         // channels per group (8 or 16)
+    reg [ 4:0] last_nc;    // channels in the last group (1..GW)
     reg [ 5:0] ls, rs;
     reg [ 8:0] xo, wo;     // offsets (9-bit signed)
 
     wire [12:0] n_in = cfg_n[12:0];
     wire [ 6:0] m_in = cfg_m[6:0];
+    // packed mode needs int8 weights (|lo*x| < 2^15) in [N][K] order
+    wire        pk_in = !cfg_flags[1] && (cfg_w_off[8:0] == 9'd0);
 
     // ------------------------------------------------------------------
     // request generator
@@ -94,12 +112,12 @@ module npu_gemm (
     reg [ 2:0] rqs;
     reg [11:0] rq_cnt;     // rows (X), k (WT)
     reg [ 9:0] rq_g;       // group (W)
-    reg [ 3:0] rq_c;       // column in group (W)
+    reg [ 4:0] rq_c;       // channel in group (W)
     reg [31:0] rq_ptr;
     reg [ 9:0] g_cdone;    // groups whose tiles have all been issued
 
     wire       rq_fire = rq_valid && rq_ready;
-    wire [3:0] rq_ncols = (rq_g == NG - 10'd1) ? last_nc : 4'd8;
+    wire [4:0] rq_ncols = (rq_g == NG - 10'd1) ? last_nc : GW;
     // W group g may be requested once group g-2 has been fully consumed
     wire       rq_w_ok = (rq_g < g_cdone + 10'd2);
 
@@ -159,11 +177,11 @@ module npu_gemm (
                         rq_len   <= {8'd0, K};
                         rq_tag   <= TAG_W;
                         rq_ptr   <= rq_ptr + cfg_w_stride;
-                        if (rq_c == rq_ncols - 4'd1) begin
+                        if (rq_c == rq_ncols - 5'd1) begin
                             rq_c <= 0;
                             rq_g <= rq_g + 10'd1;
                         end else begin
-                            rq_c <= rq_c + 4'd1;
+                            rq_c <= rq_c + 5'd1;
                         end
                     end
                 end
@@ -186,7 +204,7 @@ module npu_gemm (
     reg [ 6:0] lx_rows;    // rows completed
     // W normal
     reg [ 9:0] lw_i;
-    reg [ 3:0] lw_c;
+    reg [ 4:0] lw_c;
     reg [ 9:0] lw_g;       // groups completed
     // W transposed
     reg [10:0] lt_i;       // word in row
@@ -194,7 +212,8 @@ module npu_gemm (
     reg [ 9:0] lt_gb;      // group base (g*KW)
     reg        lt_done;
 
-    wire [3:0] lw_ncols = (lw_g == NG - 10'd1) ? last_nc : 4'd8;
+    wire [4:0] lw_ncols = (lw_g == NG - 10'd1) ? last_nc : GW;
+    wire [3:0] lw_bank  = pk ? lw_c[3:0] : {lw_c[2:0], 1'b0};
     wire       x_ready  = (lx_rows == M);
 
     // buffer write ports
@@ -202,9 +221,9 @@ module npu_gemm (
     // write port shared by the 25 X banks: replicate to shorten the routes
     (* max_fanout = 8 *) reg  [11:0] xb_wa;
     (* max_fanout = 8 *) reg  [31:0] xb_wd;
-    reg  [ 3:0] wb_we   [0:C-1];
+    reg  [ 3:0] wb_we   [0:NB-1];
     reg  [ 9:0] wb_wa;
-    reg  [31:0] wb_wd   [0:C-1];
+    reg  [31:0] wb_wd   [0:NB-1];
     reg         bb_we0, bb_we1;
     reg  [10:0] bb_wa;
     reg  [31:0] bb_wd;
@@ -217,12 +236,12 @@ module npu_gemm (
             lw_i <= 0; lw_c <= 0; lw_g <= 0;
             lt_i <= 0; lt_k <= 0; lt_gb <= 0; lt_done <= 1'b0;
             for (li = 0; li < R; li = li + 1) xb_we[li] <= 4'd0;
-            for (li = 0; li < C; li = li + 1) begin wb_we[li] <= 4'd0; wb_wd[li] <= 0; end
+            for (li = 0; li < NB; li = li + 1) begin wb_we[li] <= 4'd0; wb_wd[li] <= 0; end
             xb_wa <= 0; xb_wd <= 0; wb_wa <= 0;
             bb_we0 <= 1'b0; bb_we1 <= 1'b0; bb_wa <= 0; bb_wd <= 0;
         end else begin
             for (li = 0; li < R; li = li + 1) xb_we[li] <= 4'd0;
-            for (li = 0; li < C; li = li + 1) wb_we[li] <= 4'd0;
+            for (li = 0; li < NB; li = li + 1) wb_we[li] <= 4'd0;
             bb_we0 <= 1'b0; bb_we1 <= 1'b0;
             if (start) begin
                 lb_n2 <= 0; lb_odd <= 0;
@@ -257,16 +276,16 @@ module npu_gemm (
                         end
                     end
                     TAG_W: begin
-                        wb_we[lw_c[2:0]] <= 4'hF;
+                        wb_we[lw_bank] <= 4'hF;
                         wb_wa <= {lw_g[0], 9'd0} + lw_i;
-                        wb_wd[lw_c[2:0]] <= rd_data;
+                        wb_wd[lw_bank] <= rd_data;
                         if (lw_i == KW - 10'd1) begin
                             lw_i <= 0;
-                            if (lw_c == lw_ncols - 4'd1) begin
+                            if (lw_c == lw_ncols - 5'd1) begin
                                 lw_c <= 0;
                                 lw_g <= lw_g + 10'd1;
                             end else begin
-                                lw_c <= lw_c + 4'd1;
+                                lw_c <= lw_c + 5'd1;
                             end
                         end else begin
                             lw_i <= lw_i + 10'd1;
@@ -274,9 +293,10 @@ module npu_gemm (
                     end
                     TAG_WT: begin
                         // word lt_i holds columns 4*lt_i .. 4*lt_i+3 of row lt_k
+                        // (plain mode: column c of the group in bank 2c)
                         for (li = 0; li < 4; li = li + 1) begin
-                            wb_we[{lt_i[0], li[1:0]}] <= 4'b0001 << lt_k[1:0];
-                            wb_wd[{lt_i[0], li[1:0]}] <= {4{rd_data[8*li +: 8]}};
+                            wb_we[{lt_i[0], li[1:0], 1'b0}] <= 4'b0001 << lt_k[1:0];
+                            wb_wd[{lt_i[0], li[1:0], 1'b0}] <= {4{rd_data[8*li +: 8]}};
                         end
                         wb_wa <= lt_gb + {8'd0, lt_k[11:2]};
                         if (lt_i == NWT - 11'd1) begin
@@ -361,10 +381,10 @@ module npu_gemm (
     // ------------------------------------------------------------------
     // buffers
     // ------------------------------------------------------------------
-    wire [31:0] wb_rd [0:C-1];
+    wire [31:0] wb_rd [0:NB-1];
     genvar gc, gr;
     generate
-        for (gc = 0; gc < C; gc = gc + 1) begin : g_wb
+        for (gc = 0; gc < NB; gc = gc + 1) begin : g_wb
             npu_sdp_ram #(.DEPTH(1024), .AW(10)) u_wb (
                 .clk(clk), .we(wb_we[gc]), .waddr(wb_wa), .wdata(wb_wd[gc]),
                 .raddr(c_waddr), .rdata(wb_rd[gc]));
@@ -380,8 +400,9 @@ module npu_gemm (
 
     // ------------------------------------------------------------------
     // W path: bank read (S+1) -> byte select + offset (S+2) -> down the rows
-    // X path (row r): control arrives at S+r, RAM data S+r+1, xv S+r+2
-    // MAC: m at S+r+3, p at S+r+4 (row_done marks p final)
+    // X path (row r): control arrives at S+r, RAM data S+r+1, xv S+r+2 (t0)
+    // MAC: pre-add t1, m t2, p updated at the end of t2; the wrap counter
+    // and row_done at t3, when p and c_next are final.
     // ------------------------------------------------------------------
     function signed [8:0] sbyte;     // sign-extended byte 'sel' of word w
         input [31:0] w;
@@ -396,12 +417,12 @@ module npu_gemm (
     reg [1:0] w_sel1;
     always @(posedge clk) w_sel1 <= c_sel;
 
-    // wvec[r] = 8 x 9-bit W values seen by row r
-    wire [9*C-1:0] wvec [0:R-1];
+    // wvec[r] = per DSP {hi[7:0], lo[8:0]} seen by row r
+    wire [17*C-1:0] wvec [0:R-1];
     // ctl[r] = {valid, first, last, sel[1:0], xaddr[11:0]} seen by row r
     wire [16:0]    ctl  [0:R-1];
-    // finished-row accumulators
-    wire [32*C-1:0] rowvec [0:R-1];
+    // finished-row results, per DSP {c[11:0], p[43:0]}
+    wire [CW*C-1:0] rowvec [0:R-1];
     wire [R-1:0]    row_done;
 
     assign ctl[0] = {c_valid, c_first, c_last, c_sel, c_xaddr};
@@ -409,12 +430,16 @@ module npu_gemm (
     generate
         for (gr = 0; gr < R; gr = gr + 1) begin : g_row
             // ---- W pipeline register for this row ----
-            reg [9*C-1:0] wreg;
+            reg [17*C-1:0] wreg;
             if (gr == 0) begin : g_w0
                 integer jc;
+                reg [8:0] hv;
                 always @(posedge clk)
-                    for (jc = 0; jc < C; jc = jc + 1)
-                        wreg[9*jc +: 9] <= sbyte(wb_rd[jc], w_sel1) + $signed(wo);
+                    for (jc = 0; jc < C; jc = jc + 1) begin
+                        hv = sbyte(wb_rd[2*jc+1], w_sel1);
+                        wreg[17*jc +: 9]     <= sbyte(wb_rd[2*jc], w_sel1) + $signed(wo);
+                        wreg[17*jc + 9 +: 8] <= pk ? hv[7:0] : 8'd0;
+                    end
             end else begin : g_wn
                 always @(posedge clk) wreg <= wvec[gr-1];
             end
@@ -439,9 +464,10 @@ module npu_gemm (
                 .raddr(cxa), .rdata(xrd));
 
             reg [1:0] sel1;
-            reg       v1, f1, l1, v2, f2, l2, v3, f3, l3;
-            // d4 gates the 256-bit row capture: let synthesis replicate it
-            (* max_fanout = 32 *) reg d4;
+            reg       v1, f1, l1, v2, f2, l2, v3, f3, l3, v4, f4, l4;
+            reg       upd3, ld3;   // t3: p was updated at the end of t2 / was loaded
+            // d5 gates the 448-bit row capture: let synthesis replicate it
+            (* max_fanout = 32 *) reg d5;
             reg signed [8:0] xv;
             always @(posedge clk) begin
                 sel1 <= cs;
@@ -449,17 +475,37 @@ module npu_gemm (
                 xv <= sbyte(xrd, sel1) + $signed(xo);
                 v2 <= v1; f2 <= f1; l2 <= l1;
                 v3 <= v2; f3 <= f2; l3 <= l2;
+                v4 <= v3; f4 <= f3; l4 <= l3;
+                upd3 <= v4; ld3 <= f4;
             end
             always @(posedge clk or negedge rst_n)
-                if (!rst_n) d4 <= 1'b0; else d4 <= l3;
-            assign row_done[gr] = d4;
+                if (!rst_n) d5 <= 1'b0; else d5 <= l4;
+            assign row_done[gr] = d5;
 
-            // ---- 8 MACs ----
+            // ---- 8 DSPs ----
             for (gc = 0; gc < C; gc = gc + 1) begin : g_mac
-                wire signed [31:0] p;
-                npu_mac u_mac (.clk(clk), .a(xv), .b(wreg[9*gc +: 9]),
-                               .ce(v3), .load(f3), .p(p));
-                assign rowvec[gr][32*gc +: 32] = p;
+                wire signed [43:0] p;
+                npu_mac2 u_mac (.clk(clk), .x(xv), .hi(wreg[17*gc + 9 +: 8]),
+                                .lo(wreg[17*gc +: 9]), .ce(v4), .load(f4), .p(p));
+                // wrap counter of the low 16-bit field (packed mode). s = sign
+                // of the lo product (a zero product never moves bit 15);
+                // u15 = p[15] before the update (0 before a load).
+                reg        s1, s2, s3, u15;
+                reg [11:0] c;
+                always @(posedge clk) begin
+                    s1 <= wreg[17*gc + 8] ^ xv[8];
+                    s2 <= s1;
+                    if (v4) begin
+                        s3  <= s2;
+                        u15 <= f4 ? 1'b0 : p[15];
+                    end
+                end
+                wire        inc = upd3 &&  u15 && !p[15] && !s3;   // carried out
+                wire        dec = upd3 && !u15 &&  p[15] &&  s3;   // borrowed
+                wire [11:0] c_next = (ld3 ? 12'd0 : c) +
+                                     (inc ? 12'd1 : (dec ? 12'hFFF : 12'd0));
+                always @(posedge clk) c <= c_next;
+                assign rowvec[gr][CW*gc +: CW] = {c_next, p};
             end
         end
     endgenerate
@@ -468,18 +514,18 @@ module npu_gemm (
     // capture finished rows (row_done is one-hot) -> drain FIFO
     // two-level AND-OR: 5 groups of 5 rows, then 5 -> 1
     // ------------------------------------------------------------------
-    reg [32*C-1:0] cap1 [0:4];
+    reg [CW*C-1:0] cap1 [0:4];
     reg [4:0]      cap1_v;
-    reg [32*C-1:0] cap2;
+    reg [CW*C-1:0] cap2;
     reg            cap2_v;
     generate
         for (gr = 0; gr < 5; gr = gr + 1) begin : g_cap
-            wire [32*C-1:0] part =
-                ({32*C{row_done[5*gr+0]}} & rowvec[5*gr+0]) |
-                ({32*C{row_done[5*gr+1]}} & rowvec[5*gr+1]) |
-                ({32*C{row_done[5*gr+2]}} & rowvec[5*gr+2]) |
-                ({32*C{row_done[5*gr+3]}} & rowvec[5*gr+3]) |
-                ({32*C{row_done[5*gr+4]}} & rowvec[5*gr+4]);
+            wire [CW*C-1:0] part =
+                ({CW*C{row_done[5*gr+0]}} & rowvec[5*gr+0]) |
+                ({CW*C{row_done[5*gr+1]}} & rowvec[5*gr+1]) |
+                ({CW*C{row_done[5*gr+2]}} & rowvec[5*gr+2]) |
+                ({CW*C{row_done[5*gr+3]}} & rowvec[5*gr+3]) |
+                ({CW*C{row_done[5*gr+4]}} & rowvec[5*gr+4]);
             always @(posedge clk) cap1[gr] <= part;
             always @(posedge clk or negedge rst_n)
                 if (!rst_n) cap1_v[gr] <= 1'b0;
@@ -490,11 +536,11 @@ module npu_gemm (
     always @(posedge clk or negedge rst_n)
         if (!rst_n) cap2_v <= 1'b0; else cap2_v <= |cap1_v;
 
-    (* ram_style = "distributed" *) reg [255:0] dfifo [0:FD-1];
+    (* ram_style = "distributed" *) reg [CW*C-1:0] dfifo [0:FD-1];
     reg [6:0] df_wp, df_rp;
     always @(posedge clk) if (cap2_v) dfifo[df_wp[5:0]] <= cap2;
     wire       df_empty = (df_wp == df_rp);
-    wire [255:0] df_head = dfifo[df_rp[5:0]];
+    wire [CW*C-1:0] df_head = dfifo[df_rp[5:0]];
 
     // ------------------------------------------------------------------
     // drain: pop rows, requantize, emit segments
@@ -505,17 +551,22 @@ module npu_gemm (
     reg [ 6:0] dt;          // token = 25*dp + dr
     reg [31:0] d_gaddr;     // y + 8*dg
     reg [31:0] d_rowaddr;   // y + dt*ys + 8*dg
-    reg [255:0] hold;
+    reg [CW*C-1:0] hold;
     reg [31:0] hold_addr;
-    reg [ 3:0] hold_nb;
+    reg [ 4:0] hold_nb;     // channels in this row (1..GW)
     reg [ 9:0] hold_g;
+    reg [ 2:0] hold_end;    // last feed step: 3 (one segment) or 7 (two)
     reg        rq_busy;
-    reg [ 1:0] rq_j;
-    reg [ 3:0] inflight;    // kept rows popped, segment not yet pushed
+    reg [ 2:0] rq_j;        // feed step: 2 channels per step, 4 steps per segment
+    reg [ 3:0] inflight;    // segments of kept rows popped, not yet pushed
 
+    wire [4:0] d_nb   = (dg == NG - 10'd1) ? last_nc : GW;
+    wire       d_two  = pk && (d_nb > 5'd8);       // row needs two segments
+    wire [4:0] d_nseg = d_two ? 5'd2 : 5'd1;
     wire d_keep   = (dt < M);
-    wire can_take = !rq_busy || (rq_j == 2'd3);
-    wire do_pop   = busy && !df_empty && can_take && ({1'b0, inflight} < {1'b0, seg_space});
+    wire can_take = !rq_busy || (rq_j == hold_end);
+    wire do_pop   = busy && !df_empty && can_take &&
+                    ({1'b0, inflight} + d_nseg <= {1'b0, seg_space});
     wire seg_push;
 
     always @(*) pop_row = do_pop;
@@ -524,11 +575,11 @@ module npu_gemm (
         if (!rst_n) begin
             df_wp <= 0; df_rp <= 0;
             dg <= 0; dp <= 0; dr <= 0; dt <= 0; d_gaddr <= 0; d_rowaddr <= 0;
-            hold <= 0; hold_addr <= 0; hold_nb <= 0; hold_g <= 0;
+            hold <= 0; hold_addr <= 0; hold_nb <= 0; hold_g <= 0; hold_end <= 0;
             rq_busy <= 1'b0; rq_j <= 0; inflight <= 0;
         end else begin
             if (cap2_v) df_wp <= df_wp + 7'd1;
-            inflight <= inflight + ((do_pop && d_keep) ? 4'd1 : 4'd0) - (seg_valid ? 4'd1 : 4'd0);
+            inflight <= inflight + ((do_pop && d_keep) ? d_nseg[3:0] : 4'd0) - (seg_valid ? 4'd1 : 4'd0);
             if (start) begin
                 df_wp <= 0; df_rp <= 0;
                 dg <= 0; dp <= 0; dr <= 0; dt <= 0;
@@ -536,18 +587,19 @@ module npu_gemm (
                 rq_busy <= 1'b0; rq_j <= 0;
             end else begin
                 if (rq_busy) begin
-                    rq_j <= rq_j + 2'd1;
-                    if (rq_j == 2'd3) rq_busy <= 1'b0;
+                    rq_j <= rq_j + 3'd1;
+                    if (rq_j == hold_end) rq_busy <= 1'b0;
                 end
                 if (do_pop) begin
                     df_rp <= df_rp + 7'd1;
                     hold      <= df_head;
                     hold_addr <= d_rowaddr;
-                    hold_nb   <= (dg == NG - 10'd1) ? last_nc : 4'd8;
+                    hold_nb   <= d_nb;
                     hold_g    <= dg;
+                    hold_end  <= d_two ? 3'd7 : 3'd3;
                     if (d_keep) begin
                         rq_busy <= 1'b1;
-                        rq_j    <= 2'd0;
+                        rq_j    <= 3'd0;
                     end
                     // advance (g, p, r)
                     if (dr == R - 1) begin
@@ -555,8 +607,8 @@ module npu_gemm (
                         if (dp == NP - 3'd1) begin
                             dp <= 0; dt <= 0;
                             dg <= dg + 10'd1;
-                            d_gaddr   <= d_gaddr + 32'd8;
-                            d_rowaddr <= d_gaddr + 32'd8;
+                            d_gaddr   <= d_gaddr + {27'd0, GW};
+                            d_rowaddr <= d_gaddr + {27'd0, GW};
                         end else begin
                             dp <= dp + 3'd1;
                             dt <= dt + 7'd1;
@@ -572,23 +624,35 @@ module npu_gemm (
         end
     end
 
-    // feed stage: bias read issued now, data next cycle
+    // feed stage: bias read issued now, data next cycle. Step j feeds
+    //   packed: DSP j's LO (channel 16g+2j) and HI (16g+2j+1)
+    //   plain : DSP 2j and 2j+1 (channels 8g+2j, 8g+2j+1)
     reg        f_valid;
     reg [ 1:0] f_j;
     reg [31:0] f_acc0, f_acc1;
     reg        mq_push;
     reg [31:0] mq_push_addr;
     reg [ 3:0] mq_push_nb;
+    wire [CW-1:0] fe   = hold[CW*rq_j +: CW];
+    wire [  11:0] fe_c = fe[55:44];
+    wire [  31:0] fe_lo = {{4{fe_c[11]}}, fe_c, fe[15:0]};                    // c*2^16 + p[15:0]
+    wire [  31:0] fe_hi = {{4{fe[43]}}, fe[43:16]} - {{20{fe_c[11]}}, fe_c};  // p[43:16] - c
+    wire [  31:0] pl0  = hold[CW*{rq_j[1:0], 1'b0} +: 32];
+    wire [  31:0] pl1  = hold[CW*{rq_j[1:0], 1'b1} +: 32];
+    wire [   4:0] nb_hi = hold_nb - 5'd8;
+    wire [   3:0] seg_nb = !pk ? hold_nb[3:0] :
+                           rq_j[2] ? nb_hi[3:0] : (hold_nb[4:3] != 2'd0 ? 4'd8 : hold_nb[3:0]);
     always @(posedge clk) begin
         f_valid <= rq_busy;
-        f_j     <= rq_j;
-        f_acc0  <= hold[64*rq_j      +: 32];
-        f_acc1  <= hold[64*rq_j + 32 +: 32];
-        mq_push      <= rq_busy && (rq_j == 2'd3);
-        mq_push_addr <= hold_addr;
-        mq_push_nb   <= hold_nb;
+        f_j     <= rq_j[1:0];
+        f_acc0  <= pk ? fe_lo : pl0;
+        f_acc1  <= pk ? fe_hi : pl1;
+        mq_push      <= rq_busy && (rq_j[1:0] == 2'd3);
+        mq_push_addr <= hold_addr + {28'd0, rq_j[2], 3'd0};
+        mq_push_nb   <= seg_nb;
     end
-    always @(*) bb_ra = {hold_g[8:0], rq_j};   // n/2 = 4*g + j
+    // bias of channel n is in bank n%2 at n/2 = 8g + j (packed), 4g + j (plain)
+    always @(*) bb_ra = pk ? {hold_g[7:0], rq_j} : {hold_g[8:0], rq_j[1:0]};
 
     wire [31:0] bias0 = has_bias ? bb_rd0 : 32'd0;
     wire [31:0] bias1 = has_bias ? bb_rd1 : 32'd0;
@@ -652,8 +716,8 @@ module npu_gemm (
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             busy <= 1'b0; done <= 1'b0; fin_cnt <= 0;
-            has_bias <= 0; wtrans <= 0; M <= 0; K <= 0; N <= 0; KW <= 0; NG <= 0;
-            NWT <= 0; NP <= 0; last_nc <= 0; ls <= 0; rs <= 0; xo <= 0; wo <= 0;
+            has_bias <= 0; wtrans <= 0; pk <= 0; M <= 0; K <= 0; N <= 0; KW <= 0; NG <= 0;
+            NWT <= 0; NP <= 0; GW <= 0; last_nc <= 0; ls <= 0; rs <= 0; xo <= 0; wo <= 0;
         end else begin
             done <= 1'b0;
             if (start) begin
@@ -661,15 +725,18 @@ module npu_gemm (
                 fin_cnt  <= 0;
                 has_bias <= cfg_flags[0];
                 wtrans   <= cfg_flags[1];
+                pk       <= pk_in;
                 M  <= m_in;
                 K  <= cfg_k[11:0];
                 N  <= n_in;
                 KW <= (cfg_k[11:0] + 12'd3) >> 2;
-                NG <= (n_in + 13'd7) >> 3;
+                NG <= pk_in ? (n_in + 13'd15) >> 4 : (n_in + 13'd7) >> 3;
                 NWT <= (n_in + 13'd3) >> 2;
                 NP <= (m_in > 7'd100) ? 3'd5 : (m_in > 7'd75) ? 3'd4 :
                       (m_in > 7'd50)  ? 3'd3 : (m_in > 7'd25) ? 3'd2 : 3'd1;
-                last_nc <= {1'b0, n_in[2:0] - 3'd1} + 4'd1;
+                GW <= pk_in ? 5'd16 : 5'd8;
+                last_nc <= pk_in ? {1'b0, n_in[3:0] - 4'd1} + 5'd1
+                                 : {2'b0, n_in[2:0] - 3'd1} + 5'd1;
                 ls <= $signed(cfg_shift) > 0 ? cfg_shift[5:0] : 6'd0;
                 rs <= $signed(cfg_shift) > 0 ? 6'd0 : (6'd0 - cfg_shift[5:0]);
                 xo <= cfg_x_off[8:0];

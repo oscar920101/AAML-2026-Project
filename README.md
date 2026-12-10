@@ -122,6 +122,17 @@ Please specify any additional comment you want the TAs to know when grading your
     byte / sign selects decoded from the held mask and ctrl, and WB's result
     input is selected by registered state (access in flight or not) instead
     of the completion strobe; WB only writes on the completion cycle anyway.
+- **Two GEMM channels per DSP** (`npu_gemm.v`, `npu_ram.v`): when the
+  weights have zero point 0 and are not transposed (every
+  FULLY_CONNECTED), each of the 200 DSPs computes two output channels. Its
+  pre-adder forms `w_a·2^16 + w_b`, so the accumulator holds
+  `HI·2^16 + LO` with `HI = Σ w_a·x` and `LO = Σ w_b·x`. Since
+  `|w_b·x| ≤ 128·255 < 2^15`, every carry or borrow out of the low 16 bits
+  flips bit 15 against the product's sign; a 12-bit counter per DSP counts
+  them, and `LO = c·2^16 + p[15:0]`, `HI = p[43:16] − c` exactly. Results
+  are the same integers as before for any input; other GEMMs (attention
+  BMMs) keep one channel per DSP. FULLY_CONNECTED takes about half the
+  cycles (board: 125×512×512 from 181.9 K to 101.1 K cycles).
 - **CPU changes for 95 MHz (timing only, same instruction behavior):**
   - `DSP_Multiplier.v`: the operands are registered before the DSP
     multiply, so MUL/MULH/MULHSU/MULHU take one more cycle. Results are

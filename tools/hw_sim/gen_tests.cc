@@ -25,6 +25,11 @@ struct Case {
   bool trans, bias;
   uint32_t x_mis, w_mis, y_mis;  // address misalignment
   int x_pad, w_pad, y_pad;       // stride padding (bytes)
+  // 0: random data, offsets random (w_off = 0 in even cases).
+  // 1: x = -128, x_off = -127, W = -128: every product is +32640 (largest
+  //    accumulators). 2: x and W in {-128, 127}, x_off = -127: products of
+  //    both signs at full size (many wraps of the packed low field).
+  int ext;
 };
 
 static std::vector<uint8_t> mem(MEM_SIZE, 0);
@@ -263,6 +268,14 @@ int main() {
       { 30, 100,  40, false, true,  2, 1, 3, 2, 3, 1},   // several groups
       { 60,  33,  21, true,  true,  3, 2, 1, 1, 2, 3},   // trans, odd
       {125, 2048, 16, false, true,  0, 0, 0, 0, 0, 0},   // K = 2048 (full W region)
+      // packed mode (w_off = 0, not transposed): group = 16 channels
+      { 50,  64,  25, false, true,  1, 2, 3, 1, 3, 2},   // last group 9 channels
+      { 26,  40,  40, false, false, 0, 1, 0, 0, 2, 0},   // last group 8 channels
+      {125, 128, 129, false, true,  0, 0, 1, 0, 0, 3},   // last group 1 channel
+      {  1, 512,  48, false, true,  0, 0, 0, 0, 0, 0},   // one token
+      {125, 2048, 32, false, true,  0, 0, 0, 0, 0, 0, 1},  // largest sums
+      { 77, 2048, 24, false, false, 0, 0, 0, 0, 0, 0, 2},  // full-size products, both signs
+      { 25, 300,  17, false, true,  0, 0, 0, 0, 0, 0, 2},
   };
   FILE* fc = fopen("cfg.hex", "w");
   FILE* fe = fopen("exp.hex", "w");
@@ -281,19 +294,28 @@ int main() {
     const uint32_t yg = alloc(y_len + 16, c.y_mis);
     const uint32_t y = yg + 8;
     const uint32_t b = alloc(4 * c.n, 0);
-    for (uint32_t i = 0; i < (c.m - 1) * xs + c.k; ++i) mem[x + i] = (uint8_t)b8(rng);
+    // ext data: 1 -> always -128, 2 -> -128 or 127
+    auto val = [&]() -> uint8_t {
+      if (c.ext == 1) return 0x80;
+      if (c.ext == 2) return (rng() & 1) ? 0x80 : 0x7F;
+      return (uint8_t)b8(rng);
+    };
+    for (uint32_t i = 0; i < (c.m - 1) * xs + c.k; ++i) mem[x + i] = val();
     const uint32_t wl = c.trans ? (c.k - 1) * ws + c.n : (c.n - 1) * ws + c.k;
-    for (uint32_t i = 0; i < wl; ++i) mem[w + i] = (uint8_t)b8(rng);
+    for (uint32_t i = 0; i < wl; ++i) mem[w + i] = val();
     for (uint32_t i = 0; i < y_len + 16; ++i) mem[yg + i] = 0xA5;
     std::uniform_int_distribution<int32_t> bd(-40000, 40000);
     for (int n = 0; n < c.n; ++n) {
       int32_t v = bd(rng);
       for (int j = 0; j < 4; ++j) mem[b + 4 * n + j] = (uint8_t)(v >> (8 * j));
     }
-    const int32_t xo = std::uniform_int_distribution<int>(-127, 128)(rng);
-    const int32_t wo = (ci % 2) ? std::uniform_int_distribution<int>(-127, 128)(rng) : 0;
+    // w_off = 0 (packed mode unless transposed) in the even cases and in all
+    // cases from 8 on
+    const int32_t xo = c.ext ? -127 : std::uniform_int_distribution<int>(-127, 128)(rng);
+    const int32_t wo = (ci % 2 && ci < 8) ? std::uniform_int_distribution<int>(-127, 128)(rng) : 0;
     const int32_t mult = std::uniform_int_distribution<int32_t>(1 << 30, 0x7FFFFFFF)(rng);
-    const int32_t shift = std::uniform_int_distribution<int>(-14, 1)(rng);
+    // ext 1 sums are ~6.7e7: scale them into the int8 range
+    const int32_t shift = c.ext == 1 ? -19 : std::uniform_int_distribution<int>(-14, 1)(rng);
     const int32_t zp = std::uniform_int_distribution<int>(-128, 127)(rng);
     const int32_t lo = (ci == 3) ? 0 : -128, hi = 127;
 

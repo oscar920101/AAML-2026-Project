@@ -116,18 +116,20 @@ module tb_npu;
     end
 
     // ---------------- AW / W / B ----------------
-    reg [31:0] awq_a [0:15];
-    reg [ 8:0] awq_l [0:15];
+    // AW queue: 64 deep, with back-pressure (AWREADY low) when nearly full,
+    // like a real interconnect (the NPU may have many bursts outstanding)
+    reg [31:0] awq_a [0:63];
+    reg [ 8:0] awq_l [0:63];
     integer awq_wp = 0, awq_rp = 0, b_pend = 0;
     reg [31:0] w_addr; reg [8:0] w_left; reg w_busy = 0;
     integer bi;
     always @(posedge clk) begin
-        awready <= STALL ? ($random & 1) : 1;
+        awready <= (awq_wp - awq_rp < 60) && (STALL ? ($random & 1) : 1);
         if (awvalid && awready) begin
             if ((awaddr & 3) != 0) begin $display("ERROR: unaligned AWADDR %h", awaddr); errors = errors + 1; end
             if (((awaddr & 32'hFFF) + (awlen + 1) * 4) > 4096) begin
                 $display("ERROR: AW crosses 4KB"); errors = errors + 1; end
-            awq_a[awq_wp % 16] = awaddr; awq_l[awq_wp % 16] = awlen + 1; awq_wp = awq_wp + 1;
+            awq_a[awq_wp % 64] = awaddr; awq_l[awq_wp % 64] = awlen + 1; awq_wp = awq_wp + 1;
         end
         if (wvalid && wready) begin
             if (!w_busy) begin $display("ERROR: W beat without AW"); errors = errors + 1; end
@@ -138,7 +140,7 @@ module tb_npu;
             if (w_left == 0) begin w_busy = 0; b_pend = b_pend + 1; end
         end
         if (!w_busy && awq_rp != awq_wp) begin
-            w_addr = awq_a[awq_rp % 16]; w_left = awq_l[awq_rp % 16]; awq_rp = awq_rp + 1; w_busy = 1;
+            w_addr = awq_a[awq_rp % 64]; w_left = awq_l[awq_rp % 64]; awq_rp = awq_rp + 1; w_busy = 1;
         end
         wready <= w_busy && (STALL ? (($random & 3) != 0) : 1);
         if (bvalid && bready) b_pend = b_pend - 1;
@@ -195,6 +197,19 @@ module tb_npu;
     initial begin
         #200000000;
         $display("TIMEOUT");
+        // EWISE state, for a hang inside an elementwise case
+        $display("ewise: busy=%b rqs=%0d rq_valid=%b rq_row=%0d cs_row=%0d cs_e=%0d cs_fin=%b",
+                 dut.u_ewise.busy, dut.u_ewise.rqs, dut.u_ewise.rq_valid, dut.u_ewise.rq_row,
+                 dut.u_ewise.cs_row, dut.u_ewise.cs_e, dut.u_ewise.cs_fin);
+        $display("gemm: busy=%b rqs=%0d sq_g=%0d sq_fin=%b credits=%0d inflight=%0d rq_busy=%b rd_idle=%b wr_idle=%b",
+                 dut.u_gemm.busy, dut.u_gemm.rqs, dut.u_gemm.sq_g, dut.u_gemm.sq_fin,
+                 dut.u_gemm.credits, dut.u_gemm.inflight, dut.u_gemm.rq_busy,
+                 dut.rd_idle, dut.wr_idle);
+        $display("wr: wp=%0d ivp=%0d awp=%0d rp=%0d cb_v=%b coh_req=%b iv_half=%b aw_second=%b awvalid=%b wvalid=%b w_active=%b aw_ahead=%0d b_pend=%0d",
+                 dut.u_wr.wp, dut.u_wr.ivp, dut.u_wr.awp, dut.u_wr.rp, dut.u_wr.cb_v,
+                 dut.u_wr.coh_req, dut.u_wr.iv_half, dut.u_wr.aw_second,
+                 dut.u_wr.M_AXI_AWVALID, dut.u_wr.M_AXI_WVALID, dut.u_wr.w_active,
+                 dut.u_wr.aw_ahead, dut.u_wr.b_pend);
         $finish;
     end
 endmodule

@@ -6,7 +6,10 @@
 #
 #   env (all optional):
 #     DEFS      extra APP_DEFINES, e.g. "-DOP_PROFILE -DMODEL_SAMPLE_LIMIT=1"
-#     BIT       bitstream (default: $FINAL/out_v15_100.bit, the current main's)
+#     BIT       bitstream (default: $FINAL/out_v16_100.bit, the current main's)
+#     UNTIL     UART text that ends the run (default "Total for"; a
+#               MODEL_SAMPLE_LIMIT build does not print it: use e.g.
+#               "npu_ewise calls" with OP_PROFILE)
 #     LOG_DIR   where logs go (default: $FINAL/logs/runs)
 #     RISCV_BIN RISC-V gcc bin directory (default: the course toolchain in $HOME)
 #     VIVADO_SETTINGS  Vivado settings64.sh (default: ~/Xilinx/Vivado/2024.1/...)
@@ -20,11 +23,12 @@ set -u
 NAME=${1:?usage: run_eval.sh <name>}
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 FINAL=$(dirname "$ROOT")
-BIT=${BIT:-$FINAL/out_v15_100.bit}
+BIT=${BIT:-$FINAL/out_v16_100.bit}
 LOG_DIR=${LOG_DIR:-$FINAL/logs/runs}
 RISCV_BIN=${RISCV_BIN:-$HOME/riscv64-unknown-elf-gcc-10.1.0-2020.08.2-x86_64-linux-ubuntu14/bin}
 VIVADO_SETTINGS=${VIVADO_SETTINGS:-$HOME/Xilinx/Vivado/2024.1/settings64.sh}
 DEFS=${DEFS:-}
+UNTIL=${UNTIL:-Total for}
 mkdir -p "$LOG_DIR"
 LOG=$LOG_DIR/final_$NAME.log
 export PATH=$RISCV_BIN:$PATH
@@ -43,7 +47,7 @@ if [ $rc -ne 0 ]; then grep -E 'error|Error' "$BUILD_LOG" | head -20; exit 1; fi
 # 2. board run (reprograms the FPGA, uploads main.bin, presses 't')
 source "$VIVADO_SETTINGS" > /dev/null
 python3 "$ROOT/tools/board/run_board.py" --bin "$ROOT/Platform/build/sw/main.bin" \
-  --bit "$BIT" --log "$LOG" --keys t --until "Total for" --timeout 7200 --cold \
+  --bit "$BIT" --log "$LOG" --keys t --until "$UNTIL" --timeout 7200 --cold \
   > "$LOG.console" 2>&1
 echo "BOARD_EXIT=$?" >> "$LOG.console"
 
