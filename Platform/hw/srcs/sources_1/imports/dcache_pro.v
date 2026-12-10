@@ -89,7 +89,8 @@ module dcache_pro(
 	reg [1:0]wr_dty;
 	reg vld_i;
 	reg dty_i;
-	wire dty_0,dty_1;
+	wire dty_0,dty_1;           // dirty bits as of this cycle (RAM + late write, see below)
+	wire dty_0_r,dty_1_r;       // dirty RAM outputs
     reg [17:0]cache_tag_i;
     reg [2:0]cache_ofs_i; 
 	reg [3:0]cache_mask;
@@ -122,13 +123,15 @@ module dcache_pro(
 	assign {tag_i, idx_i, word_ofs_i} = cpu_daddr_i[31:2];
 	
     // replacement related parameter  //
-    wire lru;
+    wire lru;                   // LRU bit as of this cycle (RAM + late write)
+    wire lru_r;                 // LRU RAM output
 	reg do_lru;
     wire is_dty = lru ? dty_1 : dty_0;
 
     // hit_miss & replacement policy //
     reg data_o_sel;
-	wire vld_0,vld_1;
+	wire vld_0,vld_1;           // valid bits as of this cycle (RAM + late write)
+	wire vld_0_r,vld_1_r;       // valid RAM outputs
     wire match1 = vld_1 & (tag_i == tag_1);
     wire match0 = vld_0 & (tag_i == tag_0);
 	wire match = match0 | match1;
@@ -359,6 +362,18 @@ module dcache_pro(
 	reg lru_q;
 	always@(posedge clk) lru_q <= lru;
 
+	// IDLE's valid/dirty/LRU updates (flush, invalidate, store hit, LRU on a
+	// hit) go to the RAMs one cycle late, from registers (timing, 100 MHz: tag
+	// RAM read -> tag compare -> these write enables did not fit). The values
+	// of this cycle's set are corrected for the pending write (bypass below).
+	// No conflict with the other states' writes: an IDLE write only happens
+	// when the next state is IDLE or CL_SCAN, and neither writes these bits in
+	// its first cycle. The late valid bit is always 0 (flush / invalidate).
+	reg [1:0]idle_wr_vld;
+	reg [1:0]idle_wr_dty;
+	reg idle_dty_i;
+	reg idle_do_lru;
+
     always@(*)begin
 		data_vld = 0;
         do_lru = 0;
@@ -368,29 +383,30 @@ module dcache_pro(
         dty_i = 0;
         wr_dty = 2'b00;
         mem_wr = 2'b00;
+		idle_wr_vld = 2'b00;
+		idle_wr_dty = 2'b00;
+		idle_dty_i = 0;
+		idle_do_lru = 0;
         {exception_saf,exception_laf} = 0;
 		case(cs)
 			IDLE :  if(flush_i | writeback_i)begin
-						wr_vld = flush_i ? {match1& ~dty_1,match0& ~dty_0} : 2'b00;
+						idle_wr_vld = flush_i ? {match1& ~dty_1,match0& ~dty_0} : 2'b00;
 						data_vld = ns == IDLE;
 					end
 					else if(invalidate_i) begin
-                        wr_vld = {match1,match0};
-						wr_dty = {match1,match0};
+                        idle_wr_vld = {match1,match0};
+						idle_wr_dty = {match1,match0};
 						data_vld = 1;
 					end
-					// else if(writeback_i) begin
-						// ns = (match1 & dty_1 | match0 & dty_0) ? WM : IDLE;
-					// end
 					else begin
 						// A store writes the way it matched. Not gated by hit
 						// (timing, 100 MHz): with no match both bits are 0
 						// anyway, and the gate put the other way's tag compare
 						// in front of each way's write enables.
 						cpu_wr = {cpu_req_wr & match1,cpu_req_wr & match0};
-						dty_i = cpu_req_wr;
-						wr_dty = cpu_wr;
-						do_lru = hit;
+						idle_dty_i = cpu_req_wr;
+						idle_wr_dty = cpu_wr;
+						idle_do_lru = hit;
 						data_vld = hit;
 					end
 			WMEND: 	if(wm_complete & wm_success)begin //update cache block&status
@@ -562,26 +578,72 @@ module dcache_pro(
     
 
     
+	// Late IDLE metadata write (see idle_wr_vld above)
+	reg [1:0]lw_vld, lw_dty;
+	reg lw_lru;
+	reg [8:0]lw_idx_w0, lw_idx_w1;
+	reg lw_dty_d, lw_lru_d;
+	always@(posedge clk or negedge rst_n)begin
+		if(!rst_n)begin
+			lw_vld <= 2'b00;
+			lw_dty <= 2'b00;
+			lw_lru <= 1'b0;
+		end
+		else begin
+			lw_vld <= idle_wr_vld;
+			lw_dty <= idle_wr_dty;
+			lw_lru <= idle_do_lru;
+		end
+	end
+	always@(posedge clk)begin
+		lw_idx_w0 <= cache_idx_w0;
+		lw_idx_w1 <= cache_idx_w1;
+		lw_dty_d  <= idle_dty_i;
+		lw_lru_d  <= ~lru;
+	end
+
+	// bypass: this cycle's set has a pending late write
+	wire byp_w0 = (lw_idx_w0 == cache_idx_w0);
+	wire byp_w1 = (lw_idx_w1 == cache_idx_w1);
+	assign vld_0 = vld_0_r & ~(lw_vld[0] & byp_w0);
+	assign vld_1 = vld_1_r & ~(lw_vld[1] & byp_w1);
+	assign dty_0 = (lw_dty[0] & byp_w0) ? lw_dty_d : dty_0_r;
+	assign dty_1 = (lw_dty[1] & byp_w1) ? lw_dty_d : dty_1_r;
+	assign lru   = (lw_lru & byp_w0) ? lw_lru_d : lru_r;
+
+	// RAM write ports: the late write, or the other states' own writes
+	wire lw_w0 = lw_vld[0] | lw_dty[0] | lw_lru;
+	wire lw_w1 = lw_vld[1] | lw_dty[1];
+	wire [8:0] vd_widx_w0 = lw_w0 ? lw_idx_w0 : cache_idx_w0;
+	wire [8:0] vd_widx_w1 = lw_w1 ? lw_idx_w1 : cache_idx_w1;
+	wire [1:0] vld_we = lw_vld | wr_vld;
+	wire [1:0] dty_we = lw_dty | wr_dty;
+	wire vld_wd = (|lw_vld) ? 1'b0 : vld_i;
+	wire dty_wd = (|lw_dty) ? lw_dty_d : dty_i;
+	wire lru_we = lw_lru | do_lru;
+	wire lru_wd = lw_lru ? lw_lru_d : ~lru;
+
     // instance construction //
-    lru_1b lru_arr(clk, do_lru, cache_idx_w0, lru);
-	
+    lru_1b lru_arr(clk, lru_we, vd_widx_w0, lru_wd, cache_idx_w0, lru_r);
+
     way_32Bx512 way0(
         .clk(clk),
         .cpu_wr(cpu_wr[0]),
         .mem_wr(mem_wr[0]),
-		.wr_vld(wr_vld[0]),
-		.wr_dty(wr_dty[0]),
-		.vld_i(vld_i),
-		.dty_i(dty_i),
+		.wr_vld(vld_we[0]),
+		.wr_dty(dty_we[0]),
+		.vld_i(vld_wd),
+		.dty_i(dty_wd),
         .mask(cache_mask),
         .tag_i(cache_tag_i),
         .index(cache_idx_w0),
+        .vd_windex(vd_widx_w0),
         .word_offset(cache_ofs_i),
         .cpu_data_i(cache_cpu_data_i),
         .mem_data_i(cache_mem_data_i),
         .mem_data_o(mem_data_o0),
-        .vld_o(vld_0),
-        .dty_o(dty_0),
+        .vld_o(vld_0_r),
+        .dty_o(dty_0_r),
         .tag_o(tag_0)
     );
     
@@ -589,19 +651,20 @@ module dcache_pro(
         .clk(clk),
         .cpu_wr(cpu_wr[1]),
         .mem_wr(mem_wr[1]),
-		.wr_vld(wr_vld[1]),
-		.wr_dty(wr_dty[1]),
-		.vld_i(vld_i),
-		.dty_i(dty_i),
+		.wr_vld(vld_we[1]),
+		.wr_dty(dty_we[1]),
+		.vld_i(vld_wd),
+		.dty_i(dty_wd),
         .mask(cache_mask),
         .tag_i(cache_tag_i),
         .index(cache_idx_w1),
+        .vd_windex(vd_widx_w1),
         .word_offset(cache_ofs_i),
         .cpu_data_i(cache_cpu_data_i),
         .mem_data_i(cache_mem_data_i),
         .mem_data_o(mem_data_o1),
-        .vld_o(vld_1),
-        .dty_o(dty_1),
+        .vld_o(vld_1_r),
+        .dty_o(dty_1_r),
         .tag_o(tag_1)
     );
 endmodule

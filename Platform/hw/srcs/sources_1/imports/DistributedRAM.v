@@ -51,3 +51,40 @@ module DistributedRAM #(
     assign spo = ram[a];
 
 endmodule
+
+// Same RAM with separate write and read addresses (dual-port LUT RAM). The
+// D-cache writes its valid / dirty / LRU bits one cycle after the compare
+// that decides them, at the previous cycle's index (dcache_pro.v).
+module DistributedRAM_DP #(
+    parameter DATA_WIDTH = 1,
+    parameter ADDR_WIDTH = 8
+)(
+    input  wire                    clk,
+    input  wire                    we,
+    input  wire [ADDR_WIDTH-1:0]   wa,
+    input  wire [DATA_WIDTH-1:0]   d,
+    input  wire [ADDR_WIDTH-1:0]   ra,
+    output wire [DATA_WIDTH-1:0]   spo
+);
+
+    localparam DEPTH = 1 << ADDR_WIDTH;
+
+    (* ram_style = "distributed" *)
+    reg [DATA_WIDTH-1:0] ram [0:DEPTH-1];
+
+    integer i;
+    initial begin
+        for (i = 0; i < DEPTH; i = i + 1) begin
+            ram[i] = 0;
+        end
+    end
+
+    always @(posedge clk) begin
+        if (we) begin
+            ram[wa] <= d;
+        end
+    end
+
+    assign spo = ram[ra];
+
+endmodule

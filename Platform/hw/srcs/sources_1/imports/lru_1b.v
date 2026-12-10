@@ -20,23 +20,26 @@
 //////////////////////////////////////////////////////////////////////////////////
 
 
+// LRU bit per set. The caller supplies the new value and the write index
+// (dcache_pro.v writes it one cycle late, see there).
 module lru_1b(
     input clk,
-    input hit,
+    input we,
+    input [8:0]windex,
+    input lru_i,
     input [8:0]index,
     output lru
 );
-    wire lru_i = (lru ? 0: 1);
-    
-    DistributedRAM #(
+    DistributedRAM_DP #(
         .DATA_WIDTH(1),
         .ADDR_WIDTH(9)
     ) lru_arr (
-        .a(index),
+        .wa(windex),
         .d(lru_i),
         .clk(clk),
-        .we(hit),
+        .we(we),
+        .ra(index),
         .spo(lru)
     );
-    
+
 endmodule

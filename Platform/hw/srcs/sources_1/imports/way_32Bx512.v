@@ -30,6 +30,7 @@ module way_32Bx512(
     input [3:0]mask, //
     input [17:0]tag_i,
     input [8:0]index,
+    input [8:0]vd_windex,   // write index of the valid / dirty bits (dcache_pro.v)
     input [2:0]word_offset, // equal to the first three of 5 bits offset.
     input [31:0]cpu_data_i,
     input [255:0]mem_data_i,
@@ -45,22 +46,24 @@ module way_32Bx512(
     // wire write = cpu_wr | mem_wr;
     
     // instance struction //
-    DistributedRAM #(
+    DistributedRAM_DP #(
         .DATA_WIDTH(1),
         .ADDR_WIDTH(9)
     ) vld_arr (
-        .a(index),
+        .wa(vd_windex),
+        .ra(index),
         .d(vld_i),
         .clk(clk),
         .we(wr_vld),
         .spo(vld_o)
     );
-    
-    DistributedRAM #(
+
+    DistributedRAM_DP #(
         .DATA_WIDTH(1),
         .ADDR_WIDTH(9)
     ) dty_arr (
-        .a(index),
+        .wa(vd_windex),
+        .ra(index),
         .d(dty_i),
         .clk(clk),
         .we(wr_dty),
