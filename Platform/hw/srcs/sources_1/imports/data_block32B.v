@@ -40,20 +40,43 @@ module data_block32B(
     reg [31:0] data_i[0:7];
     
     // write policy //
-    // cpu_wr (a store hit, IDLE/RECOMP) and mem_wr (a line fill, RMEND) are
-    // never high together. The write data only matters where wea is set, so
-    // it is selected by mem_wr alone (timing: cpu_wr, which comes from the
-    // tag compare, then drives only the byte enables).
+    // A store (cpu_wr: a hit in IDLE, or RECOMP after a fill) is written one
+    // cycle later from registered copies (timing, 95 MHz: cpu_wr comes from
+    // the tag compare and used to drive the BRAM byte enables directly). The
+    // copies are taken every cycle without an enable, so the late cpu_wr only
+    // reaches the D input of cpu_wr_q.
+    //
+    // Nothing reads the line in that next cycle except through SDPBRAMD's
+    // read-during-write bypass: the next CPU access reaches the cache at least
+    // two cycles after a store (MEM.v takes one access at a time), and a line
+    // fill / write-back / clean starts in IDLE and reads or writes the data
+    // RAM one or more cycles later. So mem_wr (RMEND) never coincides with
+    // cpu_wr_q, and mem_wr selects the write data alone.
+    reg        cpu_wr_q = 1'b0;
+    reg [3:0]  mask_q;
+    reg [8:0]  index_q;
+    reg [2:0]  word_q;
+    reg [31:0] cpu_data_q;
+    always @(posedge clk) begin
+        cpu_wr_q   <= cpu_wr;
+        mask_q     <= mask;
+        index_q    <= index;
+        word_q     <= word_offset;
+        cpu_data_q <= cpu_data_i;
+    end
+    wire [7:0] word_ena_q = (1 << word_q);
+    wire [8:0] waddr = cpu_wr_q ? index_q : index;
+
     integer i;
     always@(*)begin
         for(i = 0; i < 8 ; i = i + 1)begin
-            if(cpu_wr)
-                wea[i] = word_ena[i] ? mask : 4'b0000;
+            if(cpu_wr_q)
+                wea[i] = word_ena_q[i] ? mask_q : 4'b0000;
             else if(mem_wr)
                 wea[i] = 4'hf;
             else
                 wea[i] = 4'b0000;
-            data_i[i] = mem_wr ? mem_data_i[i*32 + 31 -: 32] : cpu_data_i;
+            data_i[i] = mem_wr ? mem_data_i[i*32 + 31 -: 32] : cpu_data_q;
         end
     end
 
@@ -65,7 +88,7 @@ module data_block32B(
             ) b (
                 .clk(clk), 
                 .we(wea[j]), 
-                .waddr(index), 
+                .waddr(waddr),
                 .din(data_i[j]), 
                 .raddr(index), 
                 .dout(word_o[j])

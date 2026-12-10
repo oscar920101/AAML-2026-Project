@@ -30,6 +30,7 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
 | 18 | 2026-12-10 | exp/ln-cpu → main | LayerNorm row dedup: the r → index and (m, r) → pair lookup tables are static and kept between calls; an entry is valid only if it carries the current call's 16-bit stamp. No 1.5 KB stack clear per call, and the tables stay in the D-cache. | 94,899,534 (1186 ms) | 80 MHz | +0.248 ns (same bitstream `out_v10_80.bit`) | Kept: 5/5 PASS, −0.2% (main 1188 ms). The dedup step was ~12.6 K cycles per LayerNorm (see notes). |
 | 19 | 2026-12-10 | exp/clock85 → main | 85 MHz. CPU: D-cache RAM index taken directly from MEM's two address registers by a per-way registered select; no second memory instruction admitted behind an in-flight one (the confirmed-hit shortcut put the tag compare on the instruction-queue enables); RAS uses `EX_clear`. | 95,405,955 (1122 ms) | 85 MHz | +0.045 ns (`out_v11_85.bit`) | Kept: 5/5 PASS, −5.4% (main 1186 ms; +0.5% cycles). Builds a/b/c: −0.212, −0.188, +0.205 ns (see notes). |
 | 20 | 2026-12-10 | exp/clock90 → main | 90 MHz. CPU: D-cache data RAM read-during-write bypass registers address match and write enable separately (`extract_reset = "no"`); branch / JAL / JALR target from a dedicated adder instead of the ALU output. README states the custom model and memory layout explicitly. | 95,562,040 (1061 ms) | 90 MHz | +0.119 ns (`out_v12_90.bit`) | Kept: 5/5 PASS, −5.4% (main 1122 ms). Builds a/b: −0.164 ns (see notes). |
+| 21 | 2026-12-10 | exp/clock95 → main | 95 MHz. CPU: two-stage multiplier (+1 cycle per MUL); `req_inst` without the redirect term; refill/write-back states use a registered LRU bit; D-cache store hits write the data RAM one cycle later from registered copies. Dev tool: `run_board.py` warm runs write back the D-cache first. | 95,789,010 (1008 ms) | 95 MHz | +0.023 ns (`out_v13_95.bit`) | Kept: 5/5 PASS, −5.0% (main 1061 ms; +0.24% cycles). Builds a/b/c: −0.425, −0.233, −0.428 ns (see notes). |
 
 ## Notes
 
@@ -363,6 +364,48 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
     from its own adder in Exec.v (`(sel1 ? rs1 : pc) + imm`, the same sum the
     ALU's ADD gives) instead of the ALU output. +0.119 ns. Board: 5/5 PASS,
     95,562,040 cycles (+0.16% vs 85 MHz), 1061 ms. Merged (`out_v12_90.bit`).
+- Round 21 (95 MHz, exp/clock95). Placement noise is about ±0.3 ns, and at
+  95 MHz many CPU paths sit within it, so every fix was kept even when the
+  next build was worse overall.
+  - a (round-20 RTL): −0.425 ns, 73 endpoints. Groups: branch compare →
+    `redirect_flush` → `req_inst` → instruction-queue `rd_ptr` CE (−0.425);
+    D-cache tag compare → store byte enables (−0.148); EX forwarding → DSP
+    multiplier cascade (−0.124); small ones to the BTB and fetch PC.
+  - b: multiplier in two stages (operands registered on start, product one
+    cycle later, `MUL_done` one cycle later: +1 cycle per multiply);
+    `req_inst_o` without `~redirect_flush` (the queues flush on that edge
+    anyway and flush wins over pop). −0.233 ns; left: MEM address → LRU RAM
+    → refill way → data RAM byte enables, and data RAM → load align → WB.
+  - c: WMEND / RMEND / RECOMP use `lru_q` (the LRU bit one cycle late; the
+    index is fixed and the bit unchanged there). −0.428 ns, 128 endpoints:
+    a worse placement, the branch → fetch PC path back at −0.400 ns and the
+    store byte-enable path at −0.428 ns.
+  - d: stores are written to the data RAM one cycle after the hit, from
+    registered copies of enable / index / word / mask / data (see
+    `data_block32B.v` for why nothing can read the line in between except
+    through the SDPBRAMD bypass). +0.023 ns.
+  - Extra check beyond golden (multiplier and store timing changed): a
+    temporary menu test (not committed) ran 200k random
+    MUL/MULH/MULHSU/MULHU/DIV/DIVU/REM (edge operands 0, −1, INT_MIN,
+    INT_MAX) and 400k mixed byte/half/word stores with immediate loads,
+    whole-line writes and same-set conflicts over 256 KB (8× the D-cache).
+    Every checksum matched the host build of the same code.
+  - Found on the way, in the dev tool only: `run_board.py`'s warm runs were
+    unsafe. Opening the UART resets the SoC (DTR; a new serial session
+    prints the boot ROM's SYNC with no key sent), so the `l`,`r` keys it
+    sent went to the ROM and `warm_reboot` never ran. The D-cache valid and
+    dirty bits are distributed RAM without a reset (`way_32Bx512.v`, course
+    code), so the previous run's lines survived: stale rodata (a printf
+    format half old, half new) and old `.data` written back over the upload
+    (AllocateTensors failed, or a hang, even with an identical binary). A
+    write-back probe read over JTAG-AXI showed stores followed at once by
+    `fence.i`, and evicted lines, all reach DDR correctly, so the CPU is not
+    at fault. Fix: at the end of a run, while the port is still open,
+    `run_board.py` leaves the app through lab menu `r` (write back + evict),
+    and the next run is warm only if that worked. The grading flow is
+    unaffected: after `make prog` only the boot ROM has run, then `make run`
+    resets and uploads the whole image; emulated exactly at 95 MHz
+    (configure, DTR reset, full upload, `t`): see below.
 - Findings 2026-12-09 night (not implemented):
   - **Padding skip is not exact for this model.** SUB(1, mask) has scale
     39.2 / zp 127, so mask 0 and mask 1 quantize to the same value (127). The

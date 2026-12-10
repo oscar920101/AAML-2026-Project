@@ -8,6 +8,14 @@
   4. waits for the BIOS "SYNC", uploads main.bin through JTAG-to-AXI,
      sends 'D' (jump to app)
   5. types menu keys (default: "t") and logs everything until a stop pattern
+  6. leaves the app through its warm-reboot item (lab menu 'r'), so that the
+     next run may skip step 3 and upload only the chunks that changed
+
+Warm runs: opening the UART resets the SoC (DTR), but the D-cache valid and
+dirty bits are distributed RAM without a reset. Lines of the previous run
+would survive into the next one (stale rodata, old .data written back over
+the upload). The warm-reboot item writes back and evicts the D-cache first,
+so a warm run is only made when step 6 of the previous run succeeded.
 
 usage: run_board.py --bin main.bin --bit out.bit [--keys t] [--log out.log]
                     [--until "Total for"] [--timeout 3600]
@@ -132,12 +140,26 @@ def upload(bin_path, prev=None, always_from=None):
         f.write(data)
 
 
-def try_warm_reset(ser):
-    """App is expected to sit at its main menu: 'l' -> lab menu, 'r' -> warm reboot."""
-    ser.reset_input_buffer()
+PARKED = "/tmp/run_board_parked"   # last run left through warm reboot
+
+
+def park_in_rom(ser):
+    """Lab menu 'r' (from the main or the lab menu): write back and evict the
+    D-cache, then jump to the boot ROM, which prints SYNC."""
     for k in (b"\r", b"l", b"r"):
         ser.write(k)
         time.sleep(0.3)
+    buf = ""
+    t0 = time.time()
+    while time.time() - t0 < 5:
+        buf += ser.read(4096).decode("utf-8", "replace")
+        if "SYNC" in buf.partition("WARM_REBOOT")[2]:
+            return True
+    return False
+
+
+def try_warm_reset(ser):
+    """The port was just opened (DTR reset): the boot ROM prints SYNC."""
     buf = ""
     t0 = time.time()
     while time.time() - t0 < 5:
@@ -163,9 +185,12 @@ def main():
     a = ap.parse_args()
 
     start_server()
+    parked = os.path.exists(PARKED)
+    if parked:
+        os.unlink(PARKED)
     ser = serial.Serial(a.port, 115200, timeout=0.1)
     warm = False
-    if not a.cold and os.path.exists(LAST_IMG):
+    if not a.cold and parked and os.path.exists(LAST_IMG):
         warm = try_warm_reset(ser)
         log("warm reset " + ("OK" if warm else "failed -> cold"))
     if not warm:
@@ -214,6 +239,11 @@ def main():
         if time.time() - t0 > a.timeout:
             log("timeout")
             break
+    if done_at is not None and park_in_rom(ser):
+        open(PARKED, "w").close()
+        log("parked in boot ROM (D-cache written back); next run may be warm")
+    else:
+        log("not parked; next run will be cold")
     ser.close()
     log(f"finished after {time.time() - t0:.0f}s")
 

@@ -344,6 +344,13 @@ module dcache_pro(
 		endcase
 	end
 
+	// lru one cycle late, for the states after a miss (WMEND, RMEND, RECOMP).
+	// There the index has been hold_idx_i since the cycle after IDLE and the
+	// LRU bit is only written at the end of RECOMP, so lru_q == lru. Using it
+	// keeps the LRU RAM read off the data RAM write enables (timing, 95 MHz).
+	reg lru_q;
+	always@(posedge clk) lru_q <= lru;
+
     always@(*)begin
 		data_vld = 0;
         do_lru = 0;
@@ -375,7 +382,7 @@ module dcache_pro(
 						data_vld = 1;
 					end
 			WMEND: 	if(wm_complete & wm_success)begin //update cache block&status
-						wr_dty = (hold_wb | hold_flush) ? {hold_match1, hold_match0} : {lru, ~lru};//lru ? 2'b10 : 2'b01;
+						wr_dty = (hold_wb | hold_flush) ? {hold_match1, hold_match0} : {lru_q, ~lru_q};
 						wr_vld = {hold_match1 & hold_flush, hold_match0 & hold_flush};
 						//dty_i = 0;
 						data_vld = ns == IDLE;
@@ -383,7 +390,7 @@ module dcache_pro(
 				    else if(wm_complete & ~wm_success)
 				        {exception_saf,exception_laf} = {hold_cpu_wr,~hold_cpu_wr};
 			RMEND : if(rm_complete & rm_success)begin
-					    mem_wr = {lru, ~lru};//lru ? 2'b10 : 2'b01;
+					    mem_wr = {lru_q, ~lru_q};
 						wr_dty = mem_wr;
 						wr_vld = mem_wr;
 						vld_i = 1;
@@ -398,7 +405,7 @@ module dcache_pro(
 					end
 			RECOMP: begin
                         //cpu_wr = {(hold_tag_i == tag_1) & hold_cpu_wr, (hold_tag_i == tag_0) & hold_cpu_wr};
-                        cpu_wr = {lru & hold_cpu_wr, ~lru & hold_cpu_wr};
+                        cpu_wr = {lru_q & hold_cpu_wr, ~lru_q & hold_cpu_wr};
                         do_lru = 1;
                         dty_i  = hold_cpu_wr;
                         wr_dty = cpu_wr;

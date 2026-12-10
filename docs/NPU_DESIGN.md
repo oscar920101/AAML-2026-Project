@@ -2,7 +2,7 @@
 
 How the accelerator works, how to build and test it, and where the remaining
 time goes. Cycle counts are for one inference (`public_test_0`) on the Arty
-A7-100T (65 MHz, then 70, 75, 80, 85 and 90 MHz in the last rows). All results are
+A7-100T (65 MHz, then 70, 75, 80, 85, 90 and 95 MHz in the last rows). All results are
 bit-exact with the golden outputs.
 
 | Version | Cycles / inference | What changed |
@@ -31,21 +31,22 @@ bit-exact with the golden outputs.
 | + LayerNorm row sharing (EWISE B row table) | 19.1 M | `r·γ`, `m·r·γ`, `β − m·r·γ` once per distinct row value |
 | + LayerNorm dedup tables kept between calls | 19.0 M | no per-call clear, tables stay cached |
 | + 85 MHz (D-cache index, no back-to-back memory admission) | 19.2 M | 5.9% shorter period, +0.5% cycles |
-| + 90 MHz (D-cache bypass enable, dedicated branch-target adder) | **19.2 M** | 5.6% shorter period |
+| + 90 MHz (D-cache bypass enable, dedicated branch-target adder) | 19.2 M | 5.6% shorter period |
+| + 95 MHz (two-stage multiplier, delayed D-cache store write) | **19.3 M** | 5.3% shorter period, +0.24% cycles |
 
 Full grading-style run (`make run`, 8,000,000-byte arena, unmodified
-`build_SoC.tcl`, WNS +0.119 ns at 90 MHz):
+`build_SoC.tcl`, WNS +0.023 ns at 95 MHz):
 
 | Samples | Result | Cycles |
 |---|---|---|
-| 0–4 | all PASS | 19.2 M, 18.9 M, 19.1 M, 19.1 M, 19.2 M |
-| Total | 5 / 5 PASS | **95.6 M** (1.061 s) |
+| 0–4 | all PASS | 19.3 M, 19.0 M, 19.1 M, 19.2 M, 19.3 M |
+| Total | 5 / 5 PASS | **95.8 M** (1.008 s) |
 
 Per-round history, including failed attempts, is in [`NOTES.md`](../NOTES.md).
 The rules for which files may change are in [`CLAUDE.md`](../CLAUDE.md).
 
 The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
-(about 4,049 s), so this is about 3,400x faster in wall-clock time.
+(about 4,049 s), so this is about 4,000x faster in wall-clock time.
 
 ## 1. Overview
 
@@ -116,11 +117,11 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
 * ROWSUM writes one int32 sum per row. MEAN uses it; its float tail stays on
   the CPU.
 
-### Resources and timing (post-route, 90 MHz)
+### Resources and timing (post-route, 95 MHz)
 * The NPU uses 13.1 K LUT, 11.2 K FF, 65 RAMB36, 25 RAMB18 and 226 of the
   240 DSPs (70 MHz figures; the 75/80 MHz changes add a few registers).
-* WNS is +0.119 ns at 90 MHz with the course's unmodified `build_SoC.tcl`
-  (which must not be changed). At 85 MHz it was +0.045 ns (+0.205 ns for
+* WNS is +0.023 ns at 95 MHz with the course's unmodified `build_SoC.tcl`
+  (which must not be changed). At 90 MHz it was +0.119 ns, at 85 MHz +0.045 ns (+0.205 ns for
   the same logic before dead code was removed: placement noise). At 80 MHz
   it was +0.248 ns; +0.337 ns before the EWISE B row table
   (builds vary by about ±0.3 ns). It was +0.045 ns at 80 MHz before the EX
@@ -167,6 +168,17 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
     registered separately, so the late store enable (hit → write) reaches a
     flop's D input instead of its synchronous-set pin.
   - Branch / JAL / JALR target from a dedicated adder, not the ALU output.
+* Fixes that made 95 MHz fit (from −0.425 ns; README lists them per file):
+  - Multiplier in two stages (operands registered, +1 cycle per multiply).
+  - `req_inst` (instruction-queue pop) without the redirect term; the
+    queues flush on that edge anyway.
+  - Refill / write-back states use a registered copy of the LRU bit.
+  - Store hits write the D-cache data RAM one cycle later from registered
+    enable / index / mask / data; a following load gets the bytes through
+    the RAM's read-during-write bypass.
+  - Besides golden, a temporary CPU stress test (random M-extension ops with
+    edge operands; mixed-width stores and loads with evictions) matched the
+    host on every checksum.
 * The provided CPU's register file used to be written on the falling edge, so
   regfile → ID logic (e.g. the speculative `jalr` target adder) was a
   half-cycle path and the SoC's worst path (−0.002 ns with the NPU added).
@@ -393,6 +405,6 @@ NOTES.md.
 | SQD, SUB | 1.0 M, 0.8 M | LayerNorm is MEAN, SQD, MEAN, ADD, RSQRT, MUL ×3, SUB, ADD: about 15 passes over a 64 KB tensor. A fused LayerNorm epilogue op would remove most of them. |
 
 * **Clock:** allowed in 5 MHz steps via `PLATFORM_CLOCK_HZ` in
-  `Platform/sw/app/platform_config.h`. Slack must stay ≥ 0. 75 MHz has
-  +0.171 ns. 80 MHz would need about 0.66 ns more on every path above that
-  slack (section 2).
+  `Platform/sw/app/platform_config.h`. Slack must stay ≥ 0. 95 MHz has
+  +0.023 ns. 100 MHz needs about 0.53 ns more on every path above that
+  slack, and builds vary by about ±0.3 ns (section 2).
