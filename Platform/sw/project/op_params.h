@@ -1,11 +1,13 @@
 // =============================================================================
 // op_params.h -- TFLM-exact arithmetic parameters for the fused custom ops
 //
-// A fused op (attn_pre.cc, uniform_attn.cc) replays stock int8 MUL / ADD ops
-// whose intermediate tensors no longer exist in the model. To stay
+// A fused op (attn_pre.cc, uniform_attn.cc, layer_norm.cc) replays stock int8
+// ops whose intermediate tensors no longer exist in the model. To stay
 // bit-identical it must use exactly the parameters the stock kernels would
 // compute. These helpers call the same TFLM functions as the stock Prepare /
-// Eval code, on tensors that carry only a type and a quantization.
+// Eval code, on tensors that carry only a type and a quantization; where a
+// stock kernel computes its parameters inline, the kernel calls the helper
+// here instead, so there is one copy of the code.
 // =============================================================================
 #ifndef PLATFORM_SW_PROJECT_OP_PARAMS_H_
 #define PLATFORM_SW_PROJECT_OP_PARAMS_H_
@@ -43,5 +45,23 @@ TfLiteStatus AddOpParams(TfLiteContext* context, const Quant& in1, const Quant& 
 // tflite::reference_integer_ops::MulElementwise().
 TfLiteStatus MulOpParams(TfLiteContext* context, const Quant& in1, const Quant& in2,
                          const Quant& out, tflite::ArithmeticParams* p);
+
+// Parameters of an int8 SUB with no activation, as sub.cc builds them
+// (CalculateOpDataSub in Prepare, then EvalSubQuantized). Use with
+// tflite::reference_ops::BroadcastQuantSubSlow().
+TfLiteStatus SubOpParams(TfLiteContext* context, const Quant& in1, const Quant& in2,
+                         const Quant& out, tflite::ArithmeticParams* p);
+
+// Parameters of an int8 SQUARED_DIFFERENCE (the stock kernel's Prepare calls
+// this), and its per-element function.
+void SquaredDifferenceOpParams(const Quant& in1, const Quant& in2, const Quant& out,
+                               tflite::ArithmeticParams* p);
+int8_t SquaredDifferenceInt8(int8_t x, int8_t y, const tflite::ArithmeticParams& p);
+
+// int8 RSQRT output for every input byte, computed by the stock kernel's own
+// code: table[(uint8_t)x] = RSQRT(x). Bytes below in.zp are an error in the
+// stock kernel; their entries are 0. Defined in
+// tflm_patches/tensorflow/lite/micro/kernels/elementwise.cc, next to that code.
+void RsqrtInt8Table(const Quant& in, const Quant& out, int8_t table[256]);
 
 #endif  // PLATFORM_SW_PROJECT_OP_PARAMS_H_

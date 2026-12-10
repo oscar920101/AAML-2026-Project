@@ -24,6 +24,9 @@ AttentionCounts FoldAttention(Graph& G, bool uniform, bool pre);
 // number of ops limited to row 0.
 int FoldClsRow(Graph& G);
 
+// pass_layernorm.cc, pass 5: each ten-op LayerNorm -> AAML_LAYER_NORM.
+int FoldLayerNorms(Graph& G);
+
 // cleanup.cc
 size_t RemoveUnusedTensors(ModelT& m);
 size_t RemoveUnusedBuffers(ModelT& m);

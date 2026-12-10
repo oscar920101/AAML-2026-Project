@@ -18,6 +18,7 @@ rewritten one on random inputs in the host simulation.
 | `pass_layout.cc` | passes 1–2 |
 | `pass_attention.cc` | pass 3 |
 | `pass_cls_row.cc` | pass 4 |
+| `pass_layernorm.cc` | pass 5 |
 | `cleanup.cc` | removes unused tensors and buffers, remaps indices |
 | `list_ops.py` | prints a model's ops and tensors (`pip install tflite`) |
 
@@ -48,6 +49,10 @@ rewritten one on random inputs in the host simulation.
    (STRIDED_SLICE `[:, 0, :]`). The row-wise ops in front of it run on row 0
    only. Their inputs from earlier ops are sliced to row 0 by inserted
    STRIDED_SLICEs. `--no-cls` turns this off.
+5. **LayerNorm.** The ten ops of each LayerNorm (MEAN, SQUARED_DIFFERENCE,
+   MEAN, ADD(eps), RSQRT, MUL(γ), MUL(x, ·), MUL(m, ·), SUB(β, ·), ADD) become
+   **`AAML_LAYER_NORM`** (`layer_norm.cc`), which runs the same steps with
+   the stock arithmetic. Runs after pass 4. `--no-ln` turns this off.
 
 Only single-consumer intermediates are folded. Unused tensors and buffers are
 removed at the end.

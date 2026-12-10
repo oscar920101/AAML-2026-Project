@@ -24,6 +24,8 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
 | 12 | 2026-12-09 | exp/uniform-merge → main | Round 8u on top of round 11 (user approved). The uniform pass is on by default in the model rewrite tool (`--no-uniform` turns it off). Readability: the MUL/ADD parameter code shared by `attn_pre.cc` and `uniform_attn.cc` moved to `op_params.{h,cc}`. 249 ops. | 102,416,636 (1463 ms) | 70 MHz | +0.234 ns (same bitstream) | Kept: 5/5 PASS, −20.8%. Host simulation: identical to the stock model on 200 random inputs. |
 | 13 | 2026-12-09 | exp/clock75 → main | 75 MHz. ROWOP row max in two pipeline stages; D-cache RAM index selected by registers set from the next state (one select copy per way); instruction-queue entries written without the flush in their enable. All timing-only (see notes). | 104,791,626 (1397 ms) | 75 MHz | +0.171 ns (new bitstream `out_v7_75.bit`) | Kept: 5/5 PASS, −4.5% in ms (+2.3% cycles: DDR latency is fixed in ns). RTL testbench `tools/hw_sim` passes. First build at 75 MHz met timing. |
 | 14 | 2026-12-09 | exp/clock80 → main | 80 MHz. CPU: local reset trees (CPU and NPU); SRT divider output registered; RAS stack written without `fire`; D-cache data input selected by `mem_wr` only and the way select of `cpu_data_o` registered; branch unit reads the forwarded operands of the current cycle. See notes. | 105,788,759 (1322 ms) | 80 MHz | +0.045 ns (new bitstream `out_v8_80.bit`) | Kept: 5/5 PASS, −5.4% in ms (+1.0% cycles). First build at 80 MHz: −0.807 ns; second build met timing. |
+| 15 | 2026-12-10 | exp/ln-fuse → main | Model rewrite pass 5: each LayerNorm (10 ops) → `AAML_LAYER_NORM` (`layer_norm.cc`), same steps with the stock arithmetic; ADD(v, eps) → RSQRT as one Prepare-time table. SQUARED_DIFFERENCE parameters and the RSQRT table code shared with the stock kernels via `op_params`. 249 → 96 ops. | 102,316,516 (1278 ms) | 80 MHz | +0.045 ns (same bitstream `out_v8_80.bit`) | Kept: 5/5 PASS, −3.3%. Host simulation: identical to the stock model on 200 random inputs. |
+| 16a | 2026-12-10 | exp/wr-coalesce | NPU write engine merges aligned 8-byte segments of one 32-byte line into one burst (≤ 8 beats); FIFO entries hold a line; `seg_space` counts the merge buffer. | 102,041,917 (1360 ms) at 75 MHz on round-13 software | 75 MHz | +0.011 ns | 5/5 PASS, −2.6% vs round 13 (1397 ms): EWISE was bound by one 2-beat AXI burst per 8 bytes (~320 cycles/row vs 256). Testbench passes (STALL 0/1). At 80 MHz the build failed (−0.267, then −0.494 with CPU forwarding/I-cache changes): CPU paths only (see notes). |
 
 ## Notes
 
@@ -267,6 +269,32 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
     (`started == 0`), where these are the same values as before.
   - Tool: `tools/hw_build_only.sh` builds the bitstream like `make prog`
     without programming the board.
+- Round 15 (fused LayerNorm):
+  - Each LayerNorm was 10 ops, each paying about 5 K cycles of CPU overhead
+    (plan, NPU start, cache notes), plus a MEAN/RSQRT pass of its own. The
+    custom op keeps the stock order of steps and each step's stock
+    arithmetic (NPU binary ops when they fit, else the stock reference
+    functions), so it is bit-exact by construction. ADD(v, eps) → RSQRT is a
+    256-entry table built in Prepare; an input `v` whose ADD would be
+    out of range is flagged in `v_ok` and reported as an error.
+  - Checked with `host_sim compare_models`: identical outputs to the
+    unfused model on 200 random inputs, and 5/5 golden on the board.
+  - `docs/NPU_DESIGN.md` now also carries the round-14 (80 MHz) numbers;
+    the round-14 edit of that file had silently failed.
+- Round 16a (write coalescing, not merged):
+  - Before: every 8-byte EWISE output segment was one 2-beat AXI burst, so
+    EWISE was bound by write transactions (~320 cycles per row instead of
+    256). The merge buffer joins contiguous segments of one 32-byte line
+    and flushes on a full line, a non-contiguous segment, or 15 idle cycles.
+  - 75 MHz: +0.011 ns, 1360 ms vs 1397 ms (round 13), 5/5 PASS.
+  - 80 MHz: −0.267 ns. Every failing path is in the CPU: EX forwarding
+    select (rd == rs compare, fanout 61) → branch compare →
+    `control_direction_miss` → redirect (fanout 206) → I-cache
+    `cpu_inst_o` / instruction buffer / ID pc, plus EX_MEM → ALU and
+    EX_MEM → DSP. The NPU change only moves the placement. A second build
+    with a precomputed forwarding enable (`rd != 0` folded into the
+    pipeline register) and `cpu_inst_o` loaded only in IDLE got −0.494 ns:
+    placement noise (about ±0.3 ns) is bigger than these fixes.
 - Findings 2026-12-09 night (not implemented):
   - **Padding skip is not exact for this model.** SUB(1, mask) has scale
     39.2 / zp 127, so mask 0 and mask 1 quantize to the same value (127). The

@@ -45,10 +45,18 @@ Please specify any additional comment you want the TAs to know when grading your
     (output projection, residual ADD, two LayerNorms, FFN) therefore run on
     row 0 only, behind inserted STRIDED_SLICEs. The TAs allow computing only
     the [CLS] row in the last layer.
-  - Both attention ops get the parameters of the MUL/ADD ops they replace
-    from `op_params.{h,cc}`, which calls the same TFLM functions as the stock
-    kernels.
-  - The rewritten model has 249 ops instead of 358, and its tensor buffers
+  - **`AAML_LAYER_NORM` (`layer_norm.cc`), all 17 LayerNorms.** TFLite
+    writes each LayerNorm as ten ops (MEAN, SQUARED_DIFFERENCE, MEAN, ADD,
+    RSQRT, three MULs, SUB, ADD). The custom op runs the same ten steps with
+    the stock kernels' arithmetic and NPU paths. All parameters are computed
+    in Prepare, and the ADD(variance, eps) → RSQRT pair becomes one 256-entry
+    table built in Prepare with the stock code. It saves nine interpreter
+    steps and their per-op setup per LayerNorm.
+  - All fused ops get the parameters of the ops they replace from
+    `op_params.{h,cc}`, which calls the same TFLM functions as the stock
+    kernels (SQUARED_DIFFERENCE and RSQRT share that code with their stock
+    kernels).
+  - The rewritten model has 96 ops instead of 358, and its tensor buffers
     are 16-byte aligned (the converter's were 4-byte aligned).
   - Check: `tools/host_sim` with `-r N` runs N random inputs (random token
     ids; masks with a leading run of 1s or random 0/1). The original and the

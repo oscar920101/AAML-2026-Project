@@ -10,5 +10,6 @@ M=../../Platform/sw/models
 OUT=${OUT:-$M/bert_medium_int8_fold.tflite}
 mkdir -p build
 g++ -O2 -std=c++17 -I"$SRC" -I"$SRC/third_party/flatbuffers/include" \
-    -o build/rewrite_model main.cc pass_layout.cc pass_attention.cc pass_cls_row.cc cleanup.cc
+    -o build/rewrite_model main.cc pass_layout.cc pass_attention.cc pass_cls_row.cc \
+    pass_layernorm.cc cleanup.cc
 ./build/rewrite_model "$@" "$M/bert_medium_int8.tflite" "$OUT"

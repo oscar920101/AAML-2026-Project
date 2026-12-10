@@ -21,6 +21,7 @@ limitations under the License.
 #include "tensorflow/lite/micro/micro_context.h"
 #include "tensorflow/lite/micro/micro_log.h"
 #include "npu_tflm.h"
+#include "op_params.h"
 
 namespace tflite {
 namespace {
@@ -88,43 +89,9 @@ TfLiteStatus SquaredDifferencePrepare(TfLiteContext* context,
                    output_quantization_params.zero_point >= integer_type_min);
     TF_LITE_ENSURE(context,
                    output_quantization_params.zero_point <= integer_type_max);
-    data->arithmetic_params.input1_offset =
-        -input1_quantization_params.zero_point;
-    data->arithmetic_params.input2_offset =
-        -input2_quantization_params.zero_point;
-    data->arithmetic_params.output_offset =
-        output_quantization_params.zero_point;
-
-    // shift to make integer for scales.
-    // 7 is selected so that maximum shifted result 255^2 * (1 << (7 * 2 ))
-    // does not overflow signed 32-bit integer
-    data->arithmetic_params.left_shift = 7;
-    const double twice_max_input_scale =
-        2.0 * static_cast<double>(std::max(input1_quantization_params.scale,
-                                           input2_quantization_params.scale));
-    const double real_input1_multiplier =
-        static_cast<double>(input1_quantization_params.scale) /
-        twice_max_input_scale;
-    double real_input2_multiplier =
-        static_cast<double>(input2_quantization_params.scale) /
-        twice_max_input_scale;
-    const double real_output_multiplier =
-        (twice_max_input_scale * twice_max_input_scale) /
-        static_cast<double>((1 << data->arithmetic_params.left_shift * 2) *
-                            output_quantization_params.scale);
-    QuantizeMultiplierSmallerThanOneExp(
-        real_input1_multiplier, &data->arithmetic_params.input1_multiplier,
-        &data->arithmetic_params.input1_shift);
-    QuantizeMultiplierSmallerThanOneExp(
-        real_input2_multiplier, &data->arithmetic_params.input2_multiplier,
-        &data->arithmetic_params.input2_shift);
-    QuantizeMultiplierSmallerThanOneExp(
-        real_output_multiplier, &data->arithmetic_params.output_multiplier,
-        &data->arithmetic_params.output_shift);
-    data->arithmetic_params.quantized_activation_min =
-        std::numeric_limits<int8_t>::min();
-    data->arithmetic_params.quantized_activation_max =
-        std::numeric_limits<int8_t>::max();
+    // parameter code shared with the fused LayerNorm op (op_params.cc)
+    SquaredDifferenceOpParams(QuantOf(input1), QuantOf(input2), QuantOf(output),
+                              &data->arithmetic_params);
     // build the NPU LUTs ahead of the first Invoke
     npu_binary_prewarm(NPU_BIN_SQD, data->arithmetic_params);
   }
@@ -135,32 +102,6 @@ TfLiteStatus SquaredDifferencePrepare(TfLiteContext* context,
   micro_context->DeallocateTempTfLiteTensor(input2);
   micro_context->DeallocateTempTfLiteTensor(output);
   return kTfLiteOk;
-}
-
-inline int8_t SquaredDifference(int8_t x, int8_t y,
-                                const ArithmeticParams& params) {
-  const int32_t input1_val = params.input1_offset + x;
-  const int32_t input2_val = params.input2_offset + y;
-  const int32_t shifted_input1_val = input1_val * (1 << params.left_shift);
-  const int32_t shifted_input2_val = input2_val * (1 << params.left_shift);
-  const int32_t scaled_input1_val =
-      MultiplyByQuantizedMultiplierSmallerThanOneExp(
-          shifted_input1_val, params.input1_multiplier, params.input1_shift);
-  const int32_t scaled_input2_val =
-      MultiplyByQuantizedMultiplierSmallerThanOneExp(
-          shifted_input2_val, params.input2_multiplier, params.input2_shift);
-  const int32_t raw_diff = scaled_input1_val - scaled_input2_val;
-
-  // Max of this is 255^2 * (1 << 14), so won't overflow 32 bits.
-  const int32_t squared_raw_diff = raw_diff * raw_diff;
-  const int32_t raw_output =
-      MultiplyByQuantizedMultiplierSmallerThanOneExp(
-          squared_raw_diff, params.output_multiplier, params.output_shift) +
-      params.output_offset;
-  const int32_t clamped_output =
-      std::min(params.quantized_activation_max,
-               std::max(params.quantized_activation_min, raw_output));
-  return static_cast<int8_t>(clamped_output);
 }
 
 template <typename T>
@@ -178,7 +119,7 @@ void EvalQuantizedSquaredDifference(TfLiteContext* context, TfLiteNode* node,
         tflite::micro::GetTensorData<T>(input2),
         tflite::micro::GetTensorShape(output),
         tflite::micro::GetTensorData<T>(output),
-        reference_integer_ops::CheckArithmeticParams, SquaredDifference);
+        reference_integer_ops::CheckArithmeticParams, SquaredDifferenceInt8);
   } else {
     const int flat_size = tflite::micro::GetTensorShape(input1).FlatSize();
     reference_integer_ops::ElementWise(
@@ -186,7 +127,7 @@ void EvalQuantizedSquaredDifference(TfLiteContext* context, TfLiteNode* node,
         tflite::micro::GetTensorData<int8_t>(input1),
         tflite::micro::GetTensorData<int8_t>(input2),
         tflite::micro::GetTensorData<int8_t>(output),
-        reference_integer_ops::CheckArithmeticParams, SquaredDifference);
+        reference_integer_ops::CheckArithmeticParams, SquaredDifferenceInt8);
   }
 }
 

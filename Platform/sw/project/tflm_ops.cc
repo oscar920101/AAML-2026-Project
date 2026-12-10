@@ -2,6 +2,7 @@
 
 #include "attn_pre.h"
 #include "head_bmm.h"
+#include "layer_norm.h"
 #include "uniform_attn.h"
 
 void tflm_register_project_ops(ProjectOpResolver* resolver) {
@@ -29,4 +30,6 @@ void tflm_register_project_ops(ProjectOpResolver* resolver) {
     resolver->AddCustom(AAML_ATTN_PRE_NAME, Register_AAML_ATTN_PRE());
     // model rewrite: attention blocks whose scores cannot change the softmax
     resolver->AddCustom(AAML_UNIFORM_ATTN_NAME, Register_AAML_UNIFORM_ATTN());
+    // model rewrite: the ten ops of each LayerNorm
+    resolver->AddCustom(AAML_LAYER_NORM_NAME, Register_AAML_LAYER_NORM());
 }

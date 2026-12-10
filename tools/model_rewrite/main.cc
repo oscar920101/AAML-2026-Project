@@ -2,7 +2,8 @@
 // (passes.h; overview in README.md next to this file) and writes the result.
 // Every pass keeps the int8 output bit-identical for any input.
 //
-// usage: rewrite_model [--no-bmm] [--no-uniform] [--no-pre] [--no-cls] in.tflite out.tflite
+// usage: rewrite_model [--no-bmm] [--no-uniform] [--no-pre] [--no-cls] [--no-ln]
+//                      in.tflite out.tflite
 // Every pass is on by default; each flag turns one off.
 #include <cstdio>
 #include <cstring>
@@ -14,18 +15,20 @@
 using namespace rewrite;
 
 int main(int argc, char** argv) {
-  bool bmm = true, uniform = true, cls = true, pre = true;
+  bool bmm = true, uniform = true, cls = true, pre = true, ln = true;
   std::vector<const char*> files;
   for (int i = 1; i < argc; ++i) {
     if (!strcmp(argv[i], "--no-bmm")) bmm = false;
     else if (!strcmp(argv[i], "--no-uniform")) uniform = false;
     else if (!strcmp(argv[i], "--no-cls")) cls = false;
     else if (!strcmp(argv[i], "--no-pre")) pre = false;
+    else if (!strcmp(argv[i], "--no-ln")) ln = false;
     else files.push_back(argv[i]);
   }
   if (files.size() != 2) {
     fprintf(stderr,
-            "usage: %s [--no-bmm] [--no-uniform] [--no-pre] [--no-cls] in.tflite out.tflite\n",
+            "usage: %s [--no-bmm] [--no-uniform] [--no-pre] [--no-cls] [--no-ln] "
+            "in.tflite out.tflite\n",
             argv[0]);
     return 1;
   }
@@ -42,6 +45,8 @@ int main(int argc, char** argv) {
   // the attention pass matches the AAML_HEAD_BMM ops made by pass 2
   const AttentionCounts attn = bmm ? FoldAttention(G, uniform, pre) : AttentionCounts();
   const int cls_ops = cls ? FoldClsRow(G) : 0;
+  // after pass 4, so the last LayerNorm is matched with its row-0 shapes
+  const int lns = ln ? FoldLayerNorms(G) : 0;
   const size_t removed = RemoveUnusedTensors(*m);
   const size_t removed_bufs = RemoveUnusedBuffers(*m);
 
@@ -54,9 +59,10 @@ int main(int argc, char** argv) {
   std::ofstream o(files[1], std::ios::binary);
   o.write(reinterpret_cast<const char*>(fbb.GetBufferPointer()), fbb.GetSize());
   printf("folded %d RESHAPEs, %d BATCH_MATMULs -> AAML_HEAD_BMM, %d attention blocks -> "
-         "AAML_UNIFORM_ATTN, %d -> AAML_ATTN_PRE, %d ops on the [CLS] row only; "
+         "AAML_UNIFORM_ATTN, %d -> AAML_ATTN_PRE, %d ops on the [CLS] row only, "
+         "%d LayerNorms -> AAML_LAYER_NORM; "
          "removed %zu tensors, %zu buffers; %zu ops, %zu bytes\n",
-         reshapes, bmms, attn.uniform, attn.pre, cls_ops, removed, removed_bufs,
+         reshapes, bmms, attn.uniform, attn.pre, cls_ops, lns, removed, removed_bufs,
          m->subgraphs[0]->operators.size(), (size_t)fbb.GetSize());
   return 0;
 }

@@ -2,7 +2,7 @@
 
 How the accelerator works, how to build and test it, and where the remaining
 time goes. Cycle counts are for one inference (`public_test_0`) on the Arty
-A7-100T (65 MHz, then 70 MHz, then 75 MHz in the last row). All results are
+A7-100T (65 MHz, then 70, 75 and 80 MHz in the last rows). All results are
 bit-exact with the golden outputs.
 
 | Version | Cycles / inference | What changed |
@@ -24,15 +24,17 @@ bit-exact with the golden outputs.
 | + MEAN tail as a direct byte table | 26.6 M | one load per row |
 | + embedding GATHER as NPU row copies | 26.4 M | no CPU cache misses on the 64 KB copy |
 | + uniform attention (`AAML_UNIFORM_ATTN`, 6 of 8 layers) | 20.6 M | no Q/K projections, Q·Kᵀ or full softmax there (section 3) |
-| + 75 MHz (CPU and ROWOP timing fixes) | **21.1 M** | 6.7% shorter period; DDR latency costs more cycles |
+| + 75 MHz (CPU and ROWOP timing fixes) | 21.1 M | 6.7% shorter period; DDR latency costs more cycles |
+| + 80 MHz (reset trees, CPU timing fixes) | 21.3 M | 6.3% shorter period |
+| + fused LayerNorm (`AAML_LAYER_NORM`) | **20.6 M** | ten ops → one per LayerNorm (section 3) |
 
 Full grading-style run (`make run`, 8,000,000-byte arena, unmodified
-`build_SoC.tcl`, WNS +0.171 ns at 75 MHz):
+`build_SoC.tcl`, WNS +0.045 ns at 80 MHz):
 
 | Samples | Result | Cycles |
 |---|---|---|
-| 0–4 | all PASS | 21.1 M, 20.9 M, 20.9 M, 20.9 M, 20.9 M |
-| Total | 5 / 5 PASS | **104.8 M** (1.397 s) |
+| 0–4 | all PASS | 20.6 M, 20.4 M, 20.4 M, 20.4 M, 20.4 M |
+| Total | 5 / 5 PASS | **102.3 M** (1.278 s) |
 
 Per-round history, including failed attempts, is in [`NOTES.md`](../NOTES.md).
 The rules for which files may change are in [`CLAUDE.md`](../CLAUDE.md).
@@ -106,12 +108,12 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
 * ROWSUM writes one int32 sum per row. MEAN uses it; its float tail stays on
   the CPU.
 
-### Resources and timing (post-route, 75 MHz)
+### Resources and timing (post-route, 80 MHz)
 * The NPU uses 13.1 K LUT, 11.2 K FF, 65 RAMB36, 25 RAMB18 and 226 of the
-  240 DSPs (70 MHz figures; the 75 MHz changes add a few registers).
-* WNS is +0.171 ns at 75 MHz with the course's unmodified `build_SoC.tcl`
-  (which must not be changed). It was +0.234 ns at 70 MHz and +0.133 ns at
-  65 MHz.
+  240 DSPs (70 MHz figures; the 75/80 MHz changes add a few registers).
+* WNS is +0.045 ns at 80 MHz with the course's unmodified `build_SoC.tcl`
+  (which must not be changed). It was +0.171 ns at 75 MHz, +0.234 ns at
+  70 MHz and +0.133 ns at 65 MHz.
 * Fixes that made 70 MHz fit:
   - NPU: `max_fanout` on the GEMM row-capture enable and X-bank write port;
     `NW - 1` precomputed in ROWOP; EWISE LUT writes registered.
@@ -127,6 +129,16 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
     redirect) in their clock enable; a flush resets the pointers anyway.
   - After these, the worst path reported is inside the MIG memory
     controller (`u_tempmon`, +0.171 ns).
+* Fixes that made 80 MHz fit (README lists them per file):
+  - Local reset trees in `CPU.v` and `NPU.v` (async assert, 2-cycle
+    release, `max_fanout`).
+  - SRT divider output registered (one more cycle per divide).
+  - RAS stack write without `fire`; D-cache RAM write data selected by
+    `mem_wr` only; way select of the load data registered.
+  - Branch unit on the current cycle's forwarded operands.
+  - The remaining critical paths (±0.3 ns between builds) all start at the
+    EX forwarding select: forwarding mux → branch compare → redirect →
+    fetch-side clock enables, and forwarding mux → ALU / multiplier.
 * The provided CPU's register file used to be written on the falling edge, so
   regfile → ID logic (e.g. the speculative `jalr` target adder) was a
   half-cycle path and the SoC's worst path (−0.002 ns with the NPU added).
@@ -143,6 +155,7 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
 | AAML_HEAD_BMM (custom, from the model rewrite) | `head_bmm.cc`: one `npu_gemm_launch()` per head on column blocks of the FC outputs (row stride 512) |
 | AAML_ATTN_PRE (custom, model rewrite) | `attn_pre.cc`: one EWISE table-lookup pass (CPU fallback for a non-uniform mask) |
 | AAML_UNIFORM_ATTN (custom, model rewrite) | `uniform_attn.cc`: one softmax row (`fast_softmax_int8`), then p·V as an m = 1 GEMM per 256 output columns (CPU fallback) |
+| AAML_LAYER_NORM (custom, model rewrite) | `layer_norm.cc`: two ROWSUM + MEAN-tail passes, one table for RSQRT(ADD(v, eps)), six `npu_binary_int8()` passes; parameters from Prepare |
 | TRANSPOSE | `npu_transpose_rows_int8()`: strided copies on EWISE (none left in the rewritten model) |
 | RESHAPE | `npu_copy_bytes()` for ≥ 8 KB; `memcpy` otherwise (one tiny one left) |
 | SOFTMAX | `fast_softmax_int8()` → ROWOP; table-driven CPU code as fallback |
@@ -181,8 +194,8 @@ The board runs `Platform/sw/models/bert_medium_int8_fold.tflite`
 (`MODEL_FILE` in `project.mk`), produced from the stock model by
 `tools/model_rewrite/run.sh`. `tools/model_rewrite/README.md` maps each
 pass to its source file. Every pass keeps the outputs byte-identical for
-any input. Passes 1–2 only change memory layout, pass 3 fuses attention, and
-pass 4 limits the last layer to the [CLS] row.
+any input. Passes 1–2 only change memory layout, pass 3 fuses attention,
+pass 4 limits the last layer to the [CLS] row, and pass 5 fuses LayerNorms.
 1. 32 RESHAPEs between FULLY_CONNECTED and TRANSPOSE are removed. TRANSPOSE
    reads the FC output, or writes the FC input, directly. The patched
    `transpose.cc` derives the 4-D shape from the side that has the
@@ -228,9 +241,18 @@ pass 4 limits the last layer to the [CLS] row.
      input that comes from outside the region. There are two: the context
      and the previous layer's output.
    - The region's tensors get a row extent of 1.
+5. **LayerNorm.** The ten ops of each LayerNorm (x → MEAN → SQD → MEAN →
+   ADD(eps) → RSQRT → MUL(γ) → MUL(x, ·) and MUL(m, ·) → SUB(β, ·) → ADD)
+   become `AAML_LAYER_NORM(x, γ, β, eps)` (`layer_norm.cc`), matched from each
+   RSQRT with every intermediate used only inside the pattern. The kernel runs
+   the same steps: the [R, C] ones through `npu_binary_int8()` with the
+   parameters from `op_params.{h,cc}`, the MEANs through the ROWSUM + tail
+   table path, and `r = RSQRT(ADD(v, eps))` as one 256-entry table (the
+   stock RSQRT table code, `RsqrtInt8Table` in `elementwise.cc`). It runs
+   after pass 4, so the last LayerNorm is matched with its row-0 shapes.
 
 Unused tensors and buffers are removed (`RemoveUnusedBuffers`). Result:
-358 → 249 ops.
+358 → 96 ops.
 
 Check: `tools/host_sim/build/host_sim -r N` runs N random inputs (token ids
 uniform over the vocabulary; masks are a leading run of 1s, or random 0/1

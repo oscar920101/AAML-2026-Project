@@ -13,9 +13,12 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include <string.h>
+
 #include <cmath>
 
-#include "npu.h"  // npu_note_cpu_write
+#include "npu.h"        // npu_note_cpu_write
+#include "op_params.h"  // RsqrtInt8Table (end of file)
 
 #include "tensorflow/lite/c/common.h"
 #include "tensorflow/lite/kernels/internal/common.h"
@@ -470,3 +473,19 @@ TfLiteRegistration Register_LOGICAL_NOT() {
 }  // namespace micro
 }  // namespace ops
 }  // namespace tflite
+
+// project (op_params.h): the RSQRT table of a fused custom op, built by the
+// same Prepare arithmetic and BuildRsqrtLut as the RSQRT kernel above.
+void RsqrtInt8Table(const Quant& in, const Quant& out, int8_t table[256]) {
+  using namespace tflite::ops::micro::elementwise;
+  OpDataAbsRsqrt d = {};
+  d.input_type = kTfLiteInt8;
+  d.input_offset = in.zp;
+  d.output_offset = out.zp;
+  d.needs_rescale = in.scale != out.scale;
+  SetRsqrtOutputMultiplier(in.scale, out.scale, &d.multiplier, &d.shift);
+  TfLiteNode node = {};
+  node.user_data = &d;
+  BuildRsqrtLut(&node, &d);
+  memcpy(table, d.rsqrt_lut, sizeof(d.rsqrt_lut));
+}
