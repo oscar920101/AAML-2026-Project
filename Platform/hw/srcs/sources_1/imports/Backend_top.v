@@ -126,7 +126,7 @@ wire mem_pending_now_or_soon, buffer_valid, buffer_pending_now_or_soon;
 // trusted), force a flush rather than trust a possibly-stale target --
 // exactly the "unsure -> fall back to always flush" rule this was designed
 // around. redirect_pc_o's actual VALUE still comes from control_target
-// (ALU_out) either way (see below) -- only the flush *decision* changed,
+// (Exec.v's ctrl_target_o) either way (see below) -- only the flush *decision* changed,
 // and only for RAS-predicted returns.
 // EX_done is a 1-cycle pulse, and EX_en is derived straight from it
 // (PipelineCtrl.v: EX_en = ~EX_own_stall = EX_done) -- mem_busy only ever
@@ -138,7 +138,8 @@ wire        control_resolved = EX_pc_valid_out && EX_done &&
 wire        EX_is_jalr = EX_is_j_out &&
                          ((EX_inst_out & `INST_JALR_MASK) == `INST_JALR);
 wire        control_taken = EX_is_j_out || (EX_is_br_out && br_taken);
-wire [31:0] control_target = {ALU_out[31:2], 2'b00};
+wire [31:0] EX_ctrl_target;  // Exec.v: pc / rs1 + imm, same value as ALU_out here
+wire [31:0] control_target = {EX_ctrl_target[31:2], 2'b00};
 wire [31:0] control_next_pc = control_taken ? control_target : EX_pc_p4_out;
 
 // Conditional branches compare only the predicted and resolved directions.
@@ -347,7 +348,8 @@ Exec m_EX(
     .mem_ctrl_o       (EX_mem_ctrl_out), .is_j_o           (EX_is_j_out), .is_br_o          (EX_is_br_out),
     .ras_predicted_o  (EX_ras_predicted_out), .ras_predicted_pc_o (EX_ras_predicted_pc_out),
     .jalr_target_valid_o (EX_jalr_target_valid_out), .jalr_target_o (EX_jalr_target_out),
-    .br_taken_o       (br_taken), .ALU_ctrl_o       (EX_ALU_ctrl_out), .ALU_o            (ALU_out),
+    .ctrl_target_o    (EX_ctrl_target),
+    .br_taken_o      (br_taken), .ALU_ctrl_o       (EX_ALU_ctrl_out), .ALU_o            (ALU_out),
     .is_MUL_DIV_o     (EX_is_MUL_DIV_out), .MUL_DIV_ctrl_o   (EX_MUL_DIV_ctrl_out), .csr_rd_data_o    (csr_rd_data),
     .is_npu_o         (EX_is_npu_out), .bypass_sel_o     (EX_bypass_sel_out), .bypass_o         (bypass_out),
     .fetch_invalid_o  (EX_fetch_invalid_out),

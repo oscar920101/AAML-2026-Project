@@ -2,7 +2,7 @@
 
 How the accelerator works, how to build and test it, and where the remaining
 time goes. Cycle counts are for one inference (`public_test_0`) on the Arty
-A7-100T (65 MHz, then 70, 75, 80 and 85 MHz in the last rows). All results are
+A7-100T (65 MHz, then 70, 75, 80, 85 and 90 MHz in the last rows). All results are
 bit-exact with the golden outputs.
 
 | Version | Cycles / inference | What changed |
@@ -30,15 +30,16 @@ bit-exact with the golden outputs.
 | + NPU write bursts per 32-byte line | 19.9 M | element-wise outputs no longer one AXI burst per 8 bytes |
 | + LayerNorm row sharing (EWISE B row table) | 19.1 M | `r·γ`, `m·r·γ`, `β − m·r·γ` once per distinct row value |
 | + LayerNorm dedup tables kept between calls | 19.0 M | no per-call clear, tables stay cached |
-| + 85 MHz (D-cache index, no back-to-back memory admission) | **19.2 M** | 5.9% shorter period, +0.5% cycles |
+| + 85 MHz (D-cache index, no back-to-back memory admission) | 19.2 M | 5.9% shorter period, +0.5% cycles |
+| + 90 MHz (D-cache bypass enable, dedicated branch-target adder) | **19.2 M** | 5.6% shorter period |
 
 Full grading-style run (`make run`, 8,000,000-byte arena, unmodified
-`build_SoC.tcl`, WNS +0.045 ns at 85 MHz):
+`build_SoC.tcl`, WNS +0.119 ns at 90 MHz):
 
 | Samples | Result | Cycles |
 |---|---|---|
-| 0–4 | all PASS | 19.2 M, 18.9 M, 19.0 M, 19.1 M, 19.2 M |
-| Total | 5 / 5 PASS | **95.4 M** (1.122 s) |
+| 0–4 | all PASS | 19.2 M, 18.9 M, 19.1 M, 19.1 M, 19.2 M |
+| Total | 5 / 5 PASS | **95.6 M** (1.061 s) |
 
 Per-round history, including failed attempts, is in [`NOTES.md`](../NOTES.md).
 The rules for which files may change are in [`CLAUDE.md`](../CLAUDE.md).
@@ -115,12 +116,13 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
 * ROWSUM writes one int32 sum per row. MEAN uses it; its float tail stays on
   the CPU.
 
-### Resources and timing (post-route, 85 MHz)
+### Resources and timing (post-route, 90 MHz)
 * The NPU uses 13.1 K LUT, 11.2 K FF, 65 RAMB36, 25 RAMB18 and 226 of the
   240 DSPs (70 MHz figures; the 75/80 MHz changes add a few registers).
-* WNS is +0.045 ns at 85 MHz with the course's unmodified `build_SoC.tcl`
-  (which must not be changed); +0.205 ns for the same logic before the dead
-  code was removed (placement noise). At 80 MHz it was +0.248 ns; +0.337 ns before the EWISE B row table
+* WNS is +0.119 ns at 90 MHz with the course's unmodified `build_SoC.tcl`
+  (which must not be changed). At 85 MHz it was +0.045 ns (+0.205 ns for
+  the same logic before dead code was removed: placement noise). At 80 MHz
+  it was +0.248 ns; +0.337 ns before the EWISE B row table
   (builds vary by about ±0.3 ns). It was +0.045 ns at 80 MHz before the EX
   forwarding select was registered, +0.171 ns at 75 MHz, +0.234 ns at
   70 MHz and +0.133 ns at 65 MHz.
@@ -160,6 +162,11 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
   - No second memory instruction is admitted behind an in-flight one, even a
     known hit. That shortcut put the tag compare → hit → admission →
     instruction-queue CE path at the top (+0.205 ns without it, +0.5% cycles).
+* Fixes that made 90 MHz fit (from −0.164 ns):
+  - D-cache data RAM bypass: the address match and the write enable are
+    registered separately, so the late store enable (hit → write) reaches a
+    flop's D input instead of its synchronous-set pin.
+  - Branch / JAL / JALR target from a dedicated adder, not the ALU output.
 * The provided CPU's register file used to be written on the falling edge, so
   regfile → ID logic (e.g. the speculative `jalr` target adder) was a
   half-cycle path and the SoC's worst path (−0.002 ns with the NPU added).

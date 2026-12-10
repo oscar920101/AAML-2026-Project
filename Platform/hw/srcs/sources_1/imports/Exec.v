@@ -104,6 +104,8 @@ module Exec(
     ,output wire [31:0] ras_predicted_pc_o
     ,output wire        jalr_target_valid_o
     ,output wire [31:0] jalr_target_o
+    // branch / JAL / JALR target (see ctrl_target_o below)
+    ,output wire [31:0] ctrl_target_o
     // ALU
     ,output wire [3:0]  ALU_ctrl_o
     ,output wire [31:0] ALU_o
@@ -419,6 +421,13 @@ BranchUnit m_Branch(
     .br_taken(br_taken_o)
 );
 assign Br_done = Br_start;
+
+// Control-transfer target: the same sum the ALU forms for branches, JAL
+// (pc + imm) and JALR (rs1 + imm), from a dedicated adder so the redirect PC
+// does not wait for the ALU's operation select (timing, 90 MHz). Like the
+// branch compare it uses current_fwd_data1: control resolves in the first
+// EX cycle.
+assign ctrl_target_o = (ALU_sel1_o ? current_fwd_data1 : pc_o) + imm_o;
 
 // CSR =========================
 CSR m_CSR(

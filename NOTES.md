@@ -29,6 +29,7 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
 | 17 | 2026-12-10 | exp/ln-dedup → main | EWISE B row table (flag 5, table address in reg 9): B row r read from T[r]. LayerNorm computes `r·γ` once per distinct `r` and `m·r·γ`, `β − m·r·γ` once per distinct (`m`, `r`); `x·rg` and `xs + t` read those rows through the table. Driver: `npu_binary_rows_int8()`, `npu_binary_supported()`; EWISE register writes and op setup shared. | 95,087,362 (1188 ms) | 80 MHz | +0.248 ns | Kept: 5/5 PASS, −3.8% (main 1235 ms). Host sim identical on 200 random inputs; NPU testbench (6 new table cases, STALL 0/1) passes. |
 | 18 | 2026-12-10 | exp/ln-cpu → main | LayerNorm row dedup: the r → index and (m, r) → pair lookup tables are static and kept between calls; an entry is valid only if it carries the current call's 16-bit stamp. No 1.5 KB stack clear per call, and the tables stay in the D-cache. | 94,899,534 (1186 ms) | 80 MHz | +0.248 ns (same bitstream `out_v10_80.bit`) | Kept: 5/5 PASS, −0.2% (main 1188 ms). The dedup step was ~12.6 K cycles per LayerNorm (see notes). |
 | 19 | 2026-12-10 | exp/clock85 → main | 85 MHz. CPU: D-cache RAM index taken directly from MEM's two address registers by a per-way registered select; no second memory instruction admitted behind an in-flight one (the confirmed-hit shortcut put the tag compare on the instruction-queue enables); RAS uses `EX_clear`. | 95,405,955 (1122 ms) | 85 MHz | +0.045 ns (`out_v11_85.bit`) | Kept: 5/5 PASS, −5.4% (main 1186 ms; +0.5% cycles). Builds a/b/c: −0.212, −0.188, +0.205 ns (see notes). |
+| 20 | 2026-12-10 | exp/clock90 → main | 90 MHz. CPU: D-cache data RAM read-during-write bypass registers address match and write enable separately (`extract_reset = "no"`); branch / JAL / JALR target from a dedicated adder instead of the ALU output. README states the custom model and memory layout explicitly. | 95,562,040 (1061 ms) | 90 MHz | +0.119 ns (`out_v12_90.bit`) | Kept: 5/5 PASS, −5.4% (main 1122 ms). Builds a/b: −0.164 ns (see notes). |
 
 ## Notes
 
@@ -347,8 +348,21 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
     clear; the RAS now uses `EX_clear`, which is the same signal): +0.045 ns
     (placement noise; same logic). Board with round-18 software: 5/5 PASS,
     95,405,955 cycles, 1122 ms. Merged (`out_v11_85.bit`).
-  - Next limit, if 90 MHz is tried: the remaining paths have not been
-    analyzed yet; each 5 MHz step is about 5.6% shorter period.
+  - Clean-clone check: a fresh clone of origin/main, `make prog`, software
+    build and menu `t` gave WNS +0.045 ns, 5/5 PASS, 1122 ms (same as above).
+- Round 20 (90 MHz, exp/clock90):
+  - a (round-19 RTL at 90 MHz): −0.164 ns, 32 paths in two groups:
+    D-cache `idx_cpu_w0` → tag RAM → compare → hit → store write enable →
+    `SDPBRAMD` `bypass_we` synchronous-set pin (fanout 32, 1.65 ns route),
+    and EX forwarding select → ALU → branch/JALR target → fetch `pc_reg`
+    (−0.098 ns).
+  - b (`bypass_we` split into a registered address match and a registered
+    write enable, ANDed after the flops): −0.164 ns, unchanged. Synthesis
+    put part of the write-enable logic back onto the new flop's set pin.
+  - c: `extract_reset = "no"` on that flop, and the control-transfer target
+    from its own adder in Exec.v (`(sel1 ? rs1 : pc) + imm`, the same sum the
+    ALU's ADD gives) instead of the ALU output. +0.119 ns. Board: 5/5 PASS,
+    95,562,040 cycles (+0.16% vs 85 MHz), 1061 ms. Merged (`out_v12_90.bit`).
 - Findings 2026-12-09 night (not implemented):
   - **Padding skip is not exact for this model.** SUB(1, mask) has scale
     39.2 / zp 127, so mask 0 and mask 1 quantize to the same value (127). The

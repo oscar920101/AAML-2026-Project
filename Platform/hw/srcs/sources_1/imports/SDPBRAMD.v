@@ -53,16 +53,23 @@ module SDPBRAMD #(
         ram_dout <= ram[raddr]; 
     end
 
-    reg [3:0] bypass_we;
+    // Read-during-write bypass: dout shows din for the bytes written in the
+    // same cycle as the read of that address. The address match and the
+    // write enable are registered separately and ANDed afterwards, so the
+    // late write enable (D-cache hit -> store) goes to a flop's D input,
+    // not through the compare into its set/reset pin (timing, 90 MHz).
+    // extract_reset = "no": otherwise synthesis maps part of the write-enable
+    // logic onto the flop's synchronous set pin again.
+    reg        bypass_addr_eq;
+    (* extract_reset = "no" *) reg [3:0] bypass_we_q;
     reg [31:0] bypass_din;
-    
+    wire [3:0] bypass_we = bypass_we_q & {4{bypass_addr_eq}};
+
     always @(posedge clk) begin
-        if (waddr == raddr) begin
-            bypass_we <= we;
+        bypass_addr_eq <= (waddr == raddr);
+        bypass_we_q    <= we;
+        if (waddr == raddr)
             bypass_din <= din;
-        end else begin
-            bypass_we <= 4'b0000;
-        end
     end
 
     always @(*) begin
