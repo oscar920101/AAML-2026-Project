@@ -33,6 +33,14 @@ bool npu_binary_rows_int8(NpuBinOp op, const tflite::ArithmeticParams& p, const 
                           bool in1_col, const int8_t* in2, size_t in2_len,
                           const uintptr_t* in2_rows, int rows, int cols, int8_t* out);
 
+// Row sums of a [rows, cols] int8 binary op whose second input is one value
+// per row (in2_col[r]): sums[r] = sum_c op(in1[r*cols + c], in2_col[r]), the
+// int8 results of npu_binary_int8(). The results themselves are not stored.
+// False = not supported (nothing done).
+bool npu_binary_row_sums_int8(NpuBinOp op, const tflite::ArithmeticParams& p,
+                              const int8_t* in1, const int8_t* in2_col, int rows, int cols,
+                              int32_t* sums);
+
 // Called from the kernels' Prepare: builds and caches the LUTs that an int8
 // binary op with these parameters will use (and the shared copy LUT), so
 // that this work is not done during the first Invoke. Optional: Eval builds

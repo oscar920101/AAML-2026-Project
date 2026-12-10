@@ -13,6 +13,10 @@
 // B row table (flags[5], M <= 256): row r of B starts at T[r] instead of
 //   B + r*bs, where T = cfg_btab_addr holds M 32-bit addresses. It is read
 //   before the first row, so several output rows can share one B row.
+// Row sums (flags[6]): the int32 sum of each output row's int8 values is
+//   written to S + 4r (S = cfg_sum_addr), one cycle after the row's last data
+//   segment. With Y also written, rows need N >= 5 so that cycle is free.
+// No Y (flags[7]): the output values are not written (row sums only).
 // Throughput: 4 elements / cycle (one buffer word of A and B, four LUT and
 //   requant lanes) when the memory keeps up.
 // =============================================================================
@@ -29,7 +33,9 @@ module npu_ewise (
     input      [31:0] cfg_y_stride,
     input      [31:0] cfg_lut_addr,
     input      [31:0] cfg_flags,     // [0] bcastA [1] bcastB [3:2] mode [4] keep LUT [5] B row table
+                                     // [6] row sums [7] no Y
     input      [31:0] cfg_btab_addr,
+    input      [31:0] cfg_sum_addr,
     input      [31:0] cfg_m,
     input      [31:0] cfg_n,
     input      [31:0] cfg_mult,
@@ -60,6 +66,7 @@ module npu_ewise (
 
     reg        busy;
     reg        bca, bcb, keep_lut, btab;
+    reg        rsum, noy;  // row sums, no Y
     reg [ 1:0] mode;
     reg [11:0] M;          // rows (up to 4095)
     reg [11:0] N;          // cols (1..2048)
@@ -236,15 +243,21 @@ module npu_ewise (
     end
     wire row_ready  = (la_row_d > cs_row) && (lb_row_d > cs_row) && lut_ready_d;
     wire seg_start  = (cs_e[2:0] == 3'd0);
-    wire can_issue  = busy && !cs_fin && row_ready &&
-                      (!seg_start || ({1'b0, seg_inflight} < {1'b0, seg_space}));
     wire [11:0] left = N - cs_e;              // elements left in the row (>= 1)
     wire last_quad  = (left <= 12'd4);
     wire seg_end    = cs_e[2] || last_quad;
+    // Writer room: a data segment is counted when it starts, a row sum when
+    // the row's last quad issues. With row sums, keep room for both.
+    wire wr_room    = rsum ? ({1'b0, seg_inflight} + 5'd2 <= {1'b0, seg_space})
+                           : ({1'b0, seg_inflight} < {1'b0, seg_space});
+    wire can_issue  = busy && !cs_fin && row_ready &&
+                      (!(seg_start || (rsum && last_quad)) || wr_room);
+    wire data_seg_issue = can_issue && seg_start && !noy;
+    wire sum_seg_issue  = can_issue && last_quad && rsum;
 
     // stage 1 metadata (aligned with RAM output); pos = which half of the
-    // segment, cnt = valid elements (1..4)
-    reg        s1_v, s1_end, s1_pos;
+    // segment, cnt = valid elements (1..4), rl = last quad of a row
+    reg        s1_v, s1_end, s1_pos, s1_rl;
     reg [ 2:0] s1_cnt;
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -260,6 +273,7 @@ module npu_ewise (
                 s1_cnt <= last_quad ? left[2:0] : 3'd4;
                 s1_end <= seg_end;
                 s1_pos <= cs_e[2];
+                s1_rl  <= last_quad;
                 if (last_quad) begin
                     cs_e <= 0;
                     cs_row <= cs_row + 12'd1;
@@ -280,21 +294,22 @@ module npu_ewise (
     // segment metadata queue: pushed at segment start
     reg [31:0] mq_addr [0:7];
     reg [ 2:0] mq_wp, mq_rp;
-    always @(posedge clk) if (can_issue && seg_start) mq_addr[mq_wp] <= cs_rowaddr + {20'd0, cs_e};
+    always @(posedge clk) if (data_seg_issue) mq_addr[mq_wp] <= cs_rowaddr + {20'd0, cs_e};
 
     // control of stages 2..7 (stage 2: bytes, 3: LUT values, 4..7: arithmetic;
     // index 0 of the p* registers = stage 4)
-    reg        s2_v, s2_end, s2_pos, s3_v, s3_end, s3_pos;
+    reg        s2_v, s2_end, s2_pos, s2_rl, s3_v, s3_end, s3_pos, s3_rl;
     reg [ 2:0] s2_cnt, s3_cnt;
-    reg [ 3:0] pv, pend, ppos;
+    reg [ 3:0] pv, pend, ppos, prl;
     reg [ 2:0] pcnt [0:3];
     integer k;
     always @(posedge clk) begin
-        s2_v <= s1_v; s2_end <= s1_end; s2_pos <= s1_pos; s2_cnt <= s1_cnt;
-        s3_v <= s2_v; s3_end <= s2_end; s3_pos <= s2_pos; s3_cnt <= s2_cnt;
-        pv[0] <= s3_v; pend[0] <= s3_end; ppos[0] <= s3_pos; pcnt[0] <= s3_cnt;
+        s2_v <= s1_v; s2_end <= s1_end; s2_pos <= s1_pos; s2_cnt <= s1_cnt; s2_rl <= s1_rl;
+        s3_v <= s2_v; s3_end <= s2_end; s3_pos <= s2_pos; s3_cnt <= s2_cnt; s3_rl <= s2_rl;
+        pv[0] <= s3_v; pend[0] <= s3_end; ppos[0] <= s3_pos; pcnt[0] <= s3_cnt; prl[0] <= s3_rl;
         for (k = 1; k < 4; k = k + 1) begin
             pv[k] <= pv[k-1]; pend[k] <= pend[k-1]; ppos[k] <= ppos[k-1]; pcnt[k] <= pcnt[k-1];
+            prl[k] <= prl[k-1];
         end
     end
 
@@ -304,7 +319,7 @@ module npu_ewise (
     // reads LA, port B reads LB. Writes never overlap compute reads.
     wire [31:0] q_word;        // requantized outputs, lane j in byte j
     wire [ 3:0] q_vs;          // all lanes agree; lane 0 is used
-    wire [19:0] q_tags;        // {cnt, end, pos} per lane; lane 0 is used
+    wire [23:0] q_tags;        // {cnt, rl, end, pos} per lane; lane 0 is used
     genvar j;
     generate for (j = 0; j < 4; j = j + 1) begin : g_lane
         (* ram_style = "block" *) reg [31:0] lut [0:511];
@@ -341,42 +356,81 @@ module npu_ewise (
             s7_v   <= (mode == 2'd0) ? s6_sum : s6_p[31:0];
         end
 
-        npu_requant #(.TAGW(5)) u_q (
+        npu_requant #(.TAGW(6)) u_q (
             .clk(clk), .in_valid(pv[3]), .in_acc(s7_v), .in_bias(32'd0),
-            .in_tag({pcnt[3], pend[3], ppos[3]}),
+            .in_tag({pcnt[3], prl[3], pend[3], ppos[3]}),
             .mult(cfg_mult), .lshift(ls), .rshift(rs), .zp(cfg_zp),
             .act_min(cfg_act_min), .act_max(cfg_act_max),
-            .out_valid(q_vs[j]), .out_q(q_word[8*j +: 8]), .out_tag(q_tags[5*j +: 5]));
+            .out_valid(q_vs[j]), .out_q(q_word[8*j +: 8]), .out_tag(q_tags[6*j +: 6]));
     end endgenerate
     wire       q_v   = q_vs[0];
-    wire [4:0] q_tag = q_tags[4:0];
+    wire [5:0] q_tag = q_tags[5:0];
 
     // collector: two issues fill one 8-byte segment. Bytes past cnt are left
     // over from earlier words; seg_nbytes keeps them from being written.
-    wire [2:0]  q_cnt = q_tag[4:2];
+    wire [2:0]  q_cnt = q_tag[5:3];
+    wire        q_rl  = q_tag[2];
     wire        q_end = q_tag[1];
     wire        q_pos = q_tag[0];
     reg  [63:0] col;
     wire [63:0] col_next = q_pos ? {q_word, col[31:0]} : {col[63:32], q_word};
+
+    // row sums: the valid bytes of each word (stage A), then the running sum
+    // of the row (stage B). |sum| <= 128 * 2048, so 20 bits are enough.
+    wire signed [7:0] qb0 = q_word[7:0],   qb1 = q_word[15:8];
+    wire signed [7:0] qb2 = q_word[23:16], qb3 = q_word[31:24];
+    reg               qa_v, qa_rl;
+    reg  signed [9:0] qa_sum;
+    reg  signed [19:0] row_acc;
+    wire signed [19:0] row_total = row_acc + qa_sum;
+    reg                sum_pend;   // a finished row sum waits for the writer port
+    reg  signed [19:0] sum_val;
+    reg  [31:0]        sum_ptr;
+    always @(posedge clk) begin
+        qa_v   <= q_v;
+        qa_rl  <= q_v && q_rl;
+        qa_sum <= qb0 + (q_cnt > 3'd1 ? qb1 : 8'sd0) + (q_cnt > 3'd2 ? qb2 : 8'sd0) +
+                  (q_cnt > 3'd3 ? qb3 : 8'sd0);
+    end
+
+    // Data segments have the port first (their bytes are only valid in this
+    // cycle); a pending row sum goes out in the next free cycle. With N >= 5
+    // a row has fewer data segments than cycles, so a sum always leaves
+    // before the next row's sum is ready.
+    wire data_emit = q_v && q_end && !noy;
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            col <= 0; mq_wp <= 0; mq_rp <= 0; seg_inflight <= 0;
+            col <= 0; mq_wp <= 0; mq_rp <= 0; seg_inflight <= 0; sum_ptr <= 0;
             seg_valid <= 1'b0; seg_addr <= 0; seg_nbytes <= 0; seg_data <= 0;
+            row_acc <= 0; sum_pend <= 1'b0; sum_val <= 0;
         end else begin
             seg_valid <= 1'b0;
-            seg_inflight <= seg_inflight + ((can_issue && seg_start) ? 4'd1 : 4'd0)
+            seg_inflight <= seg_inflight + (data_seg_issue ? 4'd1 : 4'd0)
+                                         + (sum_seg_issue ? 4'd1 : 4'd0)
                                          - (seg_valid ? 4'd1 : 4'd0);
-            if (can_issue && seg_start) mq_wp <= mq_wp + 3'd1;
-            if (start) begin mq_wp <= 0; mq_rp <= 0; end
-            if (q_v) begin
-                col <= col_next;
-                if (q_end) begin
-                    seg_valid  <= 1'b1;
-                    seg_addr   <= mq_addr[mq_rp];
-                    seg_nbytes <= {1'b0, q_pos, 2'b00} + {1'b0, q_cnt};
-                    seg_data   <= col_next;
-                    mq_rp <= mq_rp + 3'd1;
-                end
+            if (data_seg_issue) mq_wp <= mq_wp + 3'd1;
+            if (q_v) col <= col_next;
+            if (data_emit) begin
+                seg_valid  <= 1'b1;
+                seg_addr   <= mq_addr[mq_rp];
+                seg_nbytes <= {1'b0, q_pos, 2'b00} + {1'b0, q_cnt};
+                seg_data   <= col_next;
+                mq_rp <= mq_rp + 3'd1;
+            end else if (sum_pend) begin
+                seg_valid  <= 1'b1;
+                seg_addr   <= sum_ptr;
+                seg_nbytes <= 4'd4;
+                seg_data   <= {32'd0, {12{sum_val[19]}}, sum_val};
+                sum_ptr    <= sum_ptr + 32'd4;
+                sum_pend   <= 1'b0;
+            end
+            if (qa_v) begin
+                row_acc <= qa_rl ? 20'sd0 : row_total;
+                if (qa_rl && rsum) begin sum_pend <= 1'b1; sum_val <= row_total; end
+            end
+            if (start) begin
+                mq_wp <= 0; mq_rp <= 0; sum_ptr <= cfg_sum_addr;
+                row_acc <= 0; sum_pend <= 1'b0;
             end
         end
     end
@@ -389,12 +443,14 @@ module npu_ewise (
         if (!rst_n) begin
             busy <= 1'b0; done <= 1'b0; fin_cnt <= 0;
             bca <= 0; bcb <= 0; keep_lut <= 0; btab <= 0; mode <= 0; M <= 0; N <= 0; NW <= 0; ls <= 0; rs <= 0;
+            rsum <= 0; noy <= 0;
         end else begin
             done <= 1'b0;
             if (start) begin
                 busy <= 1'b1; fin_cnt <= 0;
                 bca <= cfg_flags[0]; bcb <= cfg_flags[1]; mode <= cfg_flags[3:2];
                 keep_lut <= cfg_flags[4]; btab <= cfg_flags[5];
+                rsum <= cfg_flags[6]; noy <= cfg_flags[7];
                 M <= cfg_m[11:0]; N <= cfg_n[11:0];
                 NW <= (cfg_n[11:0] + 12'd3) >> 2;
                 ls <= $signed(cfg_shift) > 0 ? cfg_shift[5:0] : 6'd0;

@@ -18,7 +18,9 @@
 // kernels (with the same reference fallback). So the output is bit-identical.
 // What it saves: nine interpreter steps and their per-op setup (done once in
 // Prepare here), and the two [R]-sized ops ADD / RSQRT, which become one
-// 256-entry table r = RSQRT(ADD(v, eps)) on the CPU.
+// 256-entry table r = RSQRT(ADD(v, eps)) on the CPU. sq itself is never
+// stored: the NPU sums its int8 values per row as it computes them (EWISE
+// row sums), which is all MEAN(sq) needs.
 //
 // Row sharing: row i of rg depends only on r[i], and row i of ms and t only on
 // (m[i], r[i]). These int8 values repeat a lot (for BERT, 4-22 distinct r
@@ -307,10 +309,13 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
   fast_row_sums_int8(x, R, C, sums);
   fast_mean_tail_lookup(sums, R, *d.mean_x, m);
   npu_note_cpu_write(m, R);
-  // a = sq = SQUARED_DIFFERENCE(x, m)
-  Step(d, kSqd, full, x, col, m, full, a);
+  // row sums of sq = SQUARED_DIFFERENCE(x, m); the NPU adds up its int8
+  // results without storing them (else sq goes to a and is summed from there)
+  if (!npu_binary_row_sums_int8(kStepOp[kSqd], d.p[kSqd], x, m, R, C, sums)) {
+    Step(d, kSqd, full, x, col, m, full, a);
+    fast_row_sums_int8(a, R, C, sums);
+  }
   // r = RSQRT(ADD(MEAN(sq), eps)), via v in the same buffer
-  fast_row_sums_int8(a, R, C, sums);
   fast_mean_tail_lookup(sums, R, *d.mean_sq, r);
   for (int i = 0; i < R; ++i) {
     const uint8_t v = (uint8_t)r[i];

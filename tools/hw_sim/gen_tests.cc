@@ -5,6 +5,7 @@
 //   mem.hex   initial memory image (byte per entry, "@addr" sparse format)
 //   cfg.hex   per case: 18 NPU registers + y_region_off + y_region_len (32-bit)
 //   exp.hex   expected y regions, concatenated (byte per entry)
+//   ncases.txt number of cases (run.sh hands it to the TB as NCASES)
 // Memory offsets are relative to MEM_BASE (0x60000000) in the TB.
 // =============================================================================
 #include <stdint.h>
@@ -56,6 +57,7 @@ struct ECase {
   int ys_pad;
   uint32_t amis, bmis, ymis;
   int btab_k;         // > 0: B row table over this many distinct B rows
+  int sums;           // 1: also write the int32 row sums, 2: row sums only (no Y)
 };
 
 static int gen_ewise(FILE* fc, FILE* fe, std::uniform_int_distribution<int>& b8) {
@@ -75,6 +77,14 @@ static int gen_ewise(FILE* fc, FILE* fe, std::uniform_int_distribution<int>& b8)
       {2,   7,  13, false, false, 17, 15, 3, 1, 2, 3, 3},   // odd sizes/alignment
       {0, 256,  64, false, true,  -1,  1, 0, 0, 0, 0, 5},   // max rows, B broadcast
       {1,   1, 512, false, false, -1, -1, 0, 0, 0, 0, 1},   // one row
+      // row sums (LayerNorm: sum of SQUARED_DIFFERENCE(x, m) per row)
+      {2, 125, 512, false, true,  -1,  1, 0, 0, 0, 0, 0, 2},  // sums only
+      {0, 125, 512, false, false, -1, -1, 0, 0, 0, 0, 0, 1},  // Y and sums
+      {1,   7,  13, false, false, 17, 15, 3, 1, 2, 3, 0, 1},  // odd sizes/alignment
+      {0, 300,   5, false, false, -1, -1, 0, 0, 0, 0, 0, 1},  // shortest rows with Y
+      {0, 300,   8, false, true,  -1,  1, 0, 1, 0, 0, 0, 1},  // one segment per row
+      {2,  30,   3, false, false, -1, -1, 0, 0, 0, 0, 0, 2},  // short rows, sums only
+      {1,  40, 512, true,  false,  1, -1, 0, 0, 0, 0, 9, 2},  // with a B row table
   };
   for (size_t ci = 0; ci < cs.size(); ++ci) {
     const ECase& c = cs[ci];
@@ -97,11 +107,15 @@ static int gen_ewise(FILE* fc, FILE* fe, std::uniform_int_distribution<int>& b8)
       }
     }
     const uint32_t ylen = (c.rows - 1) * ys + c.cols;
-    const uint32_t yg = alloc(ylen + 16, c.ymis), y = yg + 8;
+    // checked region: 8 guard bytes, Y, 8 guard bytes, then (4-aligned) the
+    // row sums and 8 more guard bytes
+    const uint32_t sum_off = ((16 + ylen + c.ymis + 3) & ~3u) - c.ymis;
+    const uint32_t rlen = c.sums ? sum_off + 4 * c.rows + 8 : ylen + 16;
+    const uint32_t yg = alloc(rlen, c.ymis), y = yg + 8;
     const uint32_t lut = alloc(2048, 0);
     for (uint32_t i = 0; i < alen; ++i) mem[a + i] = (uint8_t)b8(rng);
     for (uint32_t i = 0; i < blen; ++i) mem[b + i] = (uint8_t)b8(rng);
-    for (uint32_t i = 0; i < ylen + 16; ++i) mem[yg + i] = 0x5A;
+    for (uint32_t i = 0; i < rlen; ++i) mem[yg + i] = 0x5A;
     int32_t LA[256], LB[256];
     const int32_t range = c.mode == 1 ? 255 : (c.mode == 2 ? 60000 : (1 << 22));
     std::uniform_int_distribution<int32_t> ld(-range, range);
@@ -117,8 +131,9 @@ static int gen_ewise(FILE* fc, FILE* fe, std::uniform_int_distribution<int>& b8)
                                       : std::uniform_int_distribution<int>(-28, -16)(rng);
     const int32_t zp = std::uniform_int_distribution<int>(-128, 127)(rng);
     const int32_t lo = -128, hi = 127;
-    std::vector<uint8_t> yr(mem.begin() + yg, mem.begin() + yg + ylen + 16);
-    for (int r = 0; r < c.rows; ++r)
+    std::vector<uint8_t> yr(mem.begin() + yg, mem.begin() + yg + rlen);
+    for (int r = 0; r < c.rows; ++r) {
+      int32_t rsum = 0;
       for (int k = 0; k < c.cols; ++k) {
         const uint8_t av = mem[a + r * ars + (c.bca ? 0 : k)];
         const uint8_t bv = mem[b + brow[r] * brs + (c.bcb ? 0 : k)];
@@ -128,20 +143,25 @@ static int gen_ewise(FILE* fc, FILE* fe, std::uniform_int_distribution<int>& b8)
         else { int32_t d = LA[av] + LB[bv]; v = (int32_t)((uint32_t)d * (uint32_t)d); }
         int32_t o = npu_mbqm(v, mult, shift) + zp;
         o = o < lo ? lo : (o > hi ? hi : o);
-        yr[8 + r * ys + k] = (uint8_t)o;
+        if (c.sums != 2) yr[8 + r * ys + k] = (uint8_t)o;
+        rsum += (int8_t)o;
       }
+      if (c.sums)
+        for (int j = 0; j < 4; ++j) yr[sum_off + 4 * r + j] = (uint8_t)((uint32_t)rsum >> (8 * j));
+    }
     const uint32_t flags = (c.bca ? 1u : 0u) | (c.bcb ? 2u : 0u) | ((uint32_t)c.mode << 2) |
-                           (c.btab_k > 0 ? 32u : 0u);
+                           (c.btab_k > 0 ? 32u : 0u) | (c.sums ? 64u : 0u) |
+                           (c.sums == 2 ? 128u : 0u);
     uint32_t regs[18] = {MEM_BASE + a, (uint32_t)ars, MEM_BASE + b, (uint32_t)brs,
                          MEM_BASE + y, (uint32_t)ys, MEM_BASE + lut, flags,
                          (uint32_t)c.rows, c.btab_k > 0 ? MEM_BASE + tab : 0u,
-                         (uint32_t)c.cols, 0, 0,
+                         (uint32_t)c.cols, c.sums ? MEM_BASE + yg + sum_off : 0u, 0,
                          (uint32_t)mult, (uint32_t)shift, (uint32_t)zp, (uint32_t)lo, (uint32_t)hi};
     for (int i = 0; i < 18; ++i) fprintf(fc, "%08x\n", regs[i]);
-    fprintf(fc, "%08x\n%08x\n%08x\n", yg, ylen + 16, 2u);
+    fprintf(fc, "%08x\n%08x\n%08x\n", yg, rlen, 2u);
     for (uint8_t v : yr) fprintf(fe, "%02x\n", v);
-    printf("ewise case %zu: mode=%d rows=%d cols=%d btab=%d\n", ci, c.mode, c.rows, c.cols,
-           c.btab_k);
+    printf("ewise case %zu: mode=%d rows=%d cols=%d btab=%d sums=%d\n", ci, c.mode, c.rows,
+           c.cols, c.btab_k, c.sums);
   }
   return (int)cs.size();
 }
@@ -362,5 +382,8 @@ int main() {
     }
   fclose(fm);
   printf("ncases=%d mem_used=%u\n", nc, brk_off);
+  FILE* fn = fopen("ncases.txt", "w");  // run.sh passes it to the TB
+  fprintf(fn, "%d\n", nc);
+  fclose(fn);
   return 0;
 }

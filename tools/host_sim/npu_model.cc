@@ -76,9 +76,12 @@ void run_ewise() {
   const uint32_t mode = flags & (3u << 2);
   const uintptr_t* b_rows =
       (flags & NPU_EW_B_ROWS) ? (const uintptr_t*)regs[NPU_R_K] : nullptr;
+  int32_t* sums = (flags & NPU_EW_ROW_SUMS) ? (int32_t*)regs[NPU_R_X_OFF] : nullptr;
+  const bool no_y = flags & NPU_EW_NO_Y;
   if (rows < 1 || rows > NPU_EW_MAX_ROWS || cols < 1 || cols > NPU_EW_MAX_COLS ||
-      (b_rows && rows > NPU_EW_MAX_TABLE_ROWS)) {
-    fprintf(stderr, "NPU model: unsupported EWISE rows=%d cols=%d\n", rows, cols);
+      (b_rows && rows > NPU_EW_MAX_TABLE_ROWS) ||
+      (sums && !no_y && cols < NPU_EW_MIN_COLS_SUMS_AND_Y)) {
+    fprintf(stderr, "NPU model: unsupported EWISE rows=%d cols=%d flags=%u\n", rows, cols, flags);
     abort();
   }
   auto s18 = [](int32_t v) {  // the hardware multiplier sees 18-bit operands
@@ -90,6 +93,7 @@ void run_ewise() {
   };
   for (int r = 0; r < rows; ++r) {
     const int8_t* br = b_rows ? (const int8_t*)b_rows[r] : b + (size_t)r * bs;
+    int32_t row_sum = 0;
     for (int c = 0; c < cols; ++c) {
       const int32_t A = lut[(uint8_t)a[(size_t)r * as + (bca ? 0 : c)]];
       const int32_t B = lut[256 + (uint8_t)br[bcb ? 0 : c]];
@@ -104,8 +108,10 @@ void run_ewise() {
       }
       int32_t o = npu_mbqm(v, mult, shift) + zp;
       o = o < lo ? lo : (o > hi ? hi : o);
-      y[(size_t)r * ys + c] = (int8_t)o;
+      if (!no_y) y[(size_t)r * ys + c] = (int8_t)o;
+      row_sum += o;
     }
+    if (sums) sums[r] = row_sum;
   }
   ++g_ops;
 }

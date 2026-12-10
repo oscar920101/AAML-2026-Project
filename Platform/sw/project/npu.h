@@ -58,8 +58,11 @@
 //   MUL / SQD need |operand| < 2^17. Limits: rows <= 4095, cols <= 2048.
 //   B_ROWS: row r of B starts at T[r] (T = rows 32-bit addresses at K) instead
 //   of B + r*b_stride, so several rows can share one B row. rows <= 256.
+//   ROW_SUMS: int32 S[r] (S at X_OFF) = sum_c Y[r][c], the int8 outputs.
+//   Together with Y it needs cols >= 5; NO_Y: Y is not written.
 // registers: X_ADDR=A, X_STRIDE, W_ADDR=B, W_STRIDE, Y_ADDR, Y_STRIDE,
-//            B_ADDR=lut, FLAGS, M=rows, K=T, N=cols, MULT, SHIFT, ZP, ACT_MIN/MAX
+//            B_ADDR=lut, FLAGS, M=rows, K=T, N=cols, X_OFF=S, MULT, SHIFT, ZP,
+//            ACT_MIN/MAX
 #define NPU_EW_BCAST_A 1u
 #define NPU_EW_BCAST_B 2u
 #define NPU_EW_MODE_ADD (0u << 2)
@@ -67,6 +70,9 @@
 #define NPU_EW_MODE_SQD (2u << 2)
 #define NPU_EW_KEEP_LUT 16u
 #define NPU_EW_B_ROWS 32u
+#define NPU_EW_ROW_SUMS 64u
+#define NPU_EW_NO_Y 128u
+#define NPU_EW_MIN_COLS_SUMS_AND_Y 5
 #define NPU_EW_MAX_ROWS 4095
 #define NPU_EW_MAX_COLS 2048
 #define NPU_EW_MAX_TABLE_ROWS 256
@@ -127,6 +133,10 @@ struct NpuEwise {
   // cache maintenance); b_stride is unused.
   const uintptr_t* b_rows = nullptr;
   size_t b_len = 0;
+  // Optional row sums (NPU_EW_ROW_SUMS): row_sums[r] = sum of output row r.
+  // no_y: only the sums are written (y is unused).
+  int32_t* row_sums = nullptr;
+  bool no_y = false;
 };
 // Launch an elementwise op and wait for it (handles D-cache maintenance,
 // including the B row table).

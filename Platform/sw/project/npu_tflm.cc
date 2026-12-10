@@ -176,6 +176,22 @@ bool npu_binary_rows_int8(NpuBinOp op, const tflite::ArithmeticParams& p, const 
   return true;
 }
 
+bool npu_binary_row_sums_int8(NpuBinOp op, const tflite::ArithmeticParams& p,
+                              const int8_t* in1, const int8_t* in2_col, int rows, int cols,
+                              int32_t* sums) {
+  if (rows < 1 || rows > NPU_EW_MAX_ROWS || cols < 1 || cols > NPU_EW_MAX_COLS) return false;
+  NpuEwise e;
+  if (!set_op(op, p, &e)) return false;
+  e.a = in1; e.a_stride = cols; e.a_bcast = false; e.a_const = npu_is_model_const(in1);
+  e.b = in2_col; e.b_stride = 1; e.b_bcast = true; e.b_const = npu_is_model_const(in2_col);
+  e.y = nullptr; e.y_stride = cols; e.no_y = true;
+  e.row_sums = sums;
+  e.rows = rows; e.cols = cols;
+  npu_ewise(e);
+  ++g_npu_ew_calls;
+  return true;
+}
+
 static bool npu_binary_int8_impl(NpuBinOp op, const tflite::ArithmeticParams& p,
                                  const tflite::RuntimeShape& shape1, const int8_t* in1,
                                  const tflite::RuntimeShape& shape2, const int8_t* in2,
