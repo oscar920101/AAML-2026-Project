@@ -29,12 +29,10 @@ module data_block32B(
     input [2:0]word_offset, 
     input [31:0]cpu_data_i,
     input [255:0]mem_data_i,
-    output [31:0]cpu_data_o,
-    output [255:0]mem_data_o
+    output [255:0]mem_data_o    // whole line (loads: word picked in dcache_pro)
     );
     
     // parameter definition //
-    wire [7:0] word_ena = (1 << word_offset);
     wire [31:0] word_o [0:7];
     reg  [3:0] wea [0:7];
     reg [31:0] data_i[0:7];
@@ -97,7 +95,6 @@ module data_block32B(
     endgenerate
     
     // read policy //
-    assign cpu_data_o = word_o[word_offset];
     assign mem_data_o = {word_o[7],word_o[6],word_o[5],word_o[4],word_o[3],word_o[2],word_o[1],word_o[0]};
     
     

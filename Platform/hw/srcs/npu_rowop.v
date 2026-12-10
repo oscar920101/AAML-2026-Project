@@ -154,15 +154,25 @@ module npu_rowop (
     //            to rmax[slot].
     // rmax is written one cycle after the row counter moves, together with the
     // buffer write, so it is ready when ld_row_d (below) announces the row.
+    // The max of all four bytes and the max of the bytes in tmask (the row's
+    // last word) are both computed, and ld_last only picks one at the end
+    // (timing, 100 MHz: the ld_i == NWm1 compare used to mask the bytes in
+    // front of the compare tree).
     wire        ld_last = (ld_i == NWm1);   // NWm1 = NW - 1, registered (timing)
-    wire [ 3:0] ld_msk  = ld_last ? tmask : 4'hF;
     wire signed [7:0] lb0 = rd_data[ 7: 0];
-    wire signed [7:0] lb1 = ld_msk[1] ? rd_data[15: 8] : 8'sh80;
-    wire signed [7:0] lb2 = ld_msk[2] ? rd_data[23:16] : 8'sh80;
-    wire signed [7:0] lb3 = ld_msk[3] ? rd_data[31:24] : 8'sh80;
+    wire signed [7:0] lb1 = rd_data[15: 8];
+    wire signed [7:0] lb2 = rd_data[23:16];
+    wire signed [7:0] lb3 = rd_data[31:24];
+    wire signed [7:0] tb1 = tmask[1] ? lb1 : 8'sh80;
+    wire signed [7:0] tb2 = tmask[2] ? lb2 : 8'sh80;
+    wire signed [7:0] tb3 = tmask[3] ? lb3 : 8'sh80;
     wire signed [7:0] lm01 = (lb0 > lb1) ? lb0 : lb1;
     wire signed [7:0] lm23 = (lb2 > lb3) ? lb2 : lb3;
-    wire signed [7:0] lmw  = (lm01 > lm23) ? lm01 : lm23;
+    wire signed [7:0] tm01 = (lb0 > tb1) ? lb0 : tb1;
+    wire signed [7:0] tm23 = (tb2 > tb3) ? tb2 : tb3;
+    wire signed [7:0] lmw_all  = (lm01 > lm23) ? lm01 : lm23;
+    wire signed [7:0] lmw_tail = (tm01 > tm23) ? tm01 : tm23;
+    wire signed [7:0] lmw  = ld_last ? lmw_tail : lmw_all;
 
     reg               lw_v;       // stage 1 holds a row word
     reg               lw_first;   // ...that is the row's first word

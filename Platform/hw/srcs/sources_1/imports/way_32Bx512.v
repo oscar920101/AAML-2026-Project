@@ -35,9 +35,8 @@ module way_32Bx512(
     input [255:0]mem_data_i,
 	input vld_i,
 	input dty_i,
-    
-    output [31:0]cpu_data_o,
-    output [255:0]mem_data_o,
+
+    output [255:0]mem_data_o,   // whole line; dcache_pro picks the load word
     output vld_o,
     output dty_o,
     output [17:0]tag_o
@@ -69,7 +68,7 @@ module way_32Bx512(
     );
     
     tag_block18b t_arr (.clk(clk), .write(mem_wr), .index(index), .tag_i(tag_i), .tag_o(tag_o));
-    data_block32B d_arr (.clk(clk), .cpu_wr(cpu_wr), .mem_wr(mem_wr), .mask(mask), .index(index), .word_offset(word_offset), .cpu_data_i(cpu_data_i), .mem_data_i(mem_data_i), .cpu_data_o(cpu_data_o), .mem_data_o(mem_data_o));
+    data_block32B d_arr (.clk(clk), .cpu_wr(cpu_wr), .mem_wr(mem_wr), .mask(mask), .index(index), .word_offset(word_offset), .cpu_data_i(cpu_data_i), .mem_data_i(mem_data_i), .mem_data_o(mem_data_o));
     
     // input logic //
     

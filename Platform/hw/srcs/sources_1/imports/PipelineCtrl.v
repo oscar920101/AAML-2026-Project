@@ -78,10 +78,14 @@ module PipelineCtrl(
     // RAS.v/Backend_top.v): the front end is being speculatively redirected
     // this cycle, so whatever ID currently holds from the OLD (pre-redirect)
     // fetch stream is wrong-path and must be squashed/not-consumed exactly
-    // like a real redirect_flush -- this is never 1 on the same cycle as
-    // redirect_flush (RAS.v's predict_valid_o is gated by the same EX_clear
-    // that redirect_flush drives, so a real flush this cycle forces it low).
+    // like a real redirect_flush. It can coincide with redirect_flush (a
+    // wrong-path return in ID); ID is cleared either way.
     input  wire ras_redirect_valid_i,
+
+    // High the cycle after redirect_flush, when the frontend actually takes
+    // that redirect (Backend_top.v registers it for timing). Until then the
+    // frontend still hands out wrong-path instructions, so ID drops them.
+    input  wire ex_redirect_q_i,
 
     // ---- frontend handshake ----
     output wire req_inst_o,
@@ -137,15 +141,25 @@ wire admit_stall = EX_own_stall | admit_block_o;
 // still working on. Deliberately mirrors admit_stall's condition, not plain
 // mem_busy_i: EX must NOT bubble merely because mem is busy any more, since
 // an admitted independent instruction has to be free to keep computing.
-assign EX_clear = redirect_flush | admit_block_o;
+//
+// An EX redirect squashes the wrong path over two cycles (timing, 100 MHz:
+// redirect_flush reaches only EX's control bits, not ID's ~100 registers):
+//  - redirect cycle: EX_clear keeps ID's wrong-path instruction out of EX. ID
+//    itself may still advance, taking another wrong-path instruction.
+//  - next cycle (ex_redirect_q_i): EX_clear again keeps ID's content out of
+//    EX, and ID_en / ID_clear empty ID whether or not admission is blocked.
+//    The frontend takes the redirect on this same cycle.
+// The wrong-path instruction in ID can only stall admission or move the RAS
+// in between; RAS.v undoes that move on the next cycle.
+assign EX_clear = redirect_flush | admit_block_o | ex_redirect_q_i;
 
-// ID_en must also assert on a flush for the usual reason: PipelineRegister's
-// clear is subordinate to en, so without this a wrong-path instruction
-// sitting in ID while otherwise stalled would never actually be squashed --
-// it would just sit frozen and be admitted once the unrelated stall cleared.
+// ID_en also asserts on ex_redirect_q_i: PipelineRegister's clear is
+// subordinate to en, so without this a wrong-path instruction sitting in ID
+// while otherwise stalled would never actually be squashed -- it would just
+// sit frozen and be admitted once the unrelated stall cleared.
 assign pc_en    = ~admit_stall;
-assign ID_en    = (~admit_stall) | redirect_flush;
-assign ID_clear = redirect_flush | ras_redirect_valid_i;
+assign ID_en    = (~admit_stall) | ex_redirect_q_i;
+assign ID_clear = ras_redirect_valid_i | ex_redirect_q_i;
 
 // EX_MEM_Reg is the EX/MEM boundary register for three cases now, not two:
 //  - hold:   mem_busy_reg_i high -- frozen, same as before (the in-flight mem
@@ -178,11 +192,11 @@ assign MEM_clear = buffer_valid_i ? 1'b0 : ~EX_has_result;
 assign WB_en    = 1'b1;
 assign WB_clear = 1'b0;
 
-// No ~redirect_flush term (timing, 95 MHz): on a redirect_flush cycle
-// redirect_valid_o is also high, so the frontend queues flush (ibuf_flush)
-// on the same edge, and their flush has priority over pop (lB_queue.v). A
-// pop in that cycle therefore changes nothing. ID_en is ORed with
-// redirect_flush, so it is spelled out as ~admit_stall here.
+// No ~redirect_flush term (timing, 95 MHz): a pop on the redirect_flush cycle
+// only drops a wrong-path entry (ID is cleared), and on the next cycle the
+// frontend flushes its queues, with flush taking priority over pop
+// (IB_queue.v). ID_en is ORed with redirect_flush, so it is spelled out as
+// ~admit_stall here.
 //
 // Deliberately NOT also gated on ras_redirect_valid_i here (unlike
 // ID_clear below): req_inst_o fans out to every entry of the frontend's

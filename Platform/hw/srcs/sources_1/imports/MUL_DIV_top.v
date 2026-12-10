@@ -56,11 +56,11 @@ module MUL_DIV_top (
     SRTDivider m_SRTDivider(
         .clk(clk),
         .rst_n(rst_n),
-        .start(MUL_DIV_start & is_DIV),
-        .remainder(data1),
-        .divisor(data2),
+        .start_i(MUL_DIV_start & is_DIV),
+        .remainder_i(data1),
+        .divisor_i(data2),
 
-        .MUL_DIV_ctrl(MUL_DIV_ctrl),
+        .MUL_DIV_ctrl_i(MUL_DIV_ctrl),
 
         .DIV_out(DIV_out),
         .DIV_done(DIV_done)

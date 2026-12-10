@@ -13,24 +13,29 @@
 // ~rd_is_link), so the "rd=link AND rs1=link" far-call case falls cleanly
 // into is_call only, never mistaken for a return.
 //
-// en/clear are the SAME EX_en/EX_clear Exec.v's own PipelineRegisters use --
-// reusing them (rather than re-deriving a departure condition) guarantees
-// the stack only mutates, and predict_valid_o only pulses, on the exact
-// cycle ID's content is genuinely captured into EX: never repeated across a
-// stall cycle (en=0 holds), and never fired for a wrong-path instruction
-// about to be squashed (redirect_flush forces clear=1, which also blocks
-// mem-busy-blocked admission via the same EX_clear expression -- see
-// PipelineCtrl.v). This is also what keeps predict_valid_o mutually
-// exclusive with the same-cycle EX-side redirect_flush in Backend_top.v: a
-// real redirect_flush this cycle implies clear=1, which forces
-// predict_valid_o=0 here regardless of what ID currently holds.
+// The stack moves on the cycle ID's instruction is captured into EX: en is
+// Exec.v's EX_en, and hold is the admission block (PipelineCtrl.v's
+// admit_block_o), which also makes EX_clear capture a bubble instead.
+//
+// The other EX_clear term, an EX redirect (redirect_flush), is not looked at
+// here (timing, 100 MHz: branch compare -> stack pointer did not fit). On that
+// cycle ID holds a wrong-path instruction that may still push or pop. undo
+// comes one cycle later (Backend_top.v's ex_redirect_q) and puts sp back to its
+// value before that cycle. A wrong-path push only wrote stack[sp], which is
+// above the restored top, so the entries are already right. ID may hold
+// another wrong-path instruction on the undo cycle (PipelineCtrl.v); undo
+// keeps it from moving sp or writing an entry.
+//
+// A prediction is only a hint: EX checks every jalr target and redirects if it
+// was wrong (Backend_top.v), so the stack never affects correctness.
 module RAS #(
     parameter DEPTH = 8
 )(
     input  wire        clk,
     input  wire        rst_n,
     input  wire        en,
-    input  wire        clear,
+    input  wire        hold,
+    input  wire        undo,
 
     input  wire        id_valid,
     input  wire [31:0] id_inst,
@@ -39,17 +44,14 @@ module RAS #(
     input  wire [31:0] id_pc_p4,
 
     output wire        predict_valid_o,
-    output wire [31:0] predict_pc_o,
-    // predict_valid_o without the clear term: predict_valid_o ==
-    // predict_hint_o & ~clear. Lets Backend_top.v OR the RAS redirect into
-    // redirect_valid_o without going through clear's redirect_flush cone.
-    output wire        predict_hint_o
+    output wire [31:0] predict_pc_o
 );
 
 localparam PTR_W = $clog2(DEPTH + 1);
 
 reg [31:0] stack [0:DEPTH-1];
 reg [PTR_W-1:0] sp; // number of entries currently on the stack
+reg [PTR_W-1:0] sp_q; // sp one cycle ago, for undo
 
 wire is_jal      = (id_inst & `INST_JAL_MASK)  == `INST_JAL;
 wire is_jalr     = (id_inst & `INST_JALR_MASK) == `INST_JALR;
@@ -59,35 +61,40 @@ wire rs1_is_link = (id_rs1 == 5'd1) | (id_rs1 == 5'd5);
 wire is_call   = id_valid & (is_jal | is_jalr) & rd_is_link;
 wire is_return = id_valid & is_jalr & rs1_is_link & ~rd_is_link;
 
-wire fire = en & ~clear;
+wire fire = en & ~hold;
 
-assign predict_hint_o  = en & is_return & (sp != {PTR_W{1'b0}});
-assign predict_valid_o = predict_hint_o & ~clear;
+assign predict_valid_o = fire & is_return & (sp != {PTR_W{1'b0}});
 assign predict_pc_o    = stack[sp - 1'b1];
 
 // The entry above the top, stack[sp], is written for every call in ID, not
-// only when the push fires (timing: keeps en/clear, i.e. the stall and
-// redirect cones, off the 32-bit write enables). Only sp obeys fire, and an
-// entry at or above sp is never read before a firing push writes it again.
+// only when the push fires (timing: keeps en/hold, i.e. the stall cone, off
+// the 32-bit write enables). Only sp obeys fire, and an entry at or above sp
+// is never read before a firing push writes it again.
 always @(posedge clk) begin
-    if (is_call & (sp != DEPTH[PTR_W-1:0]))
+    if (is_call & ~undo & (sp != DEPTH[PTR_W-1:0]))
         stack[sp] <= id_pc_p4;
 end
 
 always @(posedge clk or negedge rst_n) begin
     if (~rst_n) begin
-        sp <= {PTR_W{1'b0}};
-    end else if (fire) begin
-        if (is_call) begin
-            // Silently saturate on overflow (deeper call nesting than
-            // DEPTH): the newest call's return address is simply not
-            // tracked, so its eventual return falls back to the normal
-            // EX-verified flush -- a missed prediction opportunity, not a
-            // correctness risk.
-            if (sp != DEPTH[PTR_W-1:0])
-                sp <= sp + 1'b1;
-        end else if (is_return & (sp != {PTR_W{1'b0}})) begin
-            sp <= sp - 1'b1;
+        sp   <= {PTR_W{1'b0}};
+        sp_q <= {PTR_W{1'b0}};
+    end else begin
+        sp_q <= sp;
+        if (undo) begin
+            sp <= sp_q;
+        end else if (fire) begin
+            if (is_call) begin
+                // Silently saturate on overflow (deeper call nesting than
+                // DEPTH): the newest call's return address is simply not
+                // tracked, so its eventual return falls back to the normal
+                // EX-verified flush -- a missed prediction opportunity, not a
+                // correctness risk.
+                if (sp != DEPTH[PTR_W-1:0])
+                    sp <= sp + 1'b1;
+            end else if (is_return & (sp != {PTR_W{1'b0}})) begin
+                sp <= sp - 1'b1;
+            end
         end
     end
 end

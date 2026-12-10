@@ -161,8 +161,10 @@ wire fencei_flush = EX_pc_valid_out && EX_done && EX_fetch_invalid_out;
 
 wire redirect_flush = control_mispredict | fencei_flush;
 
-// RAS speculative redirect -- see RAS.v's header comment for why this is
-// guaranteed mutually exclusive with redirect_flush firing the same cycle.
+// RAS speculative redirect (RAS.v). It does not look at redirect_flush, so on
+// an EX redirect cycle it may fire for the wrong-path return in ID: the
+// frontend then follows it for one cycle, until ex_redirect_q below overrides
+// it, and ID_clear drops that return.
 wire ras_predict_valid;
 wire [31:0] ras_predict_pc;
 
@@ -176,19 +178,39 @@ wire EX_has_result = EX_done && EX_pc_valid_out && EX_is_impl_out;
 // works from, and the enables/clears it hands back.
 wire pc_en, ID_en, ID_clear, EX_en, EX_clear, MEM_en, MEM_clear, WB_en, WB_clear;
 
-// Timing (70 MHz): ras_predict_valid = ras_hint & ~EX_clear
-// = ras_hint & ~(redirect_flush | admit_block), so
-// redirect_flush | ras_predict_valid == redirect_flush | (ras_hint & ~admit_block).
-// The right-hand form keeps the branch-compare -> redirect_flush cone one LUT
-// away from the frontend instead of routing it back through RAS's clear.
-wire ras_hint, admit_block;
-wire ras_redirect_nf = ras_hint & ~admit_block;
-assign redirect_valid_o = redirect_flush | ras_redirect_nf;
-assign redirect_pc_o    = redirect_flush
-    ? (control_mispredict ? control_next_pc : EX_pc_p4_out)
-    : ras_predict_pc;
+wire admit_block;
 
-assign invalidate_o = fencei_flush;
+// Timing (100 MHz): the EX redirect (branch compare -> mispredict) reaches the
+// frontend one cycle late, from registers. In one cycle the compare plus the
+// net to the frontend's PC, queues and I-cache FSM did not fit. The frontend
+// simply sees the redirect one cycle later. ID and EX drop the wrong path on
+// that cycle too (PipelineCtrl.v, ex_redirect_q_i). Each EX redirect costs one
+// more cycle. The RAS redirect still goes straight through: it starts from ID
+// registers and is short. If a wrong-path return in ID fires it on the same
+// cycle as ex_redirect_q, ex_redirect_q's PC wins below.
+reg        ex_redirect_q;
+reg [31:0] ex_redirect_pc_q;
+reg        ex_invalidate_q;
+always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+        ex_redirect_q   <= 1'b0;
+        ex_invalidate_q <= 1'b0;
+    end else begin
+        ex_redirect_q   <= redirect_flush;
+        ex_invalidate_q <= fencei_flush;
+    end
+end
+always @(posedge clk)
+    ex_redirect_pc_q <= control_mispredict ? control_next_pc : EX_pc_p4_out;
+
+// max_fanout (timing, 100 MHz): this drives about 200 loads in the frontend
+// (PC, instruction queues, I-cache FSM). Synthesis replicates it.
+(* max_fanout = 32 *) wire redirect_valid_w;
+assign redirect_valid_w = ex_redirect_q | ras_predict_valid;
+assign redirect_valid_o = redirect_valid_w;
+assign redirect_pc_o    = ex_redirect_q ? ex_redirect_pc_q : ras_predict_pc;
+
+assign invalidate_o = ex_invalidate_q;
 
 // fence.i redirects/invalidates the I-cache from EX, but the stored code may still
 // sit dirty in the D-cache: block I-cache refills until MEM's clean_all walk is done.
@@ -205,12 +227,32 @@ assign ifetch_hold_o = fencei_wait;
 
 // Never allocate/train JALR in the predictor or BTB. Its dynamic target is
 // resolved by the forwarded ALU operands in EX on every execution.
-assign resolve_valid_o     = control_resolved && !EX_is_jalr;
-assign resolve_is_branch_o = control_resolved && EX_is_br_out;
-assign resolve_is_jump_o   = control_resolved && EX_is_j_out && !EX_is_jalr;
-assign resolve_taken_o     = control_taken;
-assign resolve_pc_o        = EX_pc_out;
-assign resolve_target_o    = control_target;
+// Registered (timing, 100 MHz: branch compare -> BTB counters did not fit):
+// the BTB is trained one cycle later, which only affects prediction.
+reg        resolve_valid_q, resolve_is_branch_q, resolve_is_jump_q, resolve_taken_q;
+reg [31:0] resolve_pc_q, resolve_target_q;
+always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+        resolve_valid_q     <= 1'b0;
+        resolve_is_branch_q <= 1'b0;
+        resolve_is_jump_q   <= 1'b0;
+    end else begin
+        resolve_valid_q     <= control_resolved && !EX_is_jalr;
+        resolve_is_branch_q <= control_resolved && EX_is_br_out;
+        resolve_is_jump_q   <= control_resolved && EX_is_j_out && !EX_is_jalr;
+    end
+end
+always @(posedge clk) begin
+    resolve_taken_q  <= control_taken;
+    resolve_pc_q     <= EX_pc_out;
+    resolve_target_q <= control_target;
+end
+assign resolve_valid_o     = resolve_valid_q;
+assign resolve_is_branch_o = resolve_is_branch_q;
+assign resolve_is_jump_o   = resolve_is_jump_q;
+assign resolve_taken_o     = resolve_taken_q;
+assign resolve_pc_o        = resolve_pc_q;
+assign resolve_target_o    = resolve_target_q;
 
 PipelineCtrl m_PipelineCtrl(
     .redirect_flush (redirect_flush), .inst_rdy_i     (inst_rdy_i),
@@ -219,8 +261,8 @@ PipelineCtrl m_PipelineCtrl(
     .mem_writeback_valid_i (mem_writeback_valid),
     .buffer_valid_i (buffer_pending_now_or_soon), .ID_is_mem_op_i (ID_is_mem_op),
     .ID_load_use_hazard_i (ID_reads_pending_load),
-    // only ever ORed with redirect_flush (ID_clear), so the flush-free form is equivalent
-    .ras_redirect_valid_i (ras_redirect_nf),
+    .ras_redirect_valid_i (ras_predict_valid),
+    .ex_redirect_q_i      (ex_redirect_q),
 
     .req_inst_o (req_inst_o),
     .pc_en      (pc_en),
@@ -254,17 +296,16 @@ Decode m_ID(
     .is_npu_o        (is_npu), .bypass_sel_o    (bypass_sel), .fetch_invalid_o (fetch_invalid), .is_impl_o       (is_impl)
 );
 
-// en / clear reuse EX_en / EX_clear so the stack only mutates -- and
-// ras_predict_valid only pulses -- on the exact cycle ID's content is
-// genuinely captured into EX (see RAS.v's header comment).
+// The stack moves when ID's instruction is admitted into EX (EX_en, not
+// admit_block). A move made by a wrong-path instruction on an EX redirect cycle
+// is undone the cycle after (ex_redirect_q); see RAS.v's header comment.
 RAS m_RAS(
     .clk        (clk), .rst_n      (rst_n),
-    .en         (EX_en), .clear      (EX_clear),
+    .en         (EX_en), .hold       (admit_block), .undo       (ex_redirect_q),
     .id_valid   (ID_pc_valid_out), .id_inst    (ID_inst_out),
     .id_rd      (decode_rd), .id_rs1     (decode_rs1),
     .id_pc_p4   (ID_pc_p4_out),
-    .predict_valid_o (ras_predict_valid), .predict_pc_o    (ras_predict_pc),
-    .predict_hint_o  (ras_hint)
+    .predict_valid_o (ras_predict_valid), .predict_pc_o    (ras_predict_pc)
 );
 
 // Prediction metadata follows the same enables and clears as the instruction
@@ -278,10 +319,20 @@ PipelineRegister #(.WIDTH(1)) m_ID_pred_taken (
 // Whether the instruction currently sitting in ID (the next admission
 // candidate) is itself a mem op -- PipelineCtrl needs this to keep blocking
 // admission of a second mem op while an earlier one is still in flight.
-// Gated on ID_pc_valid_out so a bubble/invalid ID slot never reads as a
-// false positive.
-wire ID_is_mem_op = ID_pc_valid_out & (mem_wr_en | mem_rd_en |
-    (mem_ctrl[1:0] == 2'b11) | (mem_ctrl[2:1] == 2'b11));
+// Timing (100 MHz): predecoded from the opcode before the ID register and
+// registered with the same en/clear as ID's valid bit, instead of decoded from
+// ID's instruction (that decode sat in front of admission -> req_inst ->
+// instruction queue pointers). LOAD, STORE and MISC-MEM cover every mem op
+// (loads, stores, cbo.*, fence.i). The extra ones (plain fence, reserved
+// funct3) only make admission wait for an in-flight access, which is safe.
+wire [6:0] inst_opcode = inst_i[6:0];
+wire       inst_is_mem_op = inst_rdy_i & ((inst_opcode == 7'b0000011) |
+    (inst_opcode == 7'b0100011) | (inst_opcode == 7'b0001111));
+wire       ID_is_mem_op;
+PipelineRegister #(.WIDTH(1)) m_ID_is_mem_op (
+    .clk(clk), .rst_n(rst_n), .clear(ID_clear), .en(ID_en),
+    .data_i(inst_is_mem_op), .data_o(ID_is_mem_op)
+);
 
 // Whether the ID candidate has a genuine load-use hazard against a pending
 // load, checked against BOTH of the two places that load's rd can be sitting

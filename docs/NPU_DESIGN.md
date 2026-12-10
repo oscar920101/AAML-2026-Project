@@ -2,7 +2,7 @@
 
 How the accelerator works, how to build and test it, and where the remaining
 time goes. Cycle counts are for one inference (`public_test_0`) on the Arty
-A7-100T (65 MHz, then 70, 75, 80, 85, 90 and 95 MHz in the last rows). All results are
+A7-100T (65 MHz, then 70, 75, 80, 85, 90, 95 and 100 MHz in the last rows). All results are
 bit-exact with the golden outputs.
 
 | Version | Cycles / inference | What changed |
@@ -32,21 +32,21 @@ bit-exact with the golden outputs.
 | + LayerNorm dedup tables kept between calls | 19.0 M | no per-call clear, tables stay cached |
 | + 85 MHz (D-cache index, no back-to-back memory admission) | 19.2 M | 5.9% shorter period, +0.5% cycles |
 | + 90 MHz (D-cache bypass enable, dedicated branch-target adder) | 19.2 M | 5.6% shorter period |
-| + 95 MHz (two-stage multiplier, delayed D-cache store write) | **19.3 M** | 5.3% shorter period, +0.24% cycles |
+| + 95 MHz (two-stage multiplier, delayed D-cache store write) | 19.3 M | 5.3% shorter period, +0.24% cycles |
 
 Full grading-style run (`make run`, 8,000,000-byte arena, unmodified
-`build_SoC.tcl`, WNS +0.023 ns at 95 MHz):
+`build_SoC.tcl`, WNS +0.079 ns at 100 MHz):
 
 | Samples | Result | Cycles |
 |---|---|---|
-| 0–4 | all PASS | 19.3 M, 19.0 M, 19.1 M, 19.2 M, 19.3 M |
-| Total | 5 / 5 PASS | **95.8 M** (1.008 s) |
+| 0–4 | all PASS | 19.4 M, 19.1 M, 19.2 M, 19.3 M, 19.4 M |
+| Total | 5 / 5 PASS | **96.2 M** (0.962 s) |
 
 Per-round history, including failed attempts, is in [`NOTES.md`](../NOTES.md).
 The rules for which files may change are in [`CLAUDE.md`](../CLAUDE.md).
 
 The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
-(about 4,049 s), so this is about 4,000x faster in wall-clock time.
+(about 4,049 s), so this is about 4,200x faster in wall-clock time.
 
 ## 1. Overview
 
@@ -117,11 +117,11 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
 * ROWSUM writes one int32 sum per row. MEAN uses it; its float tail stays on
   the CPU.
 
-### Resources and timing (post-route, 95 MHz)
+### Resources and timing (post-route, 100 MHz)
 * The NPU uses 13.1 K LUT, 11.2 K FF, 65 RAMB36, 25 RAMB18 and 226 of the
   240 DSPs (70 MHz figures; the 75/80 MHz changes add a few registers).
-* WNS is +0.023 ns at 95 MHz with the course's unmodified `build_SoC.tcl`
-  (which must not be changed). At 90 MHz it was +0.119 ns, at 85 MHz +0.045 ns (+0.205 ns for
+* WNS is +0.079 ns at 100 MHz with the course's unmodified `build_SoC.tcl`
+  (which must not be changed). At 95 MHz it was +0.023 ns, at 90 MHz +0.119 ns, at 85 MHz +0.045 ns (+0.205 ns for
   the same logic before dead code was removed: placement noise). At 80 MHz
   it was +0.248 ns; +0.337 ns before the EWISE B row table
   (builds vary by about ±0.3 ns). It was +0.045 ns at 80 MHz before the EX
@@ -179,6 +179,24 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
   - Besides golden, a temporary CPU stress test (random M-extension ops with
     edge operands; mixed-width stores and loads with evictions) matched the
     host on every checksum.
+* Fixes that made 100 MHz fit (from −0.753 ns over builds a–i; README lists
+  them per file). The wall was branch compare → mispredict → frontend
+  (PC, instruction queues, I-cache FSM), ID's and EX's ~400 clear/enable
+  loads, the RAS pointer and the BTB counters, about 0.9 ns too long:
+  - The EX redirect, `fence.i` invalidate and BTB training reach the
+    frontend from registers one cycle later (+1 cycle per mispredict).
+  - ID and EX drop the wrong path on the cycle after the redirect
+    (`ex_redirect_q`), so the compare drives only EX's control bits; EX
+    bubbles keep their wide data registers; the RAS undoes a wrong-path
+    move one cycle later.
+  - Smaller ones: ID's memory-op flag predecoded before the ID register;
+    ALU shift amount and subtract carry; divider input stage; ROWOP tail
+    mask in parallel; D-cache load word mux, store write without the other
+    way's compare, two-cycle `COH`; I-cache tag/valid read through a
+    register.
+  - Board: 96,245,415 cycles (+0.48%), 962 ms. Golden plus the CPU stress
+    test, extended with control flow (recursion deeper than the RAS,
+    indirect calls, data-dependent branches).
 * The provided CPU's register file used to be written on the falling edge, so
   regfile → ID logic (e.g. the speculative `jalr` target adder) was a
   half-cycle path and the SoC's worst path (−0.002 ns with the NPU added).
@@ -405,6 +423,7 @@ NOTES.md.
 | SQD, SUB | 1.0 M, 0.8 M | LayerNorm is MEAN, SQD, MEAN, ADD, RSQRT, MUL ×3, SUB, ADD: about 15 passes over a 64 KB tensor. A fused LayerNorm epilogue op would remove most of them. |
 
 * **Clock:** allowed in 5 MHz steps via `PLATFORM_CLOCK_HZ` in
-  `Platform/sw/app/platform_config.h`. Slack must stay ≥ 0. 95 MHz has
-  +0.023 ns. 100 MHz needs about 0.53 ns more on every path above that
-  slack, and builds vary by about ±0.3 ns (section 2).
+  `Platform/sw/app/platform_config.h`. Slack must stay ≥ 0. 100 MHz has
+  +0.079 ns. 105 MHz shortens the period by 0.48 ns, so it would need about
+  0.4 ns more on every path above that slack, and builds vary by about
+  ±0.3 ns (section 2).

@@ -53,8 +53,8 @@ module dcache_pro(
 	// NPU hardware coherence: drop line coh_line_i ({tag, index}) from both
 	// ways (valid and dirty cleared, no writeback) before the NPU overwrites
 	// it. Taken only in IDLE with no CPU request that cycle; the requester
-	// guarantees none can arrive during the one-cycle COH state (see
-	// Backend_top.v). coh_ack_o pulses for that cycle.
+	// guarantees none can arrive during the COH / COH_WR states (see
+	// Backend_top.v). coh_ack_o pulses in COH_WR.
 	input coh_req_i,
 	input [26:0] coh_line_i,
 	output coh_ack_o,
@@ -102,7 +102,6 @@ module dcache_pro(
     reg exception_saf;
     
     
-    wire [31:0]cpu_data_o1,cpu_data_o0;
     wire [255:0]mem_data_o1,mem_data_o0;
 	
 	// hold signal //
@@ -150,16 +149,23 @@ module dcache_pro(
 	parameter CL_WM = 8;        // fence.i walk: write that line to memory
 	parameter CL_WMEND = 9;     // fence.i walk: wait for the write response, then clear dirty
 	parameter CL_DONE = 10;     // fence.i walk: all 512 sets clean
-	parameter COH = 11;         // NPU line invalidation (one cycle)
+	parameter COH = 11;         // NPU line invalidation: compare the tags
+	parameter COH_WR = 12;      // ...and clear the matching way's valid/dirty
 
     reg [3:0]cs, ns;
 
-	// NPU invalidation: compare the requested tag with both ways at its index
+	// NPU invalidation: compare the requested tag with both ways at its index.
+	// The compare is registered and the clear lands one cycle later (timing,
+	// 100 MHz: tag RAM read -> compare -> dirty RAM write enable did not fit).
+	// coh_line_i stays put until coh_ack_o (npu_axi_wr.v).
 	wire [17:0] coh_tag = coh_line_i[26:9];
 	wire [8:0]  coh_idx = coh_line_i[8:0];
-	wire coh_m0 = vld_0 & (tag_0 == coh_tag);
-	wire coh_m1 = vld_1 & (tag_1 == coh_tag);
-	assign coh_ack_o = (cs == COH);
+	reg coh_m0, coh_m1;
+	always@(posedge clk)begin
+		coh_m0 <= vld_0 & (tag_0 == coh_tag);
+		coh_m1 <= vld_1 & (tag_1 == coh_tag);
+	end
+	assign coh_ack_o = (cs == COH_WR);
 
 	// fence.i whole-cache writeback walk state
 	reg [8:0]walk_idx;
@@ -232,7 +238,7 @@ module dcache_pro(
 	// path, so the selection is registered from the next state instead:
 	//   idx_cpu_w0/w1 == (cs == IDLE): read the CPU request's index idx_i
 	//   idx_alt       == the index of every other state (same as before):
-	//                    hold_idx_i (WM..RECOMP), walk_idx (CL_*), coh_idx (COH)
+	//                    hold_idx_i (WM..RECOMP), walk_idx (CL_*), coh_idx (COH*)
 	// Each way has its own copy of the select bit, so each way gets its own
 	// index mux and net. CL_DONE, EXC and the IDLE->IDLE cases read
 	// a don't-care index (nothing is written there).
@@ -264,6 +270,7 @@ module dcache_pro(
 			                      coh_idx;                                           // -> COH
 			CL_SCAN, CL_WM, CL_WMEND:
 			         idx_alt_nx = walk_idx_nx;
+			COH:     idx_alt_nx = coh_idx;
 			default: idx_alt_nx = hold_idx_i;
 		endcase
 	end
@@ -339,7 +346,8 @@ module dcache_pro(
 					else
 						ns = CL_WMEND;
 			CL_DONE: ns = IDLE;
-			COH:     ns = IDLE;
+			COH:     ns = COH_WR;
+			COH_WR:  ns = IDLE;
 			default:ns = IDLE;
 		endcase
 	end
@@ -374,12 +382,16 @@ module dcache_pro(
 					// else if(writeback_i) begin
 						// ns = (match1 & dty_1 | match0 & dty_0) ? WM : IDLE;
 					// end
-					else if(hit)begin
-						do_lru = 1;
+					else begin
+						// A store writes the way it matched. Not gated by hit
+						// (timing, 100 MHz): with no match both bits are 0
+						// anyway, and the gate put the other way's tag compare
+						// in front of each way's write enables.
 						cpu_wr = {cpu_req_wr & match1,cpu_req_wr & match0};
 						dty_i = cpu_req_wr;
 						wr_dty = cpu_wr;
-						data_vld = 1;
+						do_lru = hit;
+						data_vld = hit;
 					end
 			WMEND: 	if(wm_complete & wm_success)begin //update cache block&status
 						wr_dty = (hold_wb | hold_flush) ? {hold_match1, hold_match0} : {lru_q, ~lru_q};
@@ -399,7 +411,7 @@ module dcache_pro(
 				        {exception_saf,exception_laf} = {hold_cpu_wr,~hold_cpu_wr};
 			CL_WMEND: if(wm_complete)   // clear dirty even on a failed write, so the walk always terminates
 						wr_dty = {walk_way, ~walk_way};
-			COH: begin            // vld_i = dty_i = 0: clear both bits of a matching way
+			COH_WR: begin         // vld_i = dty_i = 0: clear both bits of a matching way
 						wr_vld = {coh_m1, coh_m0};
 						wr_dty = {coh_m1, coh_m0};
 					end
@@ -462,7 +474,7 @@ module dcache_pro(
 			cache_mask = 0;
 			cache_mem_data_i = rm_data;
 			cache_cpu_data_i = 0;end
-		else if(cs == COH)begin
+		else if(cs == COH || cs == COH_WR)begin
 			cache_tag_i = coh_tag;
 			cache_ofs_i = 0;
 			cache_mask = 0;
@@ -529,8 +541,16 @@ module dcache_pro(
 			data_o_sel <= match1;
     end
 
+	// Load data (timing, 100 MHz): way and word are picked by one 16:1 mux
+	// from both ways' whole lines, with registered selects: data_o_sel (above)
+	// and the word offset of the cycle the RAMs were read (cache_ofs_i, the
+	// request's offset in IDLE and hold_word_ofs in RECOMP). The old 8:1 word
+	// mux in each way followed by a 2:1 way mux was three LUT levels.
+	reg [2:0] rd_word_q;
+	always@(posedge clk) rd_word_q <= cache_ofs_i;
+	wire [511:0] rd_lines = {mem_data_o1, mem_data_o0};
     always@(*)begin
-            cpu_data_o = data_o_sel ? cpu_data_o1 : cpu_data_o0;
+            cpu_data_o = rd_lines[{data_o_sel, rd_word_q} * 32 +: 32];
     end
 	
 	always@(posedge clk or negedge rst_n)begin
@@ -559,7 +579,6 @@ module dcache_pro(
         .word_offset(cache_ofs_i),
         .cpu_data_i(cache_cpu_data_i),
         .mem_data_i(cache_mem_data_i),
-        .cpu_data_o(cpu_data_o0),
         .mem_data_o(mem_data_o0),
         .vld_o(vld_0),
         .dty_o(dty_0),
@@ -580,7 +599,6 @@ module dcache_pro(
         .word_offset(cache_ofs_i),
         .cpu_data_i(cache_cpu_data_i),
         .mem_data_i(cache_mem_data_i),
-        .cpu_data_o(cpu_data_o1),
         .mem_data_o(mem_data_o1),
         .vld_o(vld_1),
         .dty_o(dty_1),

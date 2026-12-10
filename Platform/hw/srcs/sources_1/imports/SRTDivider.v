@@ -1,15 +1,32 @@
 module SRTDivider (
     input clk,
     input rst_n,
-    input start,
-    input wire [31:0] remainder,
-    input wire [31:0] divisor,
+    input start_i,
+    input wire [31:0] remainder_i,
+    input wire [31:0] divisor_i,
 
-    input wire [2:0] MUL_DIV_ctrl,
+    input wire [2:0] MUL_DIV_ctrl_i,
 
     output wire [31:0] DIV_out,
     output wire DIV_done
 );
+
+    // Input stage (timing, 100 MHz): operands and control are registered
+    // before the absolute value and normalization, which used to follow EX's
+    // forwarding mux in the same cycle. One more cycle per divide; like the
+    // other stages it is clocked every cycle and start walks along with it.
+    reg  [31:0] remainder, divisor;
+    reg  [2:0]  MUL_DIV_ctrl;
+    reg         start;
+    always @(posedge clk) begin
+        remainder    <= remainder_i;
+        divisor      <= divisor_i;
+        MUL_DIV_ctrl <= MUL_DIV_ctrl_i;
+    end
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) start <= 1'b0;
+        else        start <= start_i;
+    end
 
     // start
     wire unsign;

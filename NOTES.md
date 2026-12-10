@@ -31,6 +31,7 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
 | 19 | 2026-12-10 | exp/clock85 → main | 85 MHz. CPU: D-cache RAM index taken directly from MEM's two address registers by a per-way registered select; no second memory instruction admitted behind an in-flight one (the confirmed-hit shortcut put the tag compare on the instruction-queue enables); RAS uses `EX_clear`. | 95,405,955 (1122 ms) | 85 MHz | +0.045 ns (`out_v11_85.bit`) | Kept: 5/5 PASS, −5.4% (main 1186 ms; +0.5% cycles). Builds a/b/c: −0.212, −0.188, +0.205 ns (see notes). |
 | 20 | 2026-12-10 | exp/clock90 → main | 90 MHz. CPU: D-cache data RAM read-during-write bypass registers address match and write enable separately (`extract_reset = "no"`); branch / JAL / JALR target from a dedicated adder instead of the ALU output. README states the custom model and memory layout explicitly. | 95,562,040 (1061 ms) | 90 MHz | +0.119 ns (`out_v12_90.bit`) | Kept: 5/5 PASS, −5.4% (main 1122 ms). Builds a/b: −0.164 ns (see notes). |
 | 21 | 2026-12-10 | exp/clock95 → main | 95 MHz. CPU: two-stage multiplier (+1 cycle per MUL); `req_inst` without the redirect term; refill/write-back states use a registered LRU bit; D-cache store hits write the data RAM one cycle later from registered copies. Dev tool: `run_board.py` warm runs write back the D-cache first. | 95,789,010 (1008 ms) | 95 MHz | +0.023 ns (`out_v13_95.bit`) | Kept: 5/5 PASS, −5.0% (main 1061 ms; +0.24% cycles). Builds a/b/c: −0.425, −0.233, −0.428 ns (see notes). |
+| 22 | 2026-12-10 | exp/clock100 → main | 100 MHz. CPU: EX redirect, `fence.i` invalidate and BTB training reach the frontend one cycle later from registers (+1 cycle per mispredict); ID and EX drop the wrong path on the next cycle; EX bubbles clear only control bits; RAS undoes wrong-path moves; I-cache tag/valid read through a register; D-cache `COH` in two cycles; smaller ALU / divider / D-cache / ROWOP fixes. | 96,245,415 (962 ms) | 100 MHz | +0.079 ns (`out_v14_100.bit`) | Kept: 5/5 PASS, −4.6% (main 1008 ms; +0.48% cycles). Builds a–h: −0.753 … −0.031 ns (see notes). |
 
 ## Notes
 
@@ -406,6 +407,52 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
     unaffected: after `make prog` only the boot ROM has run, then `make run`
     resets and uploads the whole image; emulated exactly at 95 MHz
     (configure, DTR reset, full upload, `t`): see below.
+- Round 22 (100 MHz, exp/clock100). Nine builds; the failing paths moved
+  around between builds (placement noise about ±0.3 ns), so fixes were kept
+  as long as the structure they removed was real.
+  - a (round-21 RTL): −0.753 ns, 89 endpoints. EX → EX/MEM through the
+    ALU's negated shift amount; MEM → WB load word select; D-cache → WB;
+    EX → pending buffer (two adder chains for SUB); EX forwarding → divider
+    abs/normalize; ROWOP `NWm1` compare in front of the byte max.
+  - b (shift amount from `InB`, ADD/SUB one chain with `invB` as carry-in;
+    divider input stage, +1 cycle per divide; ROWOP all-bytes and tail max
+    in parallel; D-cache load word from a registered offset): −0.529 ns.
+    Left: D-cache → WB, and branch compare → redirect → frontend.
+  - c (load word as one 16:1 mux over both ways' lines; `max_fanout = 32`
+    on `redirect_valid`): −0.895 ns, 353 endpoints. Every top group was the
+    same structure: forwarding mux → branch compare → `br_taken` →
+    `redirect_flush` (fanout 144) → EX_clear (292 loads) or the frontend
+    (PC, queue pointers, I-cache FSM, 1.3–1.8 ns nets). Replication did not
+    help: the I-cache sits far from EX.
+  - d: the EX redirect (valid, PC, `fence.i` invalidate) goes to the
+    frontend from registers, one cycle later; ID is also cleared on that
+    cycle. EX bubbles clear only valid/control bits (~270 data flops no
+    longer on EX_clear). −0.269 ns, 27 endpoints. Board: 5/5 PASS,
+    about 96.1 M cycles (+0.35%), 961 ms.
+  - e: D-cache `COH` split into compare (registered) and clear; RAS no
+    longer looks at `redirect_flush` (moves on `EX_en & ~admit_block`, and
+    `undo` restores the pointer on the next cycle); ID's memory-op flag
+    predecoded from the opcode before the ID register. −0.031 ns, 4
+    endpoints (store hit → dirty-bit write enable through the other way's
+    compare). Board: 5/5 PASS, 96,240,819 cycles.
+  - f: store writes not gated by `hit` (each way's enable needs only its own
+    match). −0.353 ns: now `redirect_flush` → ID_en (CE of ~100 ID flops).
+  - g: ID no longer sees `redirect_flush`: on the redirect cycle EX_clear
+    keeps ID's instruction out of EX; on the next cycle `ex_redirect_q`
+    empties ID (enable and clear) and bubbles EX again. The RAS stack write
+    is blocked on the undo cycle too. −0.090 ns (I-cache index → valid
+    array → hit → FSM). Board: 5/5 PASS, 96,239,716 cycles.
+  - h: I-cache tag and valid read through a register (like its data BRAM;
+    `hit` already required the index to be the previous cycle's), valid
+    written with tag/data in UPDATE so RECOMP reads the new line. −0.316 ns:
+    branch compare → BTB counters. Board: 5/5 PASS.
+  - i: BTB training (`resolve_*`) registered. **+0.079 ns.** Board: 5/5
+    PASS, 96,245,415 cycles (+0.48% vs round 21), 962 ms.
+  - Extra check (branch, RAS and cache behavior changed): the temporary
+    stress menu test from round 21, extended with control flow (recursion
+    up to depth 19 against the 8-entry RAS with data-dependent second
+    calls, indirect calls through a table, 400k data-dependent branches and
+    a switch), matched the host build on every checksum.
 - Findings 2026-12-09 night (not implemented):
   - **Padding skip is not exact for this model.** SUB(1, mask) has scale
     39.2 / zp 127, so mask 0 and mask 1 quantize to the same value (127). The
