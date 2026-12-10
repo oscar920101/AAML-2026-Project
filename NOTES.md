@@ -28,6 +28,7 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
 | 16 | 2026-12-10 | exp/wr-coalesce80 → main | NPU write engine merges aligned 8-byte segments of one 32-byte line into one burst (≤ 8 beats); FIFO entries hold a line; `seg_space` counts the merge buffer. CPU: EX forwarding select computed in ID from the next MEM / WB state and registered; I-cache output register loads in every IDLE cycle. | 98,854,893 (1235 ms) | 80 MHz | +0.337 ns | Kept: 5/5 PASS, −3.4% (main 1278 ms). Earlier: 75 MHz alone 1360 ms vs 1397 ms (+0.011 ns); 80 MHz without the forwarding change −0.267 / −0.494 ns. |
 | 17 | 2026-12-10 | exp/ln-dedup → main | EWISE B row table (flag 5, table address in reg 9): B row r read from T[r]. LayerNorm computes `r·γ` once per distinct `r` and `m·r·γ`, `β − m·r·γ` once per distinct (`m`, `r`); `x·rg` and `xs + t` read those rows through the table. Driver: `npu_binary_rows_int8()`, `npu_binary_supported()`; EWISE register writes and op setup shared. | 95,087,362 (1188 ms) | 80 MHz | +0.248 ns | Kept: 5/5 PASS, −3.8% (main 1235 ms). Host sim identical on 200 random inputs; NPU testbench (6 new table cases, STALL 0/1) passes. |
 | 18 | 2026-12-10 | exp/ln-cpu → main | LayerNorm row dedup: the r → index and (m, r) → pair lookup tables are static and kept between calls; an entry is valid only if it carries the current call's 16-bit stamp. No 1.5 KB stack clear per call, and the tables stay in the D-cache. | 94,899,534 (1186 ms) | 80 MHz | +0.248 ns (same bitstream `out_v10_80.bit`) | Kept: 5/5 PASS, −0.2% (main 1188 ms). The dedup step was ~12.6 K cycles per LayerNorm (see notes). |
+| 19 | 2026-12-10 | exp/clock85 → main | 85 MHz. CPU: D-cache RAM index taken directly from MEM's two address registers by a per-way registered select; no second memory instruction admitted behind an in-flight one (the confirmed-hit shortcut put the tag compare on the instruction-queue enables); RAS uses `EX_clear`. | 95,405,955 (1122 ms) | 85 MHz | +0.045 ns (`out_v11_85.bit`) | Kept: 5/5 PASS, −5.4% (main 1186 ms; +0.5% cycles). Builds a/b/c: −0.212, −0.188, +0.205 ns (see notes). |
 
 ## Notes
 
@@ -330,6 +331,24 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
   persistent stamped tables: −188 K cycles over 5 samples (~5.5 K per
   LayerNorm). Running the dedup on the CPU while the NPU computes `xs` would
   hide the rest, but that is the async-NPU change the user has to decide on.
+- Round 19 (85 MHz). Three builds:
+  - a (round-16 hardware, 85 MHz): −0.212 ns. Worst paths: D-cache index
+    (MEM's address mux → the cache's index mux, fanout 176) → tag RAM →
+    compare → hit → `mem_confirmed_hit` → `admit_stall` → `req_inst` →
+    instruction-queue CE.
+  - b (index from registers: `idx_fast_i` / `idx_slow_i` chosen by a
+    per-way register of MEM's next-cycle select): −0.188 ns, 18 paths, all
+    still tag compare → `mem_confirmed_hit` (1.27 ns of route) →
+    admission → instruction-queue CE.
+  - c (also drop the confirmed-hit admission shortcut, so a second memory
+    instruction waits for the first one): +0.205 ns. Board: 5/5 PASS,
+    95,635,959 cycles (+0.6% vs round 17's 95.09 M), 1125 ms.
+  - d (c with the dead logic removed: `mem_confirmed_hit_o`, RAS's own
+    clear; the RAS now uses `EX_clear`, which is the same signal): +0.045 ns
+    (placement noise; same logic). Board with round-18 software: 5/5 PASS,
+    95,405,955 cycles, 1122 ms. Merged (`out_v11_85.bit`).
+  - Next limit, if 90 MHz is tried: the remaining paths have not been
+    analyzed yet; each 5 MHz step is about 5.6% shorter period.
 - Findings 2026-12-09 night (not implemented):
   - **Padding skip is not exact for this model.** SUB(1, mask) has scale
     39.2 / zp 127, so mask 0 and mask 1 quantize to the same value (127). The

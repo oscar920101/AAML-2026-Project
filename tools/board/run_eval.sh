@@ -6,7 +6,7 @@
 #
 #   env (all optional):
 #     DEFS      extra APP_DEFINES, e.g. "-DOP_PROFILE -DMODEL_SAMPLE_LIMIT=1"
-#     BIT       bitstream (default: $FINAL/out_v10_80.bit, the current main's)
+#     BIT       bitstream (default: $FINAL/out_v11_85.bit, the current main's)
 #     LOG_DIR   where logs go (default: $FINAL/logs/runs)
 #     RISCV_BIN RISC-V gcc bin directory (default: the course toolchain in $HOME)
 #     VIVADO_SETTINGS  Vivado settings64.sh (default: ~/Xilinx/Vivado/2024.1/...)
@@ -20,7 +20,7 @@ set -u
 NAME=${1:?usage: run_eval.sh <name>}
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 FINAL=$(dirname "$ROOT")
-BIT=${BIT:-$FINAL/out_v10_80.bit}
+BIT=${BIT:-$FINAL/out_v11_85.bit}
 LOG_DIR=${LOG_DIR:-$FINAL/logs/runs}
 RISCV_BIN=${RISCV_BIN:-$HOME/riscv64-unknown-elf-gcc-10.1.0-2020.08.2-x86_64-linux-ubuntu14/bin}
 VIVADO_SETTINGS=${VIVADO_SETTINGS:-$HOME/Xilinx/Vivado/2024.1/settings64.sh}

@@ -174,14 +174,14 @@ wire EX_has_result = EX_done && EX_pc_valid_out && EX_is_impl_out;
 // All flow control lives in PipelineCtrl; these are the raw conditions it
 // works from, and the enables/clears it hands back.
 wire pc_en, ID_en, ID_clear, EX_en, EX_clear, MEM_en, MEM_clear, WB_en, WB_clear;
-wire ras_clear;
 
-// Timing (70 MHz): ras_predict_valid = ras_hint & ~(redirect_flush | ras_block),
-// so redirect_flush | ras_predict_valid == redirect_flush | (ras_hint & ~ras_block).
+// Timing (70 MHz): ras_predict_valid = ras_hint & ~EX_clear
+// = ras_hint & ~(redirect_flush | admit_block), so
+// redirect_flush | ras_predict_valid == redirect_flush | (ras_hint & ~admit_block).
 // The right-hand form keeps the branch-compare -> redirect_flush cone one LUT
 // away from the frontend instead of routing it back through RAS's clear.
-wire ras_hint, ras_block;
-wire ras_redirect_nf = ras_hint & ~ras_block;
+wire ras_hint, admit_block;
+wire ras_redirect_nf = ras_hint & ~admit_block;
 assign redirect_valid_o = redirect_flush | ras_redirect_nf;
 assign redirect_pc_o    = redirect_flush
     ? (control_mispredict ? control_next_pc : EX_pc_p4_out)
@@ -217,7 +217,6 @@ PipelineCtrl m_PipelineCtrl(
     .mem_busy_i     (mem_pending_now_or_soon), .mem_busy_reg_i (mem_busy),
     .mem_writeback_valid_i (mem_writeback_valid),
     .buffer_valid_i (buffer_pending_now_or_soon), .ID_is_mem_op_i (ID_is_mem_op),
-    .mem_confirmed_hit_i (mem_confirmed_hit),
     .ID_load_use_hazard_i (ID_reads_pending_load),
     // only ever ORed with redirect_flush (ID_clear), so the flush-free form is equivalent
     .ras_redirect_valid_i (ras_redirect_nf),
@@ -228,7 +227,7 @@ PipelineCtrl m_PipelineCtrl(
     .EX_en      (EX_en),  .EX_clear  (EX_clear),
     .MEM_en     (MEM_en), .MEM_clear (MEM_clear),
     .WB_en      (WB_en),  .WB_clear  (WB_clear),
-    .ras_clear_o (ras_clear), .ras_block_o (ras_block)
+    .admit_block_o (admit_block)
 );
 
 wire        ID_pc_valid_out;
@@ -254,17 +253,12 @@ Decode m_ID(
     .is_npu_o        (is_npu), .bypass_sel_o    (bypass_sel), .fetch_invalid_o (fetch_invalid), .is_impl_o       (is_impl)
 );
 
-// en reuses EX_en so the stack only mutates -- and ras_predict_valid only
-// pulses -- on the exact cycle ID's content is genuinely captured into EX
-// (see RAS.v's header comment). clear uses ras_clear, a pessimistic version
-// of EX_clear with the mem_confirmed_hit_i-dependent (dcache-tag-compare-
-// depth) term dropped -- see PipelineCtrl.v's ras_clear_o comment for the
-// safety argument (never less restrictive than EX_clear, so no double-fire
-// risk; the only cost is an occasional missed prediction, never a wrong
-// execution result, since EX_jalr_mispredicted's fallback still applies).
+// en / clear reuse EX_en / EX_clear so the stack only mutates -- and
+// ras_predict_valid only pulses -- on the exact cycle ID's content is
+// genuinely captured into EX (see RAS.v's header comment).
 RAS m_RAS(
     .clk        (clk), .rst_n      (rst_n),
-    .en         (EX_en), .clear      (ras_clear),
+    .en         (EX_en), .clear      (EX_clear),
     .id_valid   (ID_pc_valid_out), .id_inst    (ID_inst_out),
     .id_rd      (decode_rd), .id_rs1     (decode_rs1),
     .id_pc_p4   (ID_pc_p4_out),
@@ -282,13 +276,9 @@ PipelineRegister #(.WIDTH(1)) m_ID_pred_taken (
 
 // Whether the instruction currently sitting in ID (the next admission
 // candidate) is itself a mem op -- PipelineCtrl needs this to keep blocking
-// admission of a second mem op while an earlier one is still in flight,
-// UNLESS the earlier one is a confirmed cache hit (mem_confirmed_hit, see
-// MEM.v): a hit retires on a fixed, known schedule, so a second mem op can
-// ride the exact same drain timing the buffer-based non-mem relaxation
-// already uses, without needing its own buffer slot. A miss still fully
-// serializes, since its duration is unknown. Gated on ID_pc_valid_out so a
-// bubble/invalid ID slot never reads as a false positive.
+// admission of a second mem op while an earlier one is still in flight.
+// Gated on ID_pc_valid_out so a bubble/invalid ID slot never reads as a
+// false positive.
 wire ID_is_mem_op = ID_pc_valid_out & (mem_wr_en | mem_rd_en |
     (mem_ctrl[1:0] == 2'b11) | (mem_ctrl[2:1] == 2'b11));
 
@@ -465,14 +455,9 @@ wire        pending_mem_cacheable;
 // a second result while buffer_valid is set, so this is defensive, not
 // load-bearing). Drain the moment mem frees EX_MEM_Reg back up.
 //
-// ~EX_is_mem_op: a second mem op admitted via the confirmed-hit relaxation
-// (see ID_is_mem_op_i/mem_confirmed_hit_i in PipelineCtrl.v) also produces a
-// genuine EX_has_result while mem_busy is still 1 for the FIRST op -- but it
-// must never land in this buffer. It has its own dedicated drain timing
-// (rides mem_writeback_valid_i straight into normal_capture, see
-// PipelineCtrl.v's mem_hold), and this buffer only ever holds one slot's
-// worth of a non-mem result at a time; without this mask the second mem op
-// would wrongly consume that slot instead.
+// ~EX_is_mem_op: a mem op's result never goes through this buffer (it
+// reaches EX_MEM_Reg through MEM.v). PipelineCtrl no longer admits a second
+// mem op while one is in flight, so this mask is defensive as well.
 wire buffer_wr_en = mem_busy & EX_has_result & ~buffer_valid & ~EX_is_mem_op;
 wire buffer_drain = buffer_valid & ~mem_busy;
 
@@ -574,6 +559,8 @@ wire        exm_fast_in = (exm_rd_in | exm_wr_in) & exm_c_in & ~exm_misal_in;
 wire        MEM_mem_fast;
 PipelineRegister #(.WIDTH(1)) r_MEM_fast (.clk(clk), .rst_n(rst_n), .clear(MEM_clear), .en(MEM_en),
     .data_i(exm_fast_in), .data_o(MEM_mem_fast));
+// its value after the next edge (same rule), for MEM.v's D-cache index select
+wire        MEM_mem_fast_next = MEM_en ? (~MEM_clear & exm_fast_in) : MEM_mem_fast;
 
 // NPU dispatch is decoupled from NPU_start_raw by one cycle so NPU always
 // samples registered, forward-mux-free operands. Root cause: NPU's own
@@ -624,6 +611,8 @@ MUL_DIV_top m_MUL_DIV_top(
 // is the whole memory subsystem interface -- one request in, one completion out.
 wire        mem_hit;
 wire [31:0] mem_dcache_daddr, mem_dcache_data;
+wire [ 8:0] mem_dcache_idx_fast, mem_dcache_idx_slow;
+wire        mem_dcache_idx_fast_nx;
 wire [ 3:0] mem_dcache_mask;
 wire        mem_dcache_req_rd, mem_dcache_req_wr;
 wire        mem_dcache_flush, mem_dcache_invalidate, mem_dcache_writeback, mem_dcache_clean_all;
@@ -637,10 +626,6 @@ wire        mem_writeback_valid;
 // since EX_MEM_Reg now stays frozen on that same info for the whole window.
 wire        mem_busy;
 
-// High while the in-flight access is a fast-path op confirmed to be a cache
-// hit -- lets PipelineCtrl.v admit a second mem op back-to-back instead of
-// fully serializing (see MEM.v's mem_confirmed_hit_o header comment).
-wire        mem_confirmed_hit;
 wire [31:0] dcache_in_value_i;
 wire        dcache_in_valid_i;
 wire        dcache_hit_o;
@@ -658,15 +643,16 @@ MEM m_MEM (
     .reg_mem_ctrl_i      (MEM_mem_ctrl), .reg_mem_addr_i      (MEM_mem_addr),
     .reg_mem_data_wr_i   (MEM_mem_data_wr), .reg_mem_mask_i      (MEM_mem_mask),
     .reg_mem_cacheable_i (MEM_mem_cacheable),
-    .reg_mem_fast_i      (MEM_mem_fast),
+    .reg_mem_fast_i      (MEM_mem_fast), .reg_mem_fast_next_i (MEM_mem_fast_next),
 
     .mem_writeback_value_o (mem_writeback_value), .mem_writeback_valid_o (mem_writeback_valid),
     .mem_hit_o             (mem_hit),
 
     .mem_busy_o          (mem_busy),
-    .mem_confirmed_hit_o (mem_confirmed_hit),
 
     .dcache_daddr_o      (mem_dcache_daddr), .dcache_data_o       (mem_dcache_data),
+    .dcache_idx_fast_o   (mem_dcache_idx_fast), .dcache_idx_slow_o (mem_dcache_idx_slow),
+    .dcache_idx_fast_nx_o (mem_dcache_idx_fast_nx),
     .dcache_mask_o       (mem_dcache_mask), .dcache_req_rd_o     (mem_dcache_req_rd),
     .dcache_req_wr_o     (mem_dcache_req_wr), .dcache_flush_o      (mem_dcache_flush),
     .dcache_invalidate_o (mem_dcache_invalidate), .dcache_writeback_o  (mem_dcache_writeback),
@@ -729,6 +715,8 @@ wire dcache_coh_req = coh_req_i & ~mem_busy;
 dcache_pro m_dcache (
     .coh_req_i         (dcache_coh_req), .coh_line_i        (coh_line_i), .coh_ack_o         (coh_ack_o),
     .clk               (clk), .rst_n             (rst_n), .cpu_daddr_i       (mem_dcache_daddr),
+    .idx_fast_i        (mem_dcache_idx_fast), .idx_slow_i (mem_dcache_idx_slow),
+    .idx_fast_nx_i     (mem_dcache_idx_fast_nx),
     .cpu_data_i        (mem_dcache_data), .mask_i            (mem_dcache_mask), .cpu_req_wr        (mem_dcache_req_wr),
     .cpu_req_rd        (mem_dcache_req_rd), .cpu_data_o        (dcache_in_value_i), .dcache_rdy_o      (),
     .dcache_data_vld_o (dcache_in_valid_i), .d_exception       (), .hit_o             (dcache_hit_o), .invalidate_i      (mem_dcache_invalidate),

@@ -26,6 +26,13 @@ module dcache_pro(
     
 	// cpu interface //
 	input [31:0] cpu_daddr_i,
+	// cpu_daddr_i's index bits come from one of two registers:
+	// cpu_daddr_i[13:5] == (sel ? idx_fast_i : idx_slow_i), where sel is the
+	// value idx_fast_nx_i had one cycle earlier. Used only for the RAM index
+	// (timing); everything else reads cpu_daddr_i.
+	input [8:0] idx_fast_i,
+	input [8:0] idx_slow_i,
+	input       idx_fast_nx_i,
     input [31:0]cpu_data_i,
     input [3:0]mask_i,
     input cpu_req_wr,
@@ -229,8 +236,25 @@ module dcache_pro(
 	// Each way has its own copy of the select bit, so each way gets its own
 	// index mux and net. CL_DONE, EXC and the IDLE->IDLE cases read
 	// a don't-care index (nothing is written there).
+	// In IDLE, idx_i itself is taken apart again (idx_fast_i / idx_slow_i and a
+	// per-way copy of their select), so the whole index is one LUT of
+	// registers instead of MEM's address mux followed by this one.
 	(* dont_touch = "true" *) reg idx_cpu_w0;
 	(* dont_touch = "true" *) reg idx_cpu_w1;
+	(* dont_touch = "true" *) reg idx_fast_w0;
+	(* dont_touch = "true" *) reg idx_fast_w1;
+	always@(posedge clk or negedge rst_n)begin
+		if(!rst_n)begin
+			idx_fast_w0 <= 1'b0;
+			idx_fast_w1 <= 1'b0;
+		end
+		else begin
+			idx_fast_w0 <= idx_fast_nx_i;
+			idx_fast_w1 <= idx_fast_nx_i;
+		end
+	end
+	wire [8:0] idx_i_w0 = idx_fast_w0 ? idx_fast_i : idx_slow_i;
+	wire [8:0] idx_i_w1 = idx_fast_w1 ? idx_fast_i : idx_slow_i;
 	reg [8:0] idx_alt;
 	reg [8:0] idx_alt_nx;
 	always@(*)begin
@@ -255,8 +279,8 @@ module dcache_pro(
 			idx_alt    <= idx_alt_nx;
 		end
 	end
-	wire [8:0] cache_idx_w0 = idx_cpu_w0 ? idx_i : idx_alt;
-	wire [8:0] cache_idx_w1 = idx_cpu_w1 ? idx_i : idx_alt;
+	wire [8:0] cache_idx_w0 = idx_cpu_w0 ? idx_i_w0 : idx_alt;
+	wire [8:0] cache_idx_w1 = idx_cpu_w1 ? idx_i_w1 : idx_alt;
     
 	// state transfer //
     always@(*)begin

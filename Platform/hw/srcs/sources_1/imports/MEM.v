@@ -58,6 +58,7 @@ module MEM
     ,input   [ 3:0]  reg_mem_mask_i
     ,input           reg_mem_cacheable_i // classified in Exec.v now, held by EX_MEM_Reg
     ,input           reg_mem_fast_i      // fast-path class of the held fields, registered in Backend_top.v
+    ,input           reg_mem_fast_next_i // reg_mem_fast_i after the next clock edge
 
     // ---- completion to WB -------------------------------------------------
     ,output  [31:0]  mem_writeback_value_o
@@ -68,20 +69,13 @@ module MEM
     // admission/load-use interlocks ------------------------------------
     ,output          mem_busy_o         // high from dispatch until mem_writeback_valid_o
 
-    // High whenever the in-flight access is a fast-path op that is ALSO
-    // known to be a cache hit -- i.e. guaranteed to retire on a fixed,
-    // 1-cycle-away schedule, unlike a miss (unknown duration) or a slow-path
-    // op. Lets PipelineCtrl.v admit a second mem op back-to-back instead of
-    // fully serializing, without needing any new in-flight tracking: by the
-    // time the second op's own request reaches dcache_pro.v, the first one
-    // has already vacated EX_MEM_Reg on the exact same schedule (see
-    // Backend_top.v's mem_writeback_valid_i-gated drain), so no extra buffer
-    // slot is needed for this specific case the way an independent non-mem
-    // instruction needs one.
-    ,output          mem_confirmed_hit_o
-
     // ---- dcache_pro.v -----------------------------------------------------
     ,output  [31:0]  dcache_daddr_o
+    // dcache_daddr_o[13:5] == (previous dcache_idx_fast_nx_o ? idx_fast : idx_slow),
+    // for dcache_pro.v's registered index select (timing)
+    ,output  [ 8:0]  dcache_idx_fast_o
+    ,output  [ 8:0]  dcache_idx_slow_o
+    ,output          dcache_idx_fast_nx_o
     ,output  [31:0]  dcache_data_o
     ,output  [ 3:0]  dcache_mask_o
     ,output          dcache_req_rd_o
@@ -241,27 +235,6 @@ always @(posedge clk_i or negedge rst_i) begin
         mem_fast_active <= 1'b0;
 end
 
-// ---- confirmed-hit pulse for the back-to-back-mem-op admission relax ------
-// Deliberately a single-cycle pulse, exactly the one cycle dcache_hit_i
-// genuinely describes *this* access (dispatch_is_fast; a miss immediately
-// takes cs out of IDLE and hit_i stops being meaningful afterward) -- NOT
-// held for the rest of the in-flight window the way mem_fast_active is.
-//
-// This matters for more than just "when is it known": EX_MEM_Reg only has
-// one slot, so at most ONE second mem op can ever be let in ahead of the
-// first one's own drain. A second mem op admitted off this pulse lands in EX
-// exactly one cycle later, i.e. on the very cycle the first op's
-// mem_writeback_valid_i fires and frees EX_MEM_Reg (see PipelineCtrl.v's
-// mem_hold) -- a perfect handoff. If this stayed asserted for the whole
-// mem_fast_active window instead, it would keep admitting a THIRD, FOURTH...
-// mem op on every subsequent cycle before the second one has even reached
-// EX_MEM_Reg, with nowhere for their results to go (mem ops are deliberately
-// excluded from the pending buffer -- see buffer_wr_en's ~EX_is_mem_op mask
-// in Backend_top.v) -- silently dropping them. Confirmed by simulation: the
-// held version does exactly this and loses a third back-to-back load's
-// result; the single-cycle pulse throttles to one admission per handoff.
-assign mem_confirmed_hit_o = dispatch_is_fast & dcache_hit_i;
-
 // ---- request-side mux: fast path drives dcache_pro.v, holding the address
 // for the whole in-flight window (needed for a HIT specifically: dcache_pro's
 // cs never leaves IDLE on a hit, so its word-select mux re-reads cpu_daddr_i
@@ -272,6 +245,12 @@ assign mem_confirmed_hit_o = dispatch_is_fast & dcache_hit_i;
 // way the old mem_fast_addr_p/mem_fast_mask_p family required.
 wire mem_fast_hold = dispatch_is_fast | mem_fast_active;
 assign dcache_daddr_o  = mem_fast_hold ? reg_mem_addr_i    : mmu_dcache_addr;
+// mem_fast_hold of the next cycle, from the update rules of req_p,
+// reg_mem_fast_i (reg_mem_fast_next_i) and mem_fast_active above
+assign dcache_idx_fast_nx_o = (req_i & reg_mem_fast_next_i) | dispatch_is_fast |
+                              (mem_fast_active & ~dcache_resp_valid_i);
+assign dcache_idx_fast_o = reg_mem_addr_i[13:5];
+assign dcache_idx_slow_o = mmu_dcache_addr[13:5];
 assign dcache_data_o   = mem_fast_hold ? reg_mem_data_wr_i : mmu_dcache_data;
 assign dcache_mask_o   = mem_fast_hold ? reg_mem_mask_i    : mmu_dcache_mask;
 assign dcache_req_rd_o = dispatch_is_fast ? reg_mem_rd_i   : mmu_dcache_rd;
