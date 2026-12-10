@@ -698,6 +698,7 @@ MEM m_MEM (
     .reg_mem_cacheable_i (MEM_mem_cacheable),
     .reg_mem_fast_i      (MEM_mem_fast), .reg_mem_fast_next_i (MEM_mem_fast_next),
 
+    .idle_value_i          (MEM_result),
     .mem_writeback_value_o (mem_writeback_value), .mem_writeback_valid_o (mem_writeback_valid),
     .mem_hit_o             (mem_hit),
 
@@ -757,7 +758,9 @@ wire        wb_pc_valid   = MEM_pc_valid;
 wire [31:0] wb_pc_p4      = MEM_pc_p4;
 wire [4:0]  wb_rd         = MEM_rd;
 wire        wb_reg_wr_en  = mem_writeback_valid ? MEM_mem_rd_en : MEM_reg_wr_en;
-wire [31:0] wb_result     = mem_writeback_valid ? mem_writeback_value : MEM_result;
+// = mem_writeback_valid ? (access value) : MEM_result wherever wb_reg_wr_en
+// is 1; MEM.v selects it from registered state (timing, see MEM.v).
+wire [31:0] wb_result     = mem_writeback_value;
 
 // NPU line invalidations: the NPU only raises coh_req_i while the CPU is
 // stalled in an NPU WAIT (EX holds the WAIT, so no new mem op can be

@@ -229,9 +229,12 @@ ForwardUnit m_Forward(
     .WB_rd(WB_rd_next_i),   .WB_fwd_en(WB_fwd_en_next_i),
     .EX_fwd_sel1(fwd1_sel_next), .EX_fwd_sel2(fwd2_sel_next)
 );
+// Like the data registers above, a bubble's select is never observed (all
+// operand uses are gated by its cleared control bits), so it is not cleared:
+// this keeps EX_clear (from the branch compare) off its D input (100 MHz).
 wire [1:0] EX_fwd1_sel;
 wire [1:0] EX_fwd2_sel;
-PipelineRegister #(.WIDTH(4))  reg_fwd_sel   (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en),
+PipelineRegister #(.WIDTH(4))  reg_fwd_sel   (.clk(clk), .rst_n(rst_n), .clear(1'b0), .en(en),
     .data_i({fwd1_sel_next, fwd2_sel_next}), .data_o({EX_fwd1_sel, EX_fwd2_sel}));
 
 wire [31:0] current_fwd_data1;

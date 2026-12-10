@@ -33,20 +33,22 @@ bit-exact with the golden outputs.
 | + 85 MHz (D-cache index, no back-to-back memory admission) | 19.2 M | 5.9% shorter period, +0.5% cycles |
 | + 90 MHz (D-cache bypass enable, dedicated branch-target adder) | 19.2 M | 5.6% shorter period |
 | + 95 MHz (two-stage multiplier, delayed D-cache store write) | 19.3 M | 5.3% shorter period, +0.24% cycles |
+| + 100 MHz (registered EX redirect, two-cycle wrong-path squash) | 19.4 M | 5.0% shorter period, +0.48% cycles |
+| + 4-lane EWISE | 19.1 M | broadcast-input passes (LayerNorm `x − m`, attention pre-chain, GATHER copies) at 4 elements/cycle |
 
 Full grading-style run (`make run`, 8,000,000-byte arena, unmodified
-`build_SoC.tcl`, WNS +0.079 ns at 100 MHz):
+`build_SoC.tcl`, WNS +0.022 ns at 100 MHz):
 
 | Samples | Result | Cycles |
 |---|---|---|
-| 0–4 | all PASS | 19.4 M, 19.1 M, 19.2 M, 19.3 M, 19.4 M |
-| Total | 5 / 5 PASS | **96.2 M** (0.962 s) |
+| 0–4 | all PASS | 19.1 M, 18.8 M, 19.0 M, 19.0 M, 19.1 M |
+| Total | 5 / 5 PASS | **95.1 M** (0.950 s) |
 
 Per-round history, including failed attempts, is in [`NOTES.md`](../NOTES.md).
 The rules for which files may change are in [`CLAUDE.md`](../CLAUDE.md).
 
 The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
-(about 4,049 s), so this is about 4,200x faster in wall-clock time.
+(about 4,049 s), so this is about 4,260x faster in wall-clock time.
 
 ## 1. Overview
 
@@ -78,7 +80,7 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
 |---|---|
 | `NPU.v` | Top: register file, command decode, engine muxing, AXI reader and writer |
 | `npu_gemm.v` | int8 GEMM, 25 x 8 DSP MAC array, bias, requantization |
-| `npu_ewise.v` | Element-wise ops via two 256-entry int32 LUTs, 2 elements/cycle |
+| `npu_ewise.v` | Element-wise ops via two 256-entry int32 LUTs, 4 elements/cycle (4 lanes) |
 | `npu_rowop.v` | Per-row SOFTMAX (max, exp-sum, reciprocal, scale) and ROWSUM |
 | `npu_requant.v` | Bit-exact TFLM `MultiplyByQuantizedMultiplier` + zero point + clamp (9 stages) |
 | `npu_axi_rd.v` | Read requests {addr, len, tag} → AXI bursts (≤256 beats, no 4 KB crossing); unaligned starts are re-packed |
@@ -104,6 +106,12 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
   address of a table read before the first row, so output rows can share B
   rows (LayerNorm row sharing).
 * The same op doubles as a strided copy engine for RESHAPE and TRANSPOSE.
+* Four lanes take one 32-bit buffer word of A and of B per cycle (a
+  broadcast input gives all lanes its byte). Each lane has its own LA/LB copy
+  in one dual-port block RAM (LA on port A, which also takes the LUT writes;
+  LB on port B), its own multiplier and its own requant. Two words fill one
+  8-byte write segment. With both inputs streamed, the 4 B/cycle read port
+  limits it to 2 elements/cycle; with one input broadcast it reaches 4.
 
 ### ROWOP (op 3)
 * SOFTMAX reproduces TFLM's int8 softmax exactly. The CPU builds two tables
@@ -118,10 +126,12 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
   the CPU.
 
 ### Resources and timing (post-route, 100 MHz)
-* The NPU uses 13.1 K LUT, 11.2 K FF, 65 RAMB36, 25 RAMB18 and 226 of the
-  240 DSPs (70 MHz figures; the 75/80 MHz changes add a few registers).
-* WNS is +0.079 ns at 100 MHz with the course's unmodified `build_SoC.tcl`
-  (which must not be changed). At 95 MHz it was +0.023 ns, at 90 MHz +0.119 ns, at 85 MHz +0.045 ns (+0.205 ns for
+* The NPU uses 13.9 K LUT, 13.5 K FF, 69 RAMB36, 25 RAMB18 and 236 DSPs;
+  with the CPU's 4 that is all 240 DSPs of the device (100.5 of 135 BRAM
+  tiles).
+* WNS is +0.022 ns at 100 MHz with the course's unmodified `build_SoC.tcl`
+  (which must not be changed); +0.079 ns before the 4-lane EWISE. At 95 MHz
+  it was +0.023 ns, at 90 MHz +0.119 ns, at 85 MHz +0.045 ns (+0.205 ns for
   the same logic before dead code was removed: placement noise). At 80 MHz
   it was +0.248 ns; +0.337 ns before the EWISE B row table
   (builds vary by about ±0.3 ns). It was +0.045 ns at 80 MHz before the EX
@@ -197,6 +207,17 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
   - Board: 96,245,415 cycles (+0.48%), 962 ms. Golden plus the CPU stress
     test, extended with control flow (recursion deeper than the RAS,
     indirect calls, data-dependent branches).
+* Keeping 100 MHz with the 4-lane EWISE (from −0.283 ns over builds a–e):
+  the larger NPU moved the CPU's placement and its thinnest paths failed.
+  - EWISE lookup tables in block RAM instead of 8 distributed-RAM copies
+    (−1.7 K LUT).
+  - EX's registered forwarding select no longer cleared by `EX_clear` (a
+    bubble's select is never used, like its data registers).
+  - Fast-path load: byte / sign selects decoded from the held mask and ctrl
+    so the data passes one LUT for the sign bit and one for each result bit,
+    and WB's result mux is selected by registered state (`mem_busy`,
+    `mem_fast_active`) instead of the completion strobe.
+  - Board: golden plus the CPU stress test matched the host.
 * The provided CPU's register file used to be written on the falling edge, so
   regfile → ID logic (e.g. the speculative `jalr` target adder) was a
   half-cycle path and the SoC's worst path (−0.002 ns with the NPU added).

@@ -112,6 +112,16 @@ Please specify any additional comment you want the TAs to know when grading your
     writes the valid bit in the same cycle as tag and data.
 - **NPU change for 100 MHz:** `npu_rowop.v` computes the row-word max of all
   four bytes and of the last word's valid bytes in parallel and picks one.
+- **4-lane EWISE** (`npu_ewise.v`): 4 elements per cycle instead of 2 (one
+  buffer word of each input; four LUT / multiplier / requant lanes, the LUTs
+  in block RAM). Same arithmetic per element. CPU changes that keep 100 MHz
+  with the larger NPU (same instruction behavior):
+  - `Exec.v`: EX's registered forwarding select is not cleared on a bubble
+    (like the data registers, a bubble never uses it).
+  - `MEM.v` / `Backend_top.v`: the fast-path load result is assembled from
+    byte / sign selects decoded from the held mask and ctrl, and WB's result
+    input is selected by registered state (access in flight or not) instead
+    of the completion strobe; WB only writes on the completion cycle anyway.
 - **CPU changes for 95 MHz (timing only, same instruction behavior):**
   - `DSP_Multiplier.v`: the operands are registered before the DSP
     multiply, so MUL/MULH/MULHSU/MULHU take one more cycle. Results are

@@ -32,6 +32,7 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
 | 20 | 2026-12-10 | exp/clock90 → main | 90 MHz. CPU: D-cache data RAM read-during-write bypass registers address match and write enable separately (`extract_reset = "no"`); branch / JAL / JALR target from a dedicated adder instead of the ALU output. README states the custom model and memory layout explicitly. | 95,562,040 (1061 ms) | 90 MHz | +0.119 ns (`out_v12_90.bit`) | Kept: 5/5 PASS, −5.4% (main 1122 ms). Builds a/b: −0.164 ns (see notes). |
 | 21 | 2026-12-10 | exp/clock95 → main | 95 MHz. CPU: two-stage multiplier (+1 cycle per MUL); `req_inst` without the redirect term; refill/write-back states use a registered LRU bit; D-cache store hits write the data RAM one cycle later from registered copies. Dev tool: `run_board.py` warm runs write back the D-cache first. | 95,789,010 (1008 ms) | 95 MHz | +0.023 ns (`out_v13_95.bit`) | Kept: 5/5 PASS, −5.0% (main 1061 ms; +0.24% cycles). Builds a/b/c: −0.425, −0.233, −0.428 ns (see notes). |
 | 22 | 2026-12-10 | exp/clock100 → main | 100 MHz. CPU: EX redirect, `fence.i` invalidate and BTB training reach the frontend one cycle later from registers (+1 cycle per mispredict); ID and EX drop the wrong path on the next cycle; EX bubbles clear only control bits; RAS undoes wrong-path moves; I-cache tag/valid read through a register; D-cache `COH` in two cycles; smaller ALU / divider / D-cache / ROWOP fixes. | 96,245,415 (962 ms) | 100 MHz | +0.079 ns (`out_v14_100.bit`) | Kept: 5/5 PASS, −4.6% (main 1008 ms; +0.48% cycles). Builds a–h: −0.753 … −0.031 ns (see notes). |
+| 23 | 2026-12-10 | exp/ewise4 → main | 4-lane EWISE (one buffer word of A and B per cycle, LUTs in block RAM, 236 DSPs). CPU timing to keep 100 MHz: forwarding select not cleared on a bubble; fast-path load result with early-decoded byte/sign selects and a WB result mux on registered state. | 95,051,498 (950 ms) | 100 MHz | +0.022 ns (`out_v15_100.bit`) | Kept: 5/5 PASS, −1.2% (main 962 ms). Builds a–d: −0.283 … −0.175 ns (see notes). |
 
 ## Notes
 
@@ -456,6 +457,34 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
   - Grading flow from a fresh clone of the commit (`make prog`, full
     upload, `t`): +0.128 ns (the same sources build slightly differently
     from a clean tree), 5/5 PASS, 96,248,927 cycles, 962 ms.
+- Round 23 (4-lane EWISE, exp/ewise4). Approved by the user as a resource
+  trade-off (it uses 10 of the 14 free DSPs; the device is now at 240/240).
+  - Profile before (100 MHz, sample 0, 19.5 M): FC 13.5 M, LayerNorm 3.55 M
+    (NPU 2.76 M), ADD 0.71 M, HEAD_BMM 0.45 M, ATTN_PRE 0.42 M, SOFTMAX
+    0.30 M, UNIFORM_ATTN 0.21 M, GATHER 97 K. After row sharing (round 17)
+    the gain is smaller than the 6% estimated in the 12-09 findings: only
+    passes with a broadcast input (LayerNorm `x − m`, the attention pre-chain
+    table lookup, GATHER copies) were limited by compute; passes reading two
+    full rows stay at 2 elements/cycle (4 B/cycle read port).
+  - RTL: `cs_e` steps by 4, each lane takes byte j of the word (byte 0 when
+    broadcast), and the collector puts two words into one 8-byte segment
+    (`seg_nbytes = 4·pos + cnt`). hw_sim (all EWISE cases incl. odd sizes,
+    broadcast, B row table) passes with and without memory stalls.
+  - a: −0.283 ns, CPU only (WB → EX forwarding select via `EX_clear`;
+    D-cache → WB load data). NPU +1.95 K LUT, mostly the 8 distributed-RAM
+    LUT copies.
+  - b: forwarding select not cleared on a bubble: −0.286 ns, now EX → RAS →
+    I-cache FSM and the load path (placement moved).
+  - c: LUTs in block RAM (4 RAMB36, NPU back to +0.3 K LUT vs main):
+    −0.472 ns, all on D-cache → WB (the load data crosses from the D-cache
+    BRAMs at Y≈40 to WB at Y≈100).
+  - d: fast-path load extraction rewritten (exhaustively equal to the old
+    one for every load/store mask and ctrl, iverilog): −0.175 ns, same path.
+  - e: WB result selected by `mem_fast_active` / `mem_busy` (registers)
+    instead of `mem_writeback_valid`; valid because WB writes only on the
+    completion cycle while an access is in flight. **+0.022 ns.**
+  - Board: 5/5 PASS, 95,051,498 cycles, 950 ms (−1.2%). The CPU stress test
+    (temporary menu item, reverted) matched the host on every checksum.
 - Findings 2026-12-09 night (not implemented):
   - **Padding skip is not exact for this model.** SUB(1, mask) has scale
     39.2 / zp 127, so mask 0 and mask 1 quantize to the same value (127). The

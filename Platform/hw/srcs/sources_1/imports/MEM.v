@@ -61,6 +61,10 @@ module MEM
     ,input           reg_mem_fast_next_i // reg_mem_fast_i after the next clock edge
 
     // ---- completion to WB -------------------------------------------------
+    // mem_writeback_value_o is WB's whole result input: the access's value
+    // while one is in flight (mem_busy_o), else idle_value_i (EX_MEM_Reg's
+    // result). See the merged-completion comment at the bottom.
+    ,input   [31:0]  idle_value_i
     ,output  [31:0]  mem_writeback_value_o
     ,output          mem_writeback_valid_o
     ,output          mem_hit_o          // dcache hit_o, observability only
@@ -264,29 +268,53 @@ wire mem_fast_sign = reg_mem_ctrl_i[3] & (reg_mem_ctrl_i[1:0] != 2'b11) & reg_me
 wire mem_fast_lb   = (reg_mem_ctrl_i[2:0] == 3'b001) & reg_mem_rd_i;                    // mirrors lsu.v's lb_inst
 wire mem_fast_lh   = (reg_mem_ctrl_i[2:0] == 3'b010) & reg_mem_rd_i;                    // mirrors lsu.v's lh_inst
 
-reg [31:0] mem_fast_value_r;
+// Same result as "shift the masked bytes down, zero- or sign-extend", but
+// arranged so the read data (late: D-cache RAM + way/word mux) passes through
+// as few LUTs as possible (timing, 100 MHz). Everything decoded from the
+// mask / ctrl comes from held registers and settles early:
+//   b0   : lowest byte of the access          -> result byte 0
+//   b1   : byte that becomes result byte 1 (byte b0+1 of a half, 1 of a word)
+//   sidx : byte holding the sign bit (b0 for lb, b0+1 for lh)
+//   w1 / w4 : byte / word access (otherwise half)
+// The result is then byte b0, byte b1 (or the fill for a byte load), and
+// bits 31:16 from the word (or the fill), with fill = sign bit if signed.
+reg  [1:0] mf_b0, mf_b1;
+reg        mf_w1, mf_w4;
 always @(*) begin
+    mf_w1 = 1'b0; mf_w4 = 1'b0;
     case (reg_mem_mask_i)
-        4'b0001: mem_fast_value_r = {24'b0, dcache_resp_data_i[ 7: 0]};
-        4'b0010: mem_fast_value_r = {24'b0, dcache_resp_data_i[15: 8]};
-        4'b0100: mem_fast_value_r = {24'b0, dcache_resp_data_i[23:16]};
-        4'b1000: mem_fast_value_r = {24'b0, dcache_resp_data_i[31:24]};
-        4'b0011: mem_fast_value_r = {16'b0, dcache_resp_data_i[15: 0]};
-        4'b0110: mem_fast_value_r = {16'b0, dcache_resp_data_i[23: 8]};
-        4'b1100: mem_fast_value_r = {16'b0, dcache_resp_data_i[31:16]};
-        4'b1111: mem_fast_value_r = dcache_resp_data_i;
-        default: mem_fast_value_r = dcache_resp_data_i;
+        4'b0001: begin mf_b0 = 2'd0; mf_w1 = 1'b1; end
+        4'b0010: begin mf_b0 = 2'd1; mf_w1 = 1'b1; end
+        4'b0100: begin mf_b0 = 2'd2; mf_w1 = 1'b1; end
+        4'b1000: begin mf_b0 = 2'd3; mf_w1 = 1'b1; end
+        4'b0011: mf_b0 = 2'd0;
+        4'b0110: mf_b0 = 2'd1;
+        4'b1100: mf_b0 = 2'd2;
+        default: begin mf_b0 = 2'd0; mf_w4 = 1'b1; end   // 1111 (and non-loads)
     endcase
-    if (mem_fast_sign && mem_fast_lh && mem_fast_value_r[15])
-        mem_fast_value_r = {16'hFFFF, mem_fast_value_r[15:0]};
-    else if (mem_fast_sign && mem_fast_lb && mem_fast_value_r[7])
-        mem_fast_value_r = {24'hFFFFFF, mem_fast_value_r[7:0]};
+    mf_b1 = mf_w4 ? 2'd1 : mf_b0 + 2'd1;
 end
+wire [1:0] mf_sidx = mem_fast_lh ? mf_b0 + 2'd1 : mf_b0;
+wire       mf_sen  = mem_fast_sign & (mem_fast_lh | mem_fast_lb);
+
+wire [7:0] mf_byte0 = dcache_resp_data_i[{mf_b0, 3'b000} +: 8];
+wire [7:0] mf_byte1 = dcache_resp_data_i[{mf_b1, 3'b000} +: 8];
+wire       mf_fill  = mf_sen & dcache_resp_data_i[{mf_sidx, 3'b111}];
+wire [31:0] mem_fast_value_r = {mf_w4 ? dcache_resp_data_i[31:16] : {16{mf_fill}},
+                                mf_w1 ? {8{mf_fill}} : mf_byte1,
+                                mf_byte0};
 
 // ---- merged completion: single source of truth for Backend_top.v ----
 assign mem_writeback_valid_o = mem_fast_active ? dcache_resp_valid_i :
                                fencei_active   ? dcache_clean_done_i : lsu_writeback_valid;
-assign mem_writeback_value_o = mem_fast_active ? mem_fast_value_r    :
-                               fencei_active   ? 32'b0               : lsu_writeback_value;
+// The value is selected by registered state only, not by the late completion
+// strobe (timing, 100 MHz: the fast-path load data then passes one LUT after
+// its extraction). While an access is in flight (mem_busy_p, from the cycle
+// after dispatch through the completion cycle) EX_MEM_Reg holds that access
+// and WB's write enable is 0 except on the completion cycle, so the value only
+// matters then. mem_fast_active implies mem_busy_p. A fence.i (no rd write)
+// takes the LSU value; it is never written.
+(* keep = "true" *) wire [31:0] mem_slow_or_idle = mem_busy_p ? lsu_writeback_value : idle_value_i;
+assign mem_writeback_value_o = mem_fast_active ? mem_fast_value_r : mem_slow_or_idle;
 
 endmodule

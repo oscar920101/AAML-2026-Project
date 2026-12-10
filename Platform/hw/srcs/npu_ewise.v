@@ -13,7 +13,8 @@
 // B row table (flags[5], M <= 256): row r of B starts at T[r] instead of
 //   B + r*bs, where T = cfg_btab_addr holds M 32-bit addresses. It is read
 //   before the first row, so several output rows can share one B row.
-// Throughput: 2 elements / cycle when the memory keeps up.
+// Throughput: 4 elements / cycle (one buffer word of A and B, four LUT and
+//   requant lanes) when the memory keeps up.
 // =============================================================================
 module npu_ewise (
     input             clk,
@@ -150,14 +151,10 @@ module npu_ewise (
     wire [9:0] na = bca ? 10'd1 : NW;
     wire [9:0] nb = bcb ? 10'd1 : NW;
 
-    // LUT copies: [lane][table]
-    (* ram_style = "distributed" *) reg [31:0] lut_a0 [0:255];
-    (* ram_style = "distributed" *) reg [31:0] lut_a1 [0:255];
-    (* ram_style = "distributed" *) reg [31:0] lut_b0 [0:255];
-    (* ram_style = "distributed" *) reg [31:0] lut_b1 [0:255];
     // LUT writes go through one register stage (the read data bus fans out
-    // to 4 RAM copies across the die). Reads start at least 3 cycles after
-    // lut_ready_d, so the delayed last write is always in place.
+    // to the 4 LUT RAMs, one per lane, below). Reads start at
+    // least 3 cycles after lut_ready_d, so the delayed last write is always in
+    // place.
     reg        lw_v;
     reg [ 8:0] lw_a;
     reg [31:0] lw_d;
@@ -165,10 +162,6 @@ module npu_ewise (
         lw_v <= rd_valid && rd_tag == TAG_L;
         lw_a <= ll_i;
         lw_d <= rd_data;
-        if (lw_v) begin
-            if (!lw_a[8]) begin lut_a0[lw_a[7:0]] <= lw_d; lut_a1[lw_a[7:0]] <= lw_d; end
-            else          begin lut_b0[lw_a[7:0]] <= lw_d; lut_b1[lw_a[7:0]] <= lw_d; end
-        end
     end
 
     // row buffers: 2 slots x 512 words
@@ -223,14 +216,14 @@ module npu_ewise (
     end
 
     // ------------------------------------------------------------------
-    // compute issue: one pair of elements per cycle
+    // compute issue: up to four elements per cycle, one 32-bit buffer word of
+    // each non-broadcast input. An output segment (8 bytes) is two issues.
     // ------------------------------------------------------------------
     reg        cs_fin;
     reg [11:0] cs_row;
-    reg [11:0] cs_e;           // element index (even)
+    reg [11:0] cs_e;           // element index (multiple of 4)
     reg [31:0] cs_rowaddr;     // y + row*ys
     reg [ 3:0] seg_inflight;   // segments started, not yet handed to the writer
-    wire       seg_out;        // a segment leaves the pipeline (registered push)
 
     // the loader's buffer write lands one cycle after its row counter moves,
     // so compare against delayed copies to avoid reading a word being written
@@ -245,13 +238,14 @@ module npu_ewise (
     wire seg_start  = (cs_e[2:0] == 3'd0);
     wire can_issue  = busy && !cs_fin && row_ready &&
                       (!seg_start || ({1'b0, seg_inflight} < {1'b0, seg_space}));
-    wire last_pair  = (cs_e + 12'd2 >= N);
-    wire seg_end    = (cs_e[2:0] == 3'd6) || last_pair;
+    wire [11:0] left = N - cs_e;              // elements left in the row (>= 1)
+    wire last_quad  = (left <= 12'd4);
+    wire seg_end    = cs_e[2] || last_quad;
 
-    // stage 1 metadata (aligned with RAM output)
-    reg        s1_v, s1_v2, s1_end;
-    reg [ 1:0] s1_sa0, s1_sa1, s1_sb0, s1_sb1;
-    reg [ 2:0] s1_pos;
+    // stage 1 metadata (aligned with RAM output); pos = which half of the
+    // segment, cnt = valid elements (1..4)
+    reg        s1_v, s1_end, s1_pos;
+    reg [ 2:0] s1_cnt;
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             cs_fin <= 1'b0; cs_row <= 0; cs_e <= 0; cs_rowaddr <= 0; rows_done <= 0;
@@ -263,21 +257,17 @@ module npu_ewise (
                 cs_rowaddr <= cfg_y_addr;
             end else if (can_issue) begin
                 s1_v   <= 1'b1;
-                s1_v2  <= (cs_e + 12'd1 < N);
+                s1_cnt <= last_quad ? left[2:0] : 3'd4;
                 s1_end <= seg_end;
-                s1_pos <= cs_e[2:0];
-                s1_sa0 <= bca ? 2'd0 : cs_e[1:0];
-                s1_sa1 <= bca ? 2'd0 : cs_e[1:0] + 2'd1;
-                s1_sb0 <= bcb ? 2'd0 : cs_e[1:0];
-                s1_sb1 <= bcb ? 2'd0 : cs_e[1:0] + 2'd1;
-                if (last_pair) begin
+                s1_pos <= cs_e[2];
+                if (last_quad) begin
                     cs_e <= 0;
                     cs_row <= cs_row + 12'd1;
                     rows_done <= rows_done + 12'd1;
                     cs_rowaddr <= cs_rowaddr + cfg_y_stride;
                     if (cs_row == M - 12'd1) cs_fin <= 1'b1;
                 end else begin
-                    cs_e <= cs_e + 12'd2;
+                    cs_e <= cs_e + 12'd4;
                 end
             end
         end
@@ -292,85 +282,82 @@ module npu_ewise (
     reg [ 2:0] mq_wp, mq_rp;
     always @(posedge clk) if (can_issue && seg_start) mq_addr[mq_wp] <= cs_rowaddr + {20'd0, cs_e};
 
-    // stage 2: byte select -> LUT index
-    function [7:0] byte_of; input [31:0] w; input [1:0] s;
-        byte_of = w >> {s, 3'b000};
-    endfunction
-    reg        s2_v, s2_v2, s2_end;
-    reg [ 2:0] s2_pos;
-    reg [ 7:0] s2_a0, s2_a1, s2_b0, s2_b1;
-    // stage 3: LUT values
-    reg        s3_v, s3_v2, s3_end;
-    reg [ 2:0] s3_pos;
-    reg [31:0] s3_A0, s3_A1, s3_B0, s3_B1;
-    // stage 4..7: arithmetic
-    reg [31:0] s4_sum0, s4_sum1;
-    reg [17:0] s4_pa0, s4_pb0, s4_pa1, s4_pb1;
-    reg signed [17:0] s5_ma0, s5_mb0, s5_ma1, s5_mb1;
-    reg [31:0] s5_sum0, s5_sum1, s6_sum0, s6_sum1;
-    reg signed [35:0] s6_p0, s6_p1;
-    reg [31:0] s7_v0, s7_v1;
-    reg [ 4:0] pv, pv2, pend;          // valid / v2 / end for stages 4..8
-    reg [ 2:0] ppos [0:4];
+    // control of stages 2..7 (stage 2: bytes, 3: LUT values, 4..7: arithmetic;
+    // index 0 of the p* registers = stage 4)
+    reg        s2_v, s2_end, s2_pos, s3_v, s3_end, s3_pos;
+    reg [ 2:0] s2_cnt, s3_cnt;
+    reg [ 3:0] pv, pend, ppos;
+    reg [ 2:0] pcnt [0:3];
     integer k;
     always @(posedge clk) begin
-        s2_v <= s1_v; s2_v2 <= s1_v2; s2_end <= s1_end; s2_pos <= s1_pos;
-        s2_a0 <= byte_of(bufa_rd, s1_sa0); s2_a1 <= byte_of(bufa_rd, s1_sa1);
-        s2_b0 <= byte_of(bufb_rd, s1_sb0); s2_b1 <= byte_of(bufb_rd, s1_sb1);
-
-        s3_v <= s2_v; s3_v2 <= s2_v2; s3_end <= s2_end; s3_pos <= s2_pos;
-        s3_A0 <= lut_a0[s2_a0]; s3_A1 <= lut_a1[s2_a1];
-        s3_B0 <= lut_b0[s2_b0]; s3_B1 <= lut_b1[s2_b1];
-
-        s4_sum0 <= s3_A0 + s3_B0;  s4_sum1 <= s3_A1 + s3_B1;
-        s4_pa0 <= s3_A0[17:0]; s4_pb0 <= s3_B0[17:0];
-        s4_pa1 <= s3_A1[17:0]; s4_pb1 <= s3_B1[17:0];
-
-        s5_ma0 <= (mode == 2'd1) ? s4_pa0 : s4_sum0[17:0];
-        s5_mb0 <= (mode == 2'd1) ? s4_pb0 : s4_sum0[17:0];
-        s5_ma1 <= (mode == 2'd1) ? s4_pa1 : s4_sum1[17:0];
-        s5_mb1 <= (mode == 2'd1) ? s4_pb1 : s4_sum1[17:0];
-        s5_sum0 <= s4_sum0; s5_sum1 <= s4_sum1;
-
-        s6_p0 <= s5_ma0 * s5_mb0; s6_p1 <= s5_ma1 * s5_mb1;
-        s6_sum0 <= s5_sum0; s6_sum1 <= s5_sum1;
-
-        s7_v0 <= (mode == 2'd0) ? s6_sum0 : s6_p0[31:0];
-        s7_v1 <= (mode == 2'd0) ? s6_sum1 : s6_p1[31:0];
-
-        // control through stages 4..7 (index 0 = stage 4)
-        pv[0] <= s3_v; pv2[0] <= s3_v2; pend[0] <= s3_end; ppos[0] <= s3_pos;
+        s2_v <= s1_v; s2_end <= s1_end; s2_pos <= s1_pos; s2_cnt <= s1_cnt;
+        s3_v <= s2_v; s3_end <= s2_end; s3_pos <= s2_pos; s3_cnt <= s2_cnt;
+        pv[0] <= s3_v; pend[0] <= s3_end; ppos[0] <= s3_pos; pcnt[0] <= s3_cnt;
         for (k = 1; k < 4; k = k + 1) begin
-            pv[k] <= pv[k-1]; pv2[k] <= pv2[k-1]; pend[k] <= pend[k-1]; ppos[k] <= ppos[k-1];
+            pv[k] <= pv[k-1]; pend[k] <= pend[k-1]; ppos[k] <= ppos[k-1]; pcnt[k] <= pcnt[k-1];
         end
     end
-    // stage 7 control = index 3
 
-    // requant lanes: tag = {v2, end, pos[2:0]}
-    wire       q0_v, q1_v;
-    wire [7:0] q0, q1;
-    wire [4:0] q_tag, q1_tag;
-    npu_requant #(.TAGW(5)) u_q0 (
-        .clk(clk), .in_valid(pv[3]), .in_acc(s7_v0), .in_bias(32'd0),
-        .in_tag({pv2[3], pend[3], ppos[3]}),
-        .mult(cfg_mult), .lshift(ls), .rshift(rs), .zp(cfg_zp),
-        .act_min(cfg_act_min), .act_max(cfg_act_max),
-        .out_valid(q0_v), .out_q(q0), .out_tag(q_tag));
-    npu_requant #(.TAGW(5)) u_q1 (
-        .clk(clk), .in_valid(pv[3]), .in_acc(s7_v1), .in_bias(32'd0),
-        .in_tag({pv2[3], pend[3], ppos[3]}),
-        .mult(cfg_mult), .lshift(ls), .rshift(rs), .zp(cfg_zp),
-        .act_min(cfg_act_min), .act_max(cfg_act_max),
-        .out_valid(q1_v), .out_q(q1), .out_tag(q1_tag));
+    // four lanes: lane j takes byte j of the word (byte 0 when broadcast).
+    // Each lane has its own copy of LA and LB in one dual-port block RAM
+    // (words 0..255 = LA, 256..511 = LB): port A takes the LUT writes and
+    // reads LA, port B reads LB. Writes never overlap compute reads.
+    wire [31:0] q_word;        // requantized outputs, lane j in byte j
+    wire [ 3:0] q_vs;          // all lanes agree; lane 0 is used
+    wire [19:0] q_tags;        // {cnt, end, pos} per lane; lane 0 is used
+    genvar j;
+    generate for (j = 0; j < 4; j = j + 1) begin : g_lane
+        (* ram_style = "block" *) reg [31:0] lut [0:511];
 
-    // collector
-    reg [63:0] col;
-    wire [2:0] q_pos = q_tag[2:0];
-    wire       q_end = q_tag[3];
-    wire       q_v2  = q_tag[4];
-    wire [63:0] col_next = (col & ~(64'hFFFF << {q_pos, 3'b000})) |
-                           ({48'd0, (q_v2 ? q1 : 8'd0), q0} << {q_pos, 3'b000});
-    assign seg_out = seg_valid;
+        reg        [ 7:0] s2_a, s2_b;
+        reg        [31:0] s3_A, s3_B;
+        reg        [31:0] s4_sum, s5_sum, s6_sum, s7_v;
+        reg        [17:0] s4_pa, s4_pb;
+        reg signed [17:0] s5_ma, s5_mb;
+        reg signed [35:0] s6_p;
+        always @(posedge clk) begin
+            s2_a <= bca ? bufa_rd[7:0] : bufa_rd[8*j +: 8];
+            s2_b <= bcb ? bufb_rd[7:0] : bufb_rd[8*j +: 8];
+        end
+        wire [8:0] pa_addr = lw_v ? lw_a : {1'b0, s2_a};
+        always @(posedge clk) begin        // port A
+            if (lw_v) lut[pa_addr] <= lw_d;
+            s3_A <= lut[pa_addr];
+        end
+        always @(posedge clk)              // port B
+            s3_B <= lut[{1'b1, s2_b}];
+        always @(posedge clk) begin
+            s4_sum <= s3_A + s3_B;
+            s4_pa  <= s3_A[17:0];
+            s4_pb  <= s3_B[17:0];
+
+            s5_ma  <= (mode == 2'd1) ? s4_pa : s4_sum[17:0];
+            s5_mb  <= (mode == 2'd1) ? s4_pb : s4_sum[17:0];
+            s5_sum <= s4_sum;
+
+            s6_p   <= s5_ma * s5_mb;
+            s6_sum <= s5_sum;
+
+            s7_v   <= (mode == 2'd0) ? s6_sum : s6_p[31:0];
+        end
+
+        npu_requant #(.TAGW(5)) u_q (
+            .clk(clk), .in_valid(pv[3]), .in_acc(s7_v), .in_bias(32'd0),
+            .in_tag({pcnt[3], pend[3], ppos[3]}),
+            .mult(cfg_mult), .lshift(ls), .rshift(rs), .zp(cfg_zp),
+            .act_min(cfg_act_min), .act_max(cfg_act_max),
+            .out_valid(q_vs[j]), .out_q(q_word[8*j +: 8]), .out_tag(q_tags[5*j +: 5]));
+    end endgenerate
+    wire       q_v   = q_vs[0];
+    wire [4:0] q_tag = q_tags[4:0];
+
+    // collector: two issues fill one 8-byte segment. Bytes past cnt are left
+    // over from earlier words; seg_nbytes keeps them from being written.
+    wire [2:0]  q_cnt = q_tag[4:2];
+    wire        q_end = q_tag[1];
+    wire        q_pos = q_tag[0];
+    reg  [63:0] col;
+    wire [63:0] col_next = q_pos ? {q_word, col[31:0]} : {col[63:32], q_word};
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             col <= 0; mq_wp <= 0; mq_rp <= 0; seg_inflight <= 0;
@@ -381,12 +368,12 @@ module npu_ewise (
                                          - (seg_valid ? 4'd1 : 4'd0);
             if (can_issue && seg_start) mq_wp <= mq_wp + 3'd1;
             if (start) begin mq_wp <= 0; mq_rp <= 0; end
-            if (q0_v) begin
+            if (q_v) begin
                 col <= col_next;
                 if (q_end) begin
                     seg_valid  <= 1'b1;
                     seg_addr   <= mq_addr[mq_rp];
-                    seg_nbytes <= {1'b0, q_pos} + (q_v2 ? 4'd2 : 4'd1);
+                    seg_nbytes <= {1'b0, q_pos, 2'b00} + {1'b0, q_cnt};
                     seg_data   <= col_next;
                     mq_rp <= mq_rp + 3'd1;
                 end
