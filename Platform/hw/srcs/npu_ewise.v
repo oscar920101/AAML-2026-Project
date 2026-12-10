@@ -10,6 +10,9 @@
 //   mode 1 (MUL): v = LA[a] * LB[b]            (LA/LB must fit in 18 bits)
 //   mode 2 (SQD): d = LA[a] + LB[b]; v = d * d (d must fit in 18 bits)
 //   Y = clamp(MBQM(v, mult, shift) + zp, act_min, act_max)
+// B row table (flags[5], M <= 256): row r of B starts at T[r] instead of
+//   B + r*bs, where T = cfg_btab_addr holds M 32-bit addresses. It is read
+//   before the first row, so several output rows can share one B row.
 // Throughput: 2 elements / cycle when the memory keeps up.
 // =============================================================================
 module npu_ewise (
@@ -24,7 +27,8 @@ module npu_ewise (
     input      [31:0] cfg_y_addr,
     input      [31:0] cfg_y_stride,
     input      [31:0] cfg_lut_addr,
-    input      [31:0] cfg_flags,     // [0] bcastA [1] bcastB [3:2] mode [4] keep LUT
+    input      [31:0] cfg_flags,     // [0] bcastA [1] bcastB [3:2] mode [4] keep LUT [5] B row table
+    input      [31:0] cfg_btab_addr,
     input      [31:0] cfg_m,
     input      [31:0] cfg_n,
     input      [31:0] cfg_mult,
@@ -50,10 +54,11 @@ module npu_ewise (
     input      [ 3:0] seg_space,
     input             wr_idle
 );
-    localparam TAG_L = 3'd4, TAG_A = 3'd5, TAG_B = 3'd6;
+    // TAG_T is also ROWOP's tag; each engine only takes read data while busy
+    localparam TAG_L = 3'd4, TAG_A = 3'd5, TAG_B = 3'd6, TAG_T = 3'd7;
 
     reg        busy;
-    reg        bca, bcb, keep_lut;
+    reg        bca, bcb, keep_lut, btab;
     reg [ 1:0] mode;
     reg [11:0] M;          // rows (up to 4095)
     reg [11:0] N;          // cols (1..2048)
@@ -63,8 +68,16 @@ module npu_ewise (
     // ------------------------------------------------------------------
     // request generator
     // ------------------------------------------------------------------
-    localparam RQ_IDLE = 2'd0, RQ_LUT = 2'd1, RQ_ROWS = 2'd2, RQ_DONE = 2'd3;
-    reg [ 1:0] rqs;
+    // B row table: loaded (tag T) before the first row request
+    (* ram_style = "distributed" *) reg [31:0] btab_ram [0:255];
+    reg  [7:0] lt_i;
+    reg        tab_ready;
+    wire       tab_we = rd_valid && rd_tag == TAG_T && busy;
+    always @(posedge clk) if (tab_we) btab_ram[lt_i] <= rd_data;
+
+    localparam RQ_IDLE = 3'd0, RQ_LUT = 3'd1, RQ_ROWS = 3'd2, RQ_DONE = 3'd3,
+               RQ_TAB = 3'd4, RQ_TABW = 3'd5;
+    reg [ 2:0] rqs;
     reg [11:0] rq_row;
     reg        rq_half;      // 0: A request next, 1: B request next
     reg [31:0] rq_pa, rq_pb;
@@ -84,11 +97,21 @@ module npu_ewise (
                     rqs <= RQ_LUT;
                     rq_valid <= 1'b1; rq_addr <= cfg_lut_addr; rq_len <= 20'd2048; rq_tag <= TAG_L;
                 end else begin
-                    rqs <= RQ_ROWS;
+                    rqs <= cfg_flags[5] ? RQ_TAB : RQ_ROWS;
                 end
             end else begin
                 case (rqs)
-                    RQ_LUT: if (rq_fire) rqs <= RQ_ROWS;
+                    RQ_LUT: if (rq_fire) rqs <= btab ? RQ_TAB : RQ_ROWS;
+                    RQ_TAB: if (!rq_valid) begin
+                        if (M == 12'd0) begin
+                            rqs <= RQ_ROWS;
+                        end else begin
+                            rq_valid <= 1'b1; rq_addr <= cfg_btab_addr;
+                            rq_len <= {6'd0, M, 2'b00}; rq_tag <= TAG_T;
+                            rqs <= RQ_TABW;
+                        end
+                    end
+                    RQ_TABW: if (tab_ready) rqs <= RQ_ROWS;
                     RQ_ROWS: if (!rq_valid || rq_fire) begin
                         if (rq_row == M) begin
                             rqs <= RQ_DONE;
@@ -101,7 +124,7 @@ module npu_ewise (
                                 rq_pa   <= rq_pa + cfg_a_stride;
                                 rq_half <= 1'b1;
                             end else begin
-                                rq_addr <= rq_pb;
+                                rq_addr <= btab ? btab_ram[rq_row[7:0]] : rq_pb;
                                 rq_len  <= bcb ? 20'd1 : {8'd0, N};
                                 rq_tag  <= TAG_B;
                                 rq_pb   <= rq_pb + cfg_b_stride;
@@ -163,12 +186,18 @@ module npu_ewise (
         if (!rst_n) begin
             ll_i <= 0; la_i <= 0; lb_i <= 0; la_row <= 0; lb_row <= 0; lut_ready <= 1'b0;
             bufa_we <= 0; bufb_we <= 0; bufa_wa <= 0; bufb_wa <= 0; buf_wd <= 0;
+            lt_i <= 0; tab_ready <= 1'b0;
         end else begin
             bufa_we <= 1'b0; bufb_we <= 1'b0;
             if (start) begin
                 ll_i <= 0; la_i <= 0; lb_i <= 0; la_row <= 0; lb_row <= 0;
                 lut_ready <= cfg_flags[4];
+                lt_i <= 0; tab_ready <= 1'b0;
             end else if (rd_valid) begin
+                if (tab_we) begin
+                    lt_i <= lt_i + 8'd1;
+                    if ({4'd0, lt_i} == M - 12'd1) tab_ready <= 1'b1;
+                end
                 buf_wd <= rd_data;
                 case (rd_tag)
                     TAG_L: begin
@@ -372,13 +401,13 @@ module npu_ewise (
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             busy <= 1'b0; done <= 1'b0; fin_cnt <= 0;
-            bca <= 0; bcb <= 0; keep_lut <= 0; mode <= 0; M <= 0; N <= 0; NW <= 0; ls <= 0; rs <= 0;
+            bca <= 0; bcb <= 0; keep_lut <= 0; btab <= 0; mode <= 0; M <= 0; N <= 0; NW <= 0; ls <= 0; rs <= 0;
         end else begin
             done <= 1'b0;
             if (start) begin
                 busy <= 1'b1; fin_cnt <= 0;
                 bca <= cfg_flags[0]; bcb <= cfg_flags[1]; mode <= cfg_flags[3:2];
-                keep_lut <= cfg_flags[4];
+                keep_lut <= cfg_flags[4]; btab <= cfg_flags[5];
                 M <= cfg_m[11:0]; N <= cfg_n[11:0];
                 NW <= (cfg_n[11:0] + 12'd3) >> 2;
                 ls <= $signed(cfg_shift) > 0 ? cfg_shift[5:0] : 6'd0;

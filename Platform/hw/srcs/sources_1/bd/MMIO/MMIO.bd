@@ -2498,12 +2498,12 @@
           "sys_clk",
           "dcache_axiBus_bridge_0/aclk",
           "icache_axiBus_bridge_0/aclk",
-          "axi_uartlite_0/s_axi_aclk",
-          "cpu_psr/slowest_sync_clk",
-          "jtag_axi_0/aclk",
-          "smartconnect_0/aclk",
           "CPU_0/clk",
-          "NPU_0/clk"
+          "NPU_0/clk",
+          "axi_uartlite_0/s_axi_aclk",
+          "jtag_axi_0/aclk",
+          "cpu_psr/slowest_sync_clk",
+          "smartconnect_0/aclk"
         ]
       },
       "mig_7series_0_ui_clk1": {

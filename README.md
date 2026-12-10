@@ -52,6 +52,11 @@ Please specify any additional comment you want the TAs to know when grading your
     in Prepare, and the ADD(variance, eps) → RSQRT pair becomes one 256-entry
     table built in Prepare with the stock code. It saves nine interpreter
     steps and their per-op setup per LayerNorm.
+    Row sharing (dynamic, exact for any input): a row of `r·γ` depends only
+    on that row's int8 `r`, and a row of `m·(r·γ)` and `β − m·(r·γ)` only on
+    its (`m`, `r`) pair. These are computed once per distinct value (BERT has
+    4–22 distinct `r` and 11–81 pairs in 125 rows), and the two full-size
+    steps read them through the NPU's B row table (EWISE flag `B_ROWS`).
   - All fused ops get the parameters of the ops they replace from
     `op_params.{h,cc}`, which calls the same TFLM functions as the stock
     kernels (SQUARED_DIFFERENCE and RSQRT share that code with their stock

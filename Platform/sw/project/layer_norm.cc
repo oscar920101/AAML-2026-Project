@@ -20,11 +20,19 @@
 // Prepare here), and the two [R]-sized ops ADD / RSQRT, which become one
 // 256-entry table r = RSQRT(ADD(v, eps)) on the CPU.
 //
+// Row sharing: row i of rg depends only on r[i], and row i of ms and t only on
+// (m[i], r[i]). These int8 values repeat a lot (for BERT, 4-22 distinct r
+// and 11-81 distinct pairs in 125 rows), so rg / ms / t are computed once per
+// distinct value, and x * rg and xs + t read their rows through the NPU's B
+// row table. Every element is still the same op on the same operands.
+//
 // inputs: x, gamma, beta, eps (all but x are constants); output: y
 // custom_options (little endian): u8 version (1), 3 x u8 0, then the
 // quantization (float scale, int32 zero point) of m, sq, v, ve, r, rg, xs,
 // ms, t.
 #include "layer_norm.h"
+
+#include <string.h>
 
 #include "fast_reduce.h"
 #include "npu.h"
@@ -56,8 +64,10 @@ struct OpData {
   int8_t r_of_v[256];       // RSQRT(ADD(v, eps)) for every v
   bool v_ok[256];           // false: ADD(v, eps) is below RSQRT's zero point
   tflite::ArithmeticParams p[kNumSteps];
+  bool share_rows;          // row sharing on the NPU (see the header comment)
   int scratch_idx;
-  size_t off_m, off_r, off_a, off_b, off_c;  // scratch layout (after the sums)
+  // scratch layout (after the sums): m, r, distinct values, row tables, buffers
+  size_t off_m, off_r, off_ur, off_um, off_tabs, off_a, off_b, off_c;
 };
 
 void* Init(TfLiteContext* context, const char* buffer, size_t length) {
@@ -146,11 +156,19 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
   TF_LITE_ENSURE_STATUS(AddOpParams(context, q[kXs], q[kT], qy, &d->p[kAddY]));
   for (int s = 0; s < kNumSteps; ++s) npu_binary_prewarm(kStepOp[s], d->p[s]);
   fast_row_sums_prewarm();
+  d->share_rows = R <= NPU_EW_MAX_TABLE_ROWS &&
+                  npu_binary_supported(kStepOp[kMulMs], d->p[kMulMs]) &&
+                  npu_binary_supported(kStepOp[kMulXs], d->p[kMulXs]) &&
+                  npu_binary_supported(kStepOp[kAddY], d->p[kAddY]);
 
-  // scratch: row sums, m and r ([R] each), three [R, C] buffers
+  // scratch: row sums, m, r, distinct r, distinct-pair m ([R] each), three
+  // row tables ([R] addresses each), three [R, C] buffers
   d->off_m = AlignUp(4 * (size_t)R);
   d->off_r = d->off_m + AlignUp(R);
-  d->off_a = d->off_r + AlignUp(R);
+  d->off_ur = d->off_r + AlignUp(R);
+  d->off_um = d->off_ur + AlignUp(R);
+  d->off_tabs = d->off_um + AlignUp(R);
+  d->off_a = d->off_tabs + AlignUp(3 * sizeof(uintptr_t) * R);
   d->off_b = d->off_a + AlignUp((size_t)R * C);
   d->off_c = d->off_b + AlignUp((size_t)R * C);
   TF_LITE_ENSURE_STATUS(context->RequestScratchBufferInArena(
@@ -182,6 +200,61 @@ void Step(const OpData& d, int s, const RuntimeShape& s1, const int8_t* in1,
       break;
   }
   npu_note_cpu_write(out, so.FlatSize());
+}
+
+// rg, xs, ms, t and y with row sharing (see the header comment). m, r: [R];
+// a, b, c: [R, C] buffers.
+TfLiteStatus SharedRowsTail(const OpData& d, uint8_t* scratch, const int8_t* x,
+                            const int8_t* gamma, const int8_t* beta, const int8_t* m,
+                            const int8_t* r, int8_t* a, int8_t* b, int8_t* c, int8_t* y) {
+  const int R = d.rows, C = d.cols;
+  int8_t* ur = reinterpret_cast<int8_t*>(scratch + d.off_ur);  // distinct r
+  int8_t* um = reinterpret_cast<int8_t*>(scratch + d.off_um);  // m of each distinct pair
+  uintptr_t* row_rg = reinterpret_cast<uintptr_t*>(scratch + d.off_tabs);  // row -> rg row
+  uintptr_t* pair_rg = row_rg + R;                                         // pair -> rg row
+  uintptr_t* row_t = pair_rg + R;                                          // row -> t row
+
+  int16_t r_index[256];        // r value -> index into ur, or -1
+  int16_t pair_slot[512];      // open-addressing hash of (m, r) -> pair index, or -1
+  uint16_t pair_key[NPU_EW_MAX_TABLE_ROWS];
+  memset(r_index, 0xff, sizeof(r_index));
+  memset(pair_slot, 0xff, sizeof(pair_slot));
+  int k1 = 0, k2 = 0;
+  for (int i = 0; i < R; ++i) {
+    const uint8_t rv = (uint8_t)r[i];
+    if (r_index[rv] < 0) { r_index[rv] = k1; ur[k1++] = r[i]; }
+    const uintptr_t rg_row = (uintptr_t)(a + (size_t)r_index[rv] * C);
+    const uint16_t key = (uint16_t)(((uint8_t)m[i] << 8) | rv);
+    unsigned h = ((key * 40503u) >> 7) & 511;
+    while (pair_slot[h] >= 0 && pair_key[pair_slot[h]] != key) h = (h + 1) & 511;
+    if (pair_slot[h] < 0) {
+      pair_slot[h] = k2;
+      pair_key[k2] = key;
+      um[k2] = m[i];
+      pair_rg[k2++] = rg_row;
+    }
+    row_rg[i] = rg_row;
+    row_t[i] = (uintptr_t)(b + (size_t)pair_slot[h] * C);
+  }
+  npu_note_cpu_write(ur, d.off_a - d.off_ur);  // ur, um and the tables
+
+  const int32_t k1_dims[2] = {k1, C}, k1_col[2] = {k1, 1};
+  const int32_t k2_dims[2] = {k2, C}, vec_dims[1] = {C};
+  const RuntimeShape rg_shape(2, k1_dims), ur_shape(2, k1_col);
+  const RuntimeShape t_shape(2, k2_dims), vec(1, vec_dims);
+  Step(d, kMulRg, ur_shape, ur, vec, gamma, rg_shape, a);  // a = rg, one row per r
+  bool ok = npu_binary_rows_int8(kStepOp[kMulMs], d.p[kMulMs], um, true, a, (size_t)k1 * C,
+                                 pair_rg, k2, C, c);       // c = ms, one row per pair
+  Step(d, kSubT, vec, beta, t_shape, c, t_shape, b);       // b = t, one row per pair
+  ok = ok && npu_binary_rows_int8(kStepOp[kMulXs], d.p[kMulXs], x, false, a, (size_t)k1 * C,
+                                  row_rg, R, C, c);        // c = xs
+  ok = ok && npu_binary_rows_int8(kStepOp[kAddY], d.p[kAddY], c, false, b, (size_t)k2 * C,
+                                  row_t, R, C, y);         // y = xs + t
+  if (!ok) {
+    MicroPrintf("AAML_LAYER_NORM: NPU row-table step failed");
+    return kTfLiteError;
+  }
+  return kTfLiteOk;
 }
 
 TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
@@ -223,6 +296,7 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
     r[i] = d.r_of_v[v];
   }
   npu_note_cpu_write(r, R);
+  if (d.share_rows) return SharedRowsTail(d, scratch, x, gamma, beta, m, r, a, b, c, y);
   Step(d, kMulRg, col, r, vec, gamma, full, a);  // a = rg (sq is done)
   Step(d, kMulXs, full, x, full, a, full, b);    // b = xs
   Step(d, kMulMs, col, m, full, a, full, c);     // c = ms

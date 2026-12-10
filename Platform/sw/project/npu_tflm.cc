@@ -114,6 +114,31 @@ void ensure_copy_lut() {
   ++g_npu_lut_builds;
 }
 
+// Op, LUT and output requantization of an EWISE launch for a TFLM binary op.
+// False if the NPU path does not exist for these parameters.
+bool set_op(NpuBinOp op, const tflite::ArithmeticParams& p, NpuEwise* e) {
+#ifdef NPU_DISABLE_EWISE
+  (void)op; (void)p; (void)e;
+  return false;  // bitstreams without the elementwise engine
+#else
+  // input / output shifts must be "smaller than one" where TFLM assumes it
+  if (op != NPU_BIN_MUL &&
+      (p.input1_shift > 0 || p.input2_shift > 0 || p.output_shift > 0))
+    return false;
+  const LutEntry* lut = get_lut(op, p);
+  if (!lut->ok) return false;
+  e->mode = (op == NPU_BIN_MUL) ? NPU_EW_MODE_MUL
+          : (op == NPU_BIN_SQD) ? NPU_EW_MODE_SQD : NPU_EW_MODE_ADD;
+  e->lut = lut->lut;
+  e->mult = p.output_multiplier;
+  e->shift = p.output_shift;
+  e->zp = p.output_offset;
+  e->act_min = p.quantized_activation_min;
+  e->act_max = p.quantized_activation_max;
+  return true;
+#endif
+}
+
 }  // namespace
 
 uint32_t g_npu_ew_calls = 0, g_npu_ew_fallbacks = 0, g_npu_lut_builds = 0;
@@ -121,14 +146,34 @@ uint32_t g_npu_ew_calls = 0, g_npu_ew_fallbacks = 0, g_npu_lut_builds = 0;
 void npu_binary_prewarm(NpuBinOp op, const tflite::ArithmeticParams& p) {
 #ifndef NPU_DISABLE_EWISE
   ensure_copy_lut();
-  // same early-out as npu_binary_int8_impl: such ops never use a LUT
-  if (op != NPU_BIN_MUL &&
-      (p.input1_shift > 0 || p.input2_shift > 0 || p.output_shift > 0))
-    return;
-  get_lut(op, p);
+  NpuEwise e;
+  set_op(op, p, &e);  // builds the LUT if the op can use the NPU
 #else
   (void)op; (void)p;
 #endif
+}
+
+bool npu_binary_supported(NpuBinOp op, const tflite::ArithmeticParams& p) {
+  NpuEwise e;
+  return set_op(op, p, &e);
+}
+
+bool npu_binary_rows_int8(NpuBinOp op, const tflite::ArithmeticParams& p, const int8_t* in1,
+                          bool in1_col, const int8_t* in2, size_t in2_len,
+                          const uintptr_t* in2_rows, int rows, int cols, int8_t* out) {
+  if (rows < 1 || rows > NPU_EW_MAX_TABLE_ROWS || cols < 1 || cols > NPU_EW_MAX_COLS)
+    return false;
+  NpuEwise e;
+  if (!set_op(op, p, &e)) return false;
+  e.a = in1; e.a_stride = in1_col ? 1 : cols; e.a_bcast = in1_col;
+  e.a_const = npu_is_model_const(in1);
+  e.b = in2; e.b_stride = 0; e.b_bcast = false; e.b_const = npu_is_model_const(in2);
+  e.b_rows = in2_rows; e.b_len = in2_len;
+  e.y = out; e.y_stride = cols;
+  e.rows = rows; e.cols = cols;
+  npu_ewise(e);
+  ++g_npu_ew_calls;
+  return true;
 }
 
 static bool npu_binary_int8_impl(NpuBinOp op, const tflite::ArithmeticParams& p,
@@ -152,15 +197,8 @@ static bool npu_binary_int8_impl(NpuBinOp op, const tflite::ArithmeticParams& p,
                                  const tflite::RuntimeShape& shape1, const int8_t* in1,
                                  const tflite::RuntimeShape& shape2, const int8_t* in2,
                                  const tflite::RuntimeShape& out_shape, int8_t* out) {
-#ifdef NPU_DISABLE_EWISE
-  return false;  // bitstreams without the elementwise engine
-#endif
   if (shape1.DimensionsCount() > 4 || shape2.DimensionsCount() > 4 ||
       out_shape.DimensionsCount() > 4)
-    return false;
-  // input / output shifts must be "smaller than one" where TFLM assumes it
-  if (op != NPU_BIN_MUL &&
-      (p.input1_shift > 0 || p.input2_shift > 0 || p.output_shift > 0))
     return false;
 
   const tflite::RuntimeShape s1 = tflite::RuntimeShape::ExtendedShape(4, shape1);
@@ -193,22 +231,12 @@ static bool npu_binary_int8_impl(NpuBinOp op, const tflite::ArithmeticParams& p,
   }
   if (rows < 1) return true;  // empty tensor
 
-  const LutEntry* lut = get_lut(op, p);
-  if (!lut->ok) return false;
-
   NpuEwise e;
+  if (!set_op(op, p, &e)) return false;
   e.a = in1; e.a_stride = rs1; e.a_bcast = (st1[3] == 0); e.a_const = npu_is_model_const(in1);
   e.b = in2; e.b_stride = rs2; e.b_bcast = (st2[3] == 0); e.b_const = npu_is_model_const(in2);
   e.y_stride = cols;
   e.cols = cols;
-  e.mode = (op == NPU_BIN_MUL) ? NPU_EW_MODE_MUL
-         : (op == NPU_BIN_SQD) ? NPU_EW_MODE_SQD : NPU_EW_MODE_ADD;
-  e.lut = lut->lut;
-  e.mult = p.output_multiplier;
-  e.shift = p.output_shift;
-  e.zp = p.output_offset;
-  e.act_min = p.quantized_activation_min;
-  e.act_max = p.quantized_activation_max;
   for (int r0 = 0; r0 < rows; r0 += NPU_EW_MAX_ROWS) {
     const int n = (rows - r0) < NPU_EW_MAX_ROWS ? (rows - r0) : NPU_EW_MAX_ROWS;
     NpuEwise c = e;

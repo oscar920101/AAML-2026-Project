@@ -50,26 +50,47 @@ struct ECase {
   int ars, brs;       // row strides (-1 = cols)
   int ys_pad;
   uint32_t amis, bmis, ymis;
+  int btab_k;         // > 0: B row table over this many distinct B rows
 };
 
 static int gen_ewise(FILE* fc, FILE* fe, std::uniform_int_distribution<int>& b8) {
   std::vector<ECase> cs = {
-      {0, 125, 512, false, false, -1, -1, 0, 0, 0, 0},   // residual add
-      {0, 125, 512, false, false, -1,  0, 0, 0, 0, 0},   // [512] broadcast (sub)
-      {1, 125, 512, true,  false,  1, -1, 0, 0, 0, 0},   // [125,1] x [125,512]
-      {2, 125, 512, false, true,  -1,  1, 0, 0, 0, 0},   // sqdiff vs mean
-      {0, 1000, 125, false, false, -1, 0, 0, 0, 0, 0},   // attention mask add
-      {1,   7,  13, false, false, 17, 15, 3, 1, 2, 3},   // odd sizes/alignment
-      {0,   3,   5, true,  true,   0,  0, 0, 3, 1, 1},   // scalar op scalar
-      {2, 125,   1, false, false,  1,  0, 0, 0, 0, 0},   // [125,1] op scalar
+      {0, 125, 512, false, false, -1, -1, 0, 0, 0, 0, 0},   // residual add
+      {0, 125, 512, false, false, -1,  0, 0, 0, 0, 0, 0},   // [512] broadcast (sub)
+      {1, 125, 512, true,  false,  1, -1, 0, 0, 0, 0, 0},   // [125,1] x [125,512]
+      {2, 125, 512, false, true,  -1,  1, 0, 0, 0, 0, 0},   // sqdiff vs mean
+      {0, 1000, 125, false, false, -1, 0, 0, 0, 0, 0, 0},   // attention mask add
+      {1,   7,  13, false, false, 17, 15, 3, 1, 2, 3, 0},   // odd sizes/alignment
+      {0,   3,   5, true,  true,   0,  0, 0, 3, 1, 1, 0},   // scalar op scalar
+      {2, 125,   1, false, false,  1,  0, 0, 0, 0, 0, 0},   // [125,1] op scalar
+      // B row table (LayerNorm: x * rg[row], xs + t[row], m * rg[row])
+      {1, 125, 512, false, false, -1, -1, 0, 0, 0, 0, 22},
+      {0, 125, 512, false, false, -1, -1, 0, 0, 0, 0, 81},
+      {1,  40, 512, true,  false,  1, -1, 0, 0, 0, 0, 9},
+      {2,   7,  13, false, false, 17, 15, 3, 1, 2, 3, 3},   // odd sizes/alignment
+      {0, 256,  64, false, true,  -1,  1, 0, 0, 0, 0, 5},   // max rows, B broadcast
+      {1,   1, 512, false, false, -1, -1, 0, 0, 0, 0, 1},   // one row
   };
   for (size_t ci = 0; ci < cs.size(); ++ci) {
     const ECase& c = cs[ci];
     const int ars = c.ars < 0 ? c.cols : c.ars, brs = c.brs < 0 ? c.cols : c.brs;
     const int ys = c.cols + c.ys_pad;
+    const int brows = c.btab_k > 0 ? c.btab_k : c.rows;  // rows stored in B
     const uint32_t alen = (c.rows - 1) * ars + (c.bca ? 1 : c.cols);
-    const uint32_t blen = (c.rows - 1) * brs + (c.bcb ? 1 : c.cols);
+    const uint32_t blen = (brows - 1) * brs + (c.bcb ? 1 : c.cols);
     const uint32_t a = alloc(alen, c.amis), b = alloc(blen, c.bmis);
+    // B row of output row r: r without a table, else a random stored row
+    std::vector<int> brow(c.rows);
+    for (int r = 0; r < c.rows; ++r)
+      brow[r] = c.btab_k > 0 ? std::uniform_int_distribution<int>(0, c.btab_k - 1)(rng) : r;
+    uint32_t tab = 0;
+    if (c.btab_k > 0) {
+      tab = alloc(4 * c.rows, 0);
+      for (int r = 0; r < c.rows; ++r) {
+        const uint32_t v = MEM_BASE + b + (uint32_t)(brow[r] * brs);
+        for (int j = 0; j < 4; ++j) mem[tab + 4 * r + j] = (uint8_t)(v >> (8 * j));
+      }
+    }
     const uint32_t ylen = (c.rows - 1) * ys + c.cols;
     const uint32_t yg = alloc(ylen + 16, c.ymis), y = yg + 8;
     const uint32_t lut = alloc(2048, 0);
@@ -95,7 +116,7 @@ static int gen_ewise(FILE* fc, FILE* fe, std::uniform_int_distribution<int>& b8)
     for (int r = 0; r < c.rows; ++r)
       for (int k = 0; k < c.cols; ++k) {
         const uint8_t av = mem[a + r * ars + (c.bca ? 0 : k)];
-        const uint8_t bv = mem[b + r * brs + (c.bcb ? 0 : k)];
+        const uint8_t bv = mem[b + brow[r] * brs + (c.bcb ? 0 : k)];
         int32_t v;
         if (c.mode == 0) v = (int32_t)((uint32_t)LA[av] + (uint32_t)LB[bv]);
         else if (c.mode == 1) v = LA[av] * LB[bv];
@@ -104,15 +125,18 @@ static int gen_ewise(FILE* fc, FILE* fe, std::uniform_int_distribution<int>& b8)
         o = o < lo ? lo : (o > hi ? hi : o);
         yr[8 + r * ys + k] = (uint8_t)o;
       }
-    const uint32_t flags = (c.bca ? 1u : 0u) | (c.bcb ? 2u : 0u) | ((uint32_t)c.mode << 2);
+    const uint32_t flags = (c.bca ? 1u : 0u) | (c.bcb ? 2u : 0u) | ((uint32_t)c.mode << 2) |
+                           (c.btab_k > 0 ? 32u : 0u);
     uint32_t regs[18] = {MEM_BASE + a, (uint32_t)ars, MEM_BASE + b, (uint32_t)brs,
                          MEM_BASE + y, (uint32_t)ys, MEM_BASE + lut, flags,
-                         (uint32_t)c.rows, 0, (uint32_t)c.cols, 0, 0,
+                         (uint32_t)c.rows, c.btab_k > 0 ? MEM_BASE + tab : 0u,
+                         (uint32_t)c.cols, 0, 0,
                          (uint32_t)mult, (uint32_t)shift, (uint32_t)zp, (uint32_t)lo, (uint32_t)hi};
     for (int i = 0; i < 18; ++i) fprintf(fc, "%08x\n", regs[i]);
     fprintf(fc, "%08x\n%08x\n%08x\n", yg, ylen + 16, 2u);
     for (uint8_t v : yr) fprintf(fe, "%02x\n", v);
-    printf("ewise case %zu: mode=%d rows=%d cols=%d\n", ci, c.mode, c.rows, c.cols);
+    printf("ewise case %zu: mode=%d rows=%d cols=%d btab=%d\n", ci, c.mode, c.rows, c.cols,
+           c.btab_k);
   }
   return (int)cs.size();
 }

@@ -56,16 +56,20 @@
 //   Y[r*y_stride + c] = clamp(MBQM(v, mult, shift) + zp, act_min, act_max)
 //   LA = lut[0..255], LB = lut[256..511], indexed by (uint8_t)value.
 //   MUL / SQD need |operand| < 2^17. Limits: rows <= 4095, cols <= 2048.
+//   B_ROWS: row r of B starts at T[r] (T = rows 32-bit addresses at K) instead
+//   of B + r*b_stride, so several rows can share one B row. rows <= 256.
 // registers: X_ADDR=A, X_STRIDE, W_ADDR=B, W_STRIDE, Y_ADDR, Y_STRIDE,
-//            B_ADDR=lut, FLAGS, M=rows, N=cols, MULT, SHIFT, ZP, ACT_MIN/MAX
+//            B_ADDR=lut, FLAGS, M=rows, K=T, N=cols, MULT, SHIFT, ZP, ACT_MIN/MAX
 #define NPU_EW_BCAST_A 1u
 #define NPU_EW_BCAST_B 2u
 #define NPU_EW_MODE_ADD (0u << 2)
 #define NPU_EW_MODE_MUL (1u << 2)
 #define NPU_EW_MODE_SQD (2u << 2)
 #define NPU_EW_KEEP_LUT 16u
+#define NPU_EW_B_ROWS 32u
 #define NPU_EW_MAX_ROWS 4095
 #define NPU_EW_MAX_COLS 2048
+#define NPU_EW_MAX_TABLE_ROWS 256
 
 #define NPU_OP_ROWOP 3
 
@@ -118,8 +122,14 @@ struct NpuEwise {
   uint32_t mode;           // NPU_EW_MODE_*
   const int32_t* lut;      // 512 entries, already written back to memory
   int32_t mult, shift, zp, act_min, act_max;
+  // Optional B row table (NPU_EW_B_ROWS): rows entries, b_rows[r] = address
+  // of B's row r. b and b_len then give the memory those rows lie in (for
+  // cache maintenance); b_stride is unused.
+  const uintptr_t* b_rows = nullptr;
+  size_t b_len = 0;
 };
-// Launch an elementwise op and wait for it (handles D-cache maintenance).
+// Launch an elementwise op and wait for it (handles D-cache maintenance,
+// including the B row table).
 void npu_ewise(const NpuEwise& e);
 
 struct NpuRowop {

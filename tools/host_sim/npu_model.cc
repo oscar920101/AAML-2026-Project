@@ -74,7 +74,10 @@ void run_ewise() {
   const int32_t zp = R32(NPU_R_ZP), lo = R32(NPU_R_ACT_MIN), hi = R32(NPU_R_ACT_MAX);
   const bool bca = flags & NPU_EW_BCAST_A, bcb = flags & NPU_EW_BCAST_B;
   const uint32_t mode = flags & (3u << 2);
-  if (rows < 1 || rows > NPU_EW_MAX_ROWS || cols < 1 || cols > NPU_EW_MAX_COLS) {
+  const uintptr_t* b_rows =
+      (flags & NPU_EW_B_ROWS) ? (const uintptr_t*)regs[NPU_R_K] : nullptr;
+  if (rows < 1 || rows > NPU_EW_MAX_ROWS || cols < 1 || cols > NPU_EW_MAX_COLS ||
+      (b_rows && rows > NPU_EW_MAX_TABLE_ROWS)) {
     fprintf(stderr, "NPU model: unsupported EWISE rows=%d cols=%d\n", rows, cols);
     abort();
   }
@@ -85,10 +88,11 @@ void run_ewise() {
     }
     return v;
   };
-  for (int r = 0; r < rows; ++r)
+  for (int r = 0; r < rows; ++r) {
+    const int8_t* br = b_rows ? (const int8_t*)b_rows[r] : b + (size_t)r * bs;
     for (int c = 0; c < cols; ++c) {
       const int32_t A = lut[(uint8_t)a[(size_t)r * as + (bca ? 0 : c)]];
-      const int32_t B = lut[256 + (uint8_t)b[(size_t)r * bs + (bcb ? 0 : c)]];
+      const int32_t B = lut[256 + (uint8_t)br[bcb ? 0 : c]];
       int32_t v;
       if (mode == NPU_EW_MODE_ADD) {
         v = (int32_t)((uint32_t)A + (uint32_t)B);
@@ -102,6 +106,7 @@ void run_ewise() {
       o = o < lo ? lo : (o > hi ? hi : o);
       y[(size_t)r * ys + c] = (int8_t)o;
     }
+  }
   ++g_ops;
 }
 

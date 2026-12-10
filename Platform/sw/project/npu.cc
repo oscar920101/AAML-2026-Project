@@ -246,19 +246,26 @@ void npu_rowop(const NpuRowop& r) {
   g_npu_cache_cycles += (t1 - t0) + (t3 - t2);
 }
 
-void npu_ewise_launch(const NpuEwise& e) {
+namespace {
+void ewise_write_regs(const NpuEwise& e) {
   const uint32_t flags = (e.a_bcast ? NPU_EW_BCAST_A : 0u) |
-                         (e.b_bcast ? NPU_EW_BCAST_B : 0u) | e.mode;
+                         (e.b_bcast ? NPU_EW_BCAST_B : 0u) |
+                         (e.b_rows ? NPU_EW_B_ROWS : 0u) | e.mode;
   NPU_REGW(0, e.a, e.a_stride);
   NPU_REGW(2, e.b, e.b_stride);
   NPU_REGW(4, e.y, e.y_stride);
   NPU_REGW(6, e.lut, flags);
-  NPU_REGW(8, e.rows, 0);
+  NPU_REGW(8, e.rows, e.b_rows);
   NPU_REGW(10, e.cols, 0);
   NPU_REGW(13, e.mult, e.shift);
   NPU_REGW(15, e.zp, e.act_min);
   NPU_REGW(17, e.act_max, 0);
   g_npu_node_npu_only = true;
+}
+}  // namespace
+
+void npu_ewise_launch(const NpuEwise& e) {
+  ewise_write_regs(e);
   uint64_t t1 = perf_get_mcycle64();
   NPU_START(NPU_OP_EWISE);
   NPU_WAIT();
@@ -268,25 +275,15 @@ void npu_ewise_launch(const NpuEwise& e) {
 void npu_ewise(const NpuEwise& e) {
   uint64_t t0 = perf_get_mcycle64();
   const size_t a_len = span(e.rows, e.a_stride, e.a_bcast ? 1 : e.cols);
-  const size_t b_len = span(e.rows, e.b_stride, e.b_bcast ? 1 : e.cols);
+  const size_t b_len = e.b_rows ? e.b_len : span(e.rows, e.b_stride, e.b_bcast ? 1 : e.cols);
   const size_t y_len = span(e.rows, e.y_stride, e.cols);
   if (!e.a_const) npu_prepare_input(e.a, a_len);
   if (!e.b_const) npu_prepare_input(e.b, b_len);
+  if (e.b_rows) npu_prepare_input(e.b_rows, sizeof(uintptr_t) * e.rows);
   const bool inval_after = npu_prepare_output(e.y, y_len, e.y_stride == (uint32_t)e.cols);
   uint64_t t1 = perf_get_mcycle64();
 
-  const uint32_t flags = (e.a_bcast ? NPU_EW_BCAST_A : 0u) |
-                         (e.b_bcast ? NPU_EW_BCAST_B : 0u) | e.mode;
-  NPU_REGW(0, e.a, e.a_stride);
-  NPU_REGW(2, e.b, e.b_stride);
-  NPU_REGW(4, e.y, e.y_stride);
-  NPU_REGW(6, e.lut, flags);
-  NPU_REGW(8, e.rows, 0);
-  NPU_REGW(10, e.cols, 0);
-  NPU_REGW(13, e.mult, e.shift);
-  NPU_REGW(15, e.zp, e.act_min);
-  NPU_REGW(17, e.act_max, 0);
-  g_npu_node_npu_only = true;
+  ewise_write_regs(e);
   NPU_START(NPU_OP_EWISE);
   NPU_WAIT();
   uint64_t t2 = perf_get_mcycle64();

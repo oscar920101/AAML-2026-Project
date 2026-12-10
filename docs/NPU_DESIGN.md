@@ -27,21 +27,22 @@ bit-exact with the golden outputs.
 | + 75 MHz (CPU and ROWOP timing fixes) | 21.1 M | 6.7% shorter period; DDR latency costs more cycles |
 | + 80 MHz (reset trees, CPU timing fixes) | 21.3 M | 6.3% shorter period |
 | + fused LayerNorm (`AAML_LAYER_NORM`) | 20.6 M | ten ops → one per LayerNorm (section 3) |
-| + NPU write bursts per 32-byte line | **19.9 M** | element-wise outputs no longer one AXI burst per 8 bytes |
+| + NPU write bursts per 32-byte line | 19.9 M | element-wise outputs no longer one AXI burst per 8 bytes |
+| + LayerNorm row sharing (EWISE B row table) | **19.1 M** | `r·γ`, `m·r·γ`, `β − m·r·γ` once per distinct row value |
 
 Full grading-style run (`make run`, 8,000,000-byte arena, unmodified
-`build_SoC.tcl`, WNS +0.337 ns at 80 MHz):
+`build_SoC.tcl`, WNS +0.248 ns at 80 MHz):
 
 | Samples | Result | Cycles |
 |---|---|---|
-| 0–4 | all PASS | 19.9 M, 19.7 M, 19.7 M, 19.7 M, 19.8 M |
-| Total | 5 / 5 PASS | **98.9 M** (1.235 s) |
+| 0–4 | all PASS | 19.1 M, 18.8 M, 19.0 M, 19.0 M, 19.1 M |
+| Total | 5 / 5 PASS | **95.1 M** (1.188 s) |
 
 Per-round history, including failed attempts, is in [`NOTES.md`](../NOTES.md).
 The rules for which files may change are in [`CLAUDE.md`](../CLAUDE.md).
 
 The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
-(about 4,049 s), so this is about 3,300x faster in wall-clock time.
+(about 4,049 s), so this is about 3,400x faster in wall-clock time.
 
 ## 1. Overview
 
@@ -95,6 +96,9 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
   only depends on the int8 value, so the driver tabulates it into the two LUTs.
   SUB is ADD with LB negated.
 * Supports a per-input row stride and column broadcast.
+* Optional B row table (`B_ROWS`, ≤ 256 rows): B's row r starts at the r-th
+  address of a table read before the first row, so output rows can share B
+  rows (LayerNorm row sharing).
 * The same op doubles as a strided copy engine for RESHAPE and TRANSPOSE.
 
 ### ROWOP (op 3)
@@ -112,8 +116,9 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
 ### Resources and timing (post-route, 80 MHz)
 * The NPU uses 13.1 K LUT, 11.2 K FF, 65 RAMB36, 25 RAMB18 and 226 of the
   240 DSPs (70 MHz figures; the 75/80 MHz changes add a few registers).
-* WNS is +0.337 ns at 80 MHz with the course's unmodified `build_SoC.tcl`
-  (which must not be changed). It was +0.045 ns at 80 MHz before the EX
+* WNS is +0.248 ns at 80 MHz with the course's unmodified `build_SoC.tcl`
+  (which must not be changed); +0.337 ns before the EWISE B row table
+  (builds vary by about ±0.3 ns). It was +0.045 ns at 80 MHz before the EX
   forwarding select was registered, +0.171 ns at 75 MHz, +0.234 ns at
   70 MHz and +0.133 ns at 65 MHz.
 * Fixes that made 70 MHz fit:
@@ -161,7 +166,7 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
 | AAML_HEAD_BMM (custom, from the model rewrite) | `head_bmm.cc`: one `npu_gemm_launch()` per head on column blocks of the FC outputs (row stride 512) |
 | AAML_ATTN_PRE (custom, model rewrite) | `attn_pre.cc`: one EWISE table-lookup pass (CPU fallback for a non-uniform mask) |
 | AAML_UNIFORM_ATTN (custom, model rewrite) | `uniform_attn.cc`: one softmax row (`fast_softmax_int8`), then p·V as an m = 1 GEMM per 256 output columns (CPU fallback) |
-| AAML_LAYER_NORM (custom, model rewrite) | `layer_norm.cc`: two ROWSUM + MEAN-tail passes, one table for RSQRT(ADD(v, eps)), six `npu_binary_int8()` passes; parameters from Prepare |
+| AAML_LAYER_NORM (custom, model rewrite) | `layer_norm.cc`: two ROWSUM + MEAN-tail passes, one table for RSQRT(ADD(v, eps)), six EWISE passes; `r·γ`, `m·r·γ` and `β − m·r·γ` only for distinct `r` / (`m`, `r`) rows, read back through the B row table (`npu_binary_rows_int8()`); parameters from Prepare |
 | TRANSPOSE | `npu_transpose_rows_int8()`: strided copies on EWISE (none left in the rewritten model) |
 | RESHAPE | `npu_copy_bytes()` for ≥ 8 KB; `memcpy` otherwise (one tiny one left) |
 | SOFTMAX | `fast_softmax_int8()` → ROWOP; table-driven CPU code as fallback |

@@ -216,6 +216,7 @@ module NPU (
         .cfg_b_addr(regs[2]), .cfg_b_stride(regs[3]),
         .cfg_y_addr(regs[4]), .cfg_y_stride(regs[5]),
         .cfg_lut_addr(regs[6]), .cfg_flags(regs[7]),
+        .cfg_btab_addr(regs[9]),       // K register: unused by EWISE otherwise
         .cfg_m(regs[8]), .cfg_n(regs[10]),
         .cfg_mult(regs[13]), .cfg_shift(regs[14]), .cfg_zp(regs[15]),
         .cfg_act_min(regs[16]), .cfg_act_max(regs[17]),

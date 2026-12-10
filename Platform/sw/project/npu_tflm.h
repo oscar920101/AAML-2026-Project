@@ -20,6 +20,19 @@ bool npu_binary_int8(NpuBinOp op, const tflite::ArithmeticParams& p,
                      const tflite::RuntimeShape& shape2, const int8_t* in2,
                      const tflite::RuntimeShape& out_shape, int8_t* out);
 
+// True if npu_binary_rows_int8() can run an op with these parameters (the
+// NPU path exists; npu_binary_int8() additionally checks the shapes).
+bool npu_binary_supported(NpuBinOp op, const tflite::ArithmeticParams& p);
+
+// [rows, cols] int8 binary op whose second input is given per row: row r of
+// in2 is the cols bytes at in2_rows[r] (rows <= NPU_EW_MAX_TABLE_ROWS). Those
+// rows lie in [in2, in2 + in2_len); in2_rows itself is plain memory the
+// caller has written. in1 is [rows, cols], or one value per row if in1_col.
+// Same arithmetic as npu_binary_int8(); false = not supported (nothing done).
+bool npu_binary_rows_int8(NpuBinOp op, const tflite::ArithmeticParams& p, const int8_t* in1,
+                          bool in1_col, const int8_t* in2, size_t in2_len,
+                          const uintptr_t* in2_rows, int rows, int cols, int8_t* out);
+
 // Called from the kernels' Prepare: builds and caches the LUTs that an int8
 // binary op with these parameters will use (and the shared copy LUT), so
 // that this work is not done during the first Invoke. Optional: Eval builds

@@ -26,6 +26,7 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
 | 14 | 2026-12-09 | exp/clock80 → main | 80 MHz. CPU: local reset trees (CPU and NPU); SRT divider output registered; RAS stack written without `fire`; D-cache data input selected by `mem_wr` only and the way select of `cpu_data_o` registered; branch unit reads the forwarded operands of the current cycle. See notes. | 105,788,759 (1322 ms) | 80 MHz | +0.045 ns (new bitstream `out_v8_80.bit`) | Kept: 5/5 PASS, −5.4% in ms (+1.0% cycles). First build at 80 MHz: −0.807 ns; second build met timing. |
 | 15 | 2026-12-10 | exp/ln-fuse → main | Model rewrite pass 5: each LayerNorm (10 ops) → `AAML_LAYER_NORM` (`layer_norm.cc`), same steps with the stock arithmetic; ADD(v, eps) → RSQRT as one Prepare-time table. SQUARED_DIFFERENCE parameters and the RSQRT table code shared with the stock kernels via `op_params`. 249 → 96 ops. | 102,316,516 (1278 ms) | 80 MHz | +0.045 ns (same bitstream `out_v8_80.bit`) | Kept: 5/5 PASS, −3.3%. Host simulation: identical to the stock model on 200 random inputs. |
 | 16 | 2026-12-10 | exp/wr-coalesce80 → main | NPU write engine merges aligned 8-byte segments of one 32-byte line into one burst (≤ 8 beats); FIFO entries hold a line; `seg_space` counts the merge buffer. CPU: EX forwarding select computed in ID from the next MEM / WB state and registered; I-cache output register loads in every IDLE cycle. | 98,854,893 (1235 ms) | 80 MHz | +0.337 ns | Kept: 5/5 PASS, −3.4% (main 1278 ms). Earlier: 75 MHz alone 1360 ms vs 1397 ms (+0.011 ns); 80 MHz without the forwarding change −0.267 / −0.494 ns. |
+| 17 | 2026-12-10 | exp/ln-dedup → main | EWISE B row table (flag 5, table address in reg 9): B row r read from T[r]. LayerNorm computes `r·γ` once per distinct `r` and `m·r·γ`, `β − m·r·γ` once per distinct (`m`, `r`); `x·rg` and `xs + t` read those rows through the table. Driver: `npu_binary_rows_int8()`, `npu_binary_supported()`; EWISE register writes and op setup shared. | 95,087,362 (1188 ms) | 80 MHz | +0.248 ns | Kept: 5/5 PASS, −3.8% (main 1235 ms). Host sim identical on 200 random inputs; NPU testbench (6 new table cases, STALL 0/1) passes. |
 
 ## Notes
 
@@ -309,6 +310,17 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
   - Profile before this round (sample 1, 20.41 M): FC 13.46 M (66%),
     AAML_LAYER_NORM 4.91 M (24%), ADD 0.69 M, attention ops 0.95 M, the
     rest 0.4 M; NPU busy 19.55 M.
+- Round 17 (LayerNorm row sharing):
+  - An EWISE pass costs about 33 K cycles for 125×512 whether an input is
+    broadcast or not (testbench), so a LayerNorm was ~6 such passes. Now
+    `r·γ` runs on k1 rows, `m·rg` and `β − ms` on k2 rows (k1 ≈ 4–22,
+    k2 ≈ 11–81 for the public samples): sample 1 went from 19.71 M to
+    18.85 M, i.e. LayerNorm 4.9 M → about 4.0 M.
+  - The data dependence is only in speed: with all rows distinct it does the
+    same work as before plus the table read (one burst of 4·R bytes).
+  - The table shares read tag 7 with ROWOP; each engine only takes data
+    while it is busy.
+  - 85 MHz probe on the round-16 hardware: −0.212 ns (to be analyzed).
 - Findings 2026-12-09 night (not implemented):
   - **Padding skip is not exact for this model.** SUB(1, mask) has scale
     39.2 / zp 127, so mask 0 and mask 1 quantize to the same value (127). The
@@ -339,4 +351,4 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
   - **LayerNorm rows repeat.** `rg = r·γ` has only 4–22 distinct rows out of
     125, and `m·rg` and `β − m·rg` have 11–81 (host simulation, sample 0).
     Using this needs a per-row B address in the consumer passes (`x·rg`,
-    `+t`). Estimated at about 2% for a lot of complexity, so not done.
+    `+t`). First estimated at about 2%; done in round 17 for −3.8%.
