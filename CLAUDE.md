@@ -1,7 +1,8 @@
 # AAML2026 final project: rules for working in this repo
 
 Sources: the course spec (nycu-caslab.github.io/AAML2026/project/final_project.html)
-and TA answers on Discord (2026-12-02 to 12-07). Design notes: `docs/NPU_DESIGN.md`.
+and TA answers on Discord (2026-12-02 to 12-07; full text in `docs/TA_QA.md`).
+Design notes: `docs/NPU_DESIGN.md`.
 Experiment log: `NOTES.md`.
 
 ## Read first

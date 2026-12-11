@@ -11,6 +11,7 @@
 | [`NPU_DESIGN.md`](NPU_DESIGN.md) | 硬體與軟體的完整設計（英文）：暫存器、每個引擎的演算法、cache coherence |
 | [`../NOTES.md`](../NOTES.md) | 每一輪優化的紀錄（英文），**包含失敗的嘗試和原因** |
 | [`../CLAUDE.md`](../CLAUDE.md) | 能改／不能改的完整規則（AI 助理會自動讀這份） |
+| [`TA_QA.md`](TA_QA.md) | 助教在 Discord 的問答原文與一覽表：哪些做法助教明確允許／禁止 |
 | `Platform/sw/project/npu.h` | NPU 暫存器與每個運算的精確定義（RTL、C model、testbench 都照它） |
 
 ## 目錄
@@ -437,7 +438,7 @@ git push origin main
 
 ## 9. 能改／不能改
 
-完整表格在 `CLAUDE.md`，摘要：
+完整表格在 `CLAUDE.md`，助教的原話在 [`TA_QA.md`](TA_QA.md)，摘要：
 
 - **可以**：`NPU.v`、`npu_*.v`、CPU 微架構（不能動 `mcycle` 等效能計數器）、`Platform/sw/project/*`、
   `Platform/sw/tflm_patches/**`、`project.mk`、`linker.ld`、`platform_config.h` 的時脈（5 MHz 的倍數）、
