@@ -582,7 +582,7 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
     512 cycles) and clears valid and dirty of both ways, without write-back.
     Unit check (iverilog, scratch `tb_dcinit.v`): all bits preset to 1 →
     all 0 after the walk, and a following `fence.i` writes nothing.
-  - Board test (scratch `rerun_test.sh` / `ta_rerun.py`): program once,
+  - Board test (now `tools/board/rerun_test.sh`): program once,
     then `make run`-style runs A, A, B (the 5 samples in reverse order: other
     test data at the same addresses, like a hidden test set), A. Main:
     run 2 crashes. With the fix: 4 × 5/5 PASS.
@@ -597,6 +597,11 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
   - Board: 64,105,941 cycles, 674 ms, 5/5 PASS; slightly fewer cycles than
     at 100 MHz (DDR latency is fewer cycles at a lower clock). Repeated runs
     A, A, B, A: 4 × 5/5 PASS. CPU stress test matched the host.
+- Tools (no design change): the repeated-run check and the CPU stress test,
+  until now only in a local scratch folder, are in the repo for the handoff:
+  `tools/board/rerun_test.sh` (+ `rerun_runs.py`, `reverse_samples.py`) and
+  `tools/board/cpu_stress/run.sh`. Both checked on the board with
+  `out_v20_95.bit`. `run_eval.sh` now defaults to `Platform/build/out.bit`.
 - Findings 2026-12-09 night (not implemented):
   - **Padding skip is not exact for this model.** SUB(1, mask) has scale
     39.2 / zp 127, so mask 0 and mask 1 quantize to the same value (127). The

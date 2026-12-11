@@ -11,11 +11,13 @@
   6. leaves the app through its warm-reboot item (lab menu 'r'), so that the
      next run may skip step 3 and upload only the chunks that changed
 
-Warm runs: opening the UART resets the SoC (DTR), but the D-cache valid and
-dirty bits are distributed RAM without a reset. Lines of the previous run
-would survive into the next one (stale rodata, old .data written back over
-the upload). The warm-reboot item writes back and evicts the D-cache first,
-so a warm run is only made when step 6 of the previous run succeeded.
+Warm runs: opening the UART resets the SoC (DTR). The D-cache valid and
+dirty bits are distributed RAM; before the D-cache INIT walk (NOTES.md
+round 28) they had no reset, and lines of the previous run survived into the
+next one. The warm-reboot item still writes back and evicts the D-cache
+first, and a warm run is only made when step 6 of the previous run
+succeeded. For the grader's flow (program once, `make run` several times)
+use rerun_test.sh.
 
 usage: run_board.py --bin main.bin --bit out.bit [--keys t] [--log out.log]
                     [--until "Total for"] [--timeout 3600]

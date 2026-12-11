@@ -44,6 +44,11 @@ make run         # 編軟體、JTAG 上傳、開 UART；選單按 t 跑 5 筆 go
 | 改寫模型 vs 原始模型，隨機輸入比對 | `tools/host_sim/compare_models.sh 100` → 要印 IDENTICAL | ~2 min |
 | 只建 bitstream 看 WNS（乾淨 clone） | `tools/hw_build_only.sh` | ~13 min |
 | 板子上跑 5 筆（像助教那樣） | `tools/board/run_eval.sh <name>`；加 `DEFS="-DOP_PROFILE"` 會印每個 op 的 cycles | ~4 min |
+| 燒一次、連跑 4 次 `make run`（A、A、B、A，B 是 5 筆資料倒序） | `tools/board/rerun_test.sh [name]` → 要印 `RERUN_OK` | ~25 min |
+| CPU stress test（乘除法、各種寬度讀寫與 cache 換出、分支/遞迴，和 PC 算的答案比對） | `tools/board/cpu_stress/run.sh [name]` → 要印 `STRESS_MATCH` | ~5 min |
+
+板子工具預設用 `Platform/build/out.bit`（`make prog` 產生的），要用別的 bitstream 就設
+`BIT=...`；UART 不是 `/dev/ttyUSB1` 就設 `PORT=...`。bitstream 必須是從同一份程式碼建的。
 
 **每一輪合格標準（四項都要過才可以 merge 進 main）：**
 
@@ -53,7 +58,16 @@ make run         # 編軟體、JTAG 上傳、開 UART；選單按 t 跑 5 筆 go
 3. `PLATFORM_CLOCK_HZ` 是 5 MHz 的倍數。
 4. 只動了允許的檔案：`git diff --stat upstream/main` 檢查。
 
-另外建議：連續跑兩次 `make run`（中間不 `make prog`）都要 PASS，因為助教可能這樣跑。
+**改了 CPU、cache、boot 或時脈的話，另外要跑：**
+
+- `tools/board/rerun_test.sh`：助教可能燒一次就連跑好幾次（例如先 public 再 hidden test）。
+  舊版 main 就有「第二次 `make run` 當機」的 bug（D-cache 留著上一個程式的髒資料），
+  平常每次重燒錄是測不出來的。
+- `tools/board/cpu_stress/run.sh`：CPU 改壞了某種指令組合時，BERT 可能剛好沒用到，
+  golden 照樣 PASS，換了 hidden test 或改了程式才出錯。
+
+只改 NPU 或軟體 kernel 的話，golden + `tools/hw_sim`（改 RTL 時）+ `compare_models.sh`
+（改模型或 op 語意時）就夠了。
 
 ## 4. 能改／不能改（完整表格在 CLAUDE.md）
 
@@ -80,7 +94,8 @@ make run         # 編軟體、JTAG 上傳、開 UART；選單按 t 跑 5 筆 go
 | `Platform/sw/tflm_patches/` | 改過的 TFLM kernel（`batch_matmul.h`、`fully_connected.h` 等，呼叫 NPU） |
 | `Platform/sw/project/layer_norm.cc`、`uniform_attn.cc`、`attn_pre.cc`、`head_bmm.cc` | 自訂 fused op |
 | `Platform/sw/models/bert_medium_int8_fold.tflite` | 改寫後的模型（`tools/model_rewrite/run.sh` 產生） |
-| `tools/hw_sim/`、`tools/host_sim/`、`tools/board/`、`tools/model_rewrite/` | 測試與工具 |
+| `tools/hw_sim/`、`tools/host_sim/`、`tools/model_rewrite/` | RTL testbench、host 模擬、模型改寫 |
+| `tools/board/` | 板子工具：`run_eval.sh`（5 筆評測）、`rerun_test.sh`（連跑 4 次）、`cpu_stress/`（CPU 壓力測試）、`run_board.py`（底層：燒錄、上傳、按鍵） |
 
 ## 6. 簡報素材
 

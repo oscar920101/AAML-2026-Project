@@ -472,6 +472,8 @@ built during Invoke, and that number should be 0.
 | Regenerate the rewritten model | `tools/model_rewrite/run.sh` (see `tools/model_rewrite/README.md`) | ~10 s |
 | List a model's ops | `tools/model_rewrite/list_ops.py <model.tflite> [first] [last]` | |
 | **Board, grading-style 5 samples** | `tools/board/run_eval.sh <name>` (`DEFS="-DOP_PROFILE ..."` for a profile). Builds with the committed `project.mk`, runs, prints pass count, cycles and `Time (...): N ms`. Logs go to `../logs/runs/final_<name>.log` | ~4 min |
+| **Board, program once and `make run` 4 times** (A, A, B = samples reversed, A; after CPU / cache / boot changes) | `tools/board/rerun_test.sh [name]` → `RERUN_OK` | ~25 min |
+| **Board, CPU stress test** (M extension, mixed-width loads/stores with evictions, control flow; compared with a host build) | `tools/board/cpu_stress/run.sh [name]` → `STRESS_MATCH` | ~5 min |
 | Bitstream | `make prog` (or the Vivado batch flow in `Platform/hw/build_SoC.tcl`) | ~13 min |
 | Board, unattended | `tools/board/run_board.py --bin Platform/build/sw/main.bin --bit Platform/build/out.bit --keys t --until "Total for"` | ~10 min (upload) |
 
