@@ -36,6 +36,9 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
 | 24 | 2026-12-10 | exp/ewblock | EWISE B block mode (flag 64: B loaded once into a 64 KB buffer, rows picked by the row table) and a 32-entry NPU write FIFO. | 95,180,313 (951 ms) | 100 MHz | +0.107 ns | Not merged: no faster than main (950 ms). Board bench in the notes. |
 | 25 | 2026-12-11 | exp/ewsum → main | GEMM packed mode: two output channels per DSP for every FULLY_CONNECTED (`w_off = 0`, W not transposed): DSP48E1 pre-adder `w_a·2^16 + w_b`, per-DSP wrap counter recovers both sums exactly; 16 W banks, two segments per row. | 66,643,679 (666 ms) | 100 MHz | +0.115 ns clean clone (`out_v17_100.bit`) | Kept: 5/5 PASS, −29.9% (main 950 ms). hw_sim incl. 7 new packed / extreme-value cases, both stall modes; CPU stress test matched. Packed GEMM alone: +0.182 ns dev tree but −0.428 ns clean clone, fixed by a late D-cache metadata write and EX `reg_rd` (see notes). |
 | 26 | 2026-12-11 | exp/wrburst | NPU writes as multi-line AXI bursts (up to 4 lines per AW). | — | 100 MHz | −0.135 ns | Not merged: write-only EWISE bench unchanged (26.1 K cycles per 64 KB), and timing failed. |
+| 27 | 2026-12-11 | exp/ewrowsum → main | EWISE row sums (flags 64/128): the int8 outputs of each row are summed into an int32 written to `X_OFF + 4r`, optionally without writing Y. LayerNorm gets `Σ_c SQD(x, m)` directly: sq is no longer written and read back by ROWSUM. hw_sim now runs every generated case (it stopped at 24 of 37). | 64,329,859 (643 ms) | 100 MHz | +0.188 ns clean clone (`out_v18_100.bit`) | Kept: 5/5 PASS, −3.5% (main 666 ms). hw_sim 44/44 both stall modes; host sim identical on 100 random inputs. Merged to main together with rounds 28/29. |
+| 28 | 2026-12-11 | exp/dcinit | D-cache valid / dirty cleared by a 512-cycle walk after reset: a second `make run` without `make prog` crashed (main too), because stale dirty lines survived the UART reset and the boot ROM's `fence.i` wrote them over the new image. | 64,329,859 (643 ms) | 100 MHz | +0.031 ns clean clone (`out_v19_100.bit`) | Kept: repeated runs A, A, B (other data), A all 5/5 PASS on one programming (main crashes on the second run). Unit test of the walk (iverilog). |
+| 29 | 2026-12-11 | exp/safe95 → main | Clock 95 MHz (`platform_config.h`) for timing margin, user's decision: the basic score comes first. | 64,105,941 (674 ms) | 95 MHz | +0.267 ns clean clone (`out_v20_95.bit`) | Kept (user's decision, although slower than 666 ms): 5/5 PASS; repeated runs A, A, B, A all 5/5 PASS on one programming; CPU stress test matched; spec check clean. Rounds 27–29 merged together. |
 
 ## Notes
 
@@ -551,6 +554,49 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
   flow), not the per-line coherence handshake (about 5 cycles per line).
   Builds −0.304 / −0.135 ns. Patch: `logs/patches/round26_wrburst.patch`
   (outside the repo).
+- Round 27 (EWISE row sums, exp/ewrowsum). Profile at 666 ms (sample 1,
+  13.2 M): FULLY_CONNECTED 7.83 M (close to 400 MAC/cycle plus the
+  weight-bound M = 1 layers), LayerNorm 3.35 M (17 × 197 K), ADD 0.66 M,
+  HEAD_BMM 0.45 M, SOFTMAX 0.30 M. A LayerNorm was about six 64 KB passes and
+  writes (≈ 2.5 B/cycle) bound them.
+  - The SQD pass now writes nothing: the collector adds the valid bytes of
+    each requantized word (stage A) into a row accumulator (stage B) and
+    sends one 4-byte segment per row. A data segment has the writer port
+    first; a finished sum waits in one register. With Y written too, rows
+    need N ≥ 5 so a row always has a free cycle before the next sum.
+  - Board: 64,329,859 cycles (−2.31 M, ≈ 136 K per LayerNorm), 643 ms.
+  - **Testbench bug found:** `tb_npu.v` had `NCASES = 24` while
+    `gen_tests` wrote 37 cases, so EWISE cases 9–13 and all ROWOP cases had
+    not run since the GEMM case list grew. run.sh now passes the count from
+    `ncases.txt`; all 44 cases pass in both stall modes.
+  - Repeated `make run` without `make prog` failed here and on main
+    (round 28 fixes it); round 27 itself merged together with rounds 28/29.
+- Round 28 (D-cache cleared at reset, exp/dcinit). **Found while checking
+  the grading flow:** after `make prog` and one `make run`, a second
+  `make run` without `make prog` crashed right after "Samples: 5" (back in
+  the boot ROM, "SYNC"), on main 7ed1a80 as well. The D-cache valid / dirty
+  bits are LUT RAM without a reset (course code), so the UART DTR reset of
+  `make run` keeps the previous program's lines, and the boot ROM's
+  `fence.i` writes their dirty data back over the image just uploaded.
+  - Fix: after reset `dcache_pro` walks all 512 sets once (state `INIT`,
+    512 cycles) and clears valid and dirty of both ways, without write-back.
+    Unit check (iverilog, scratch `tb_dcinit.v`): all bits preset to 1 →
+    all 0 after the walk, and a following `fence.i` writes nothing.
+  - Board test (scratch `rerun_test.sh` / `ta_rerun.py`): program once,
+    then `make run`-style runs A, A, B (the 5 samples in reverse order: other
+    test data at the same addresses, like a hidden test set), A. Main:
+    run 2 crashes. With the fix: 4 × 5/5 PASS.
+  - Opening the UART under WSL (usbipd) does not always give the DTR reset
+    edge (no "SYNC"); the test forces one (DTR low, then high). That is the
+    host side, not the design.
+  - Clean clone at 100 MHz: WNS +0.031 ns.
+- Round 29 (95 MHz, exp/safe95). The user's priority is the basic score
+  (any failed basic item, e.g. negative slack, zeroes the project), so the
+  submission runs at 95 MHz for margin: clean clone WNS +0.267 ns (100 MHz:
+  +0.031 ns). Merged although slower than 666 ms (user's decision).
+  - Board: 64,105,941 cycles, 674 ms, 5/5 PASS; slightly fewer cycles than
+    at 100 MHz (DDR latency is fewer cycles at a lower clock). Repeated runs
+    A, A, B, A: 4 × 5/5 PASS. CPU stress test matched the host.
 - Findings 2026-12-09 night (not implemented):
   - **Padding skip is not exact for this model.** SUB(1, mask) has scale
     39.2 / zp 127, so mask 0 and mask 1 quantize to the same value (127). The

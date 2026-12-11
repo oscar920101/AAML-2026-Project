@@ -1,7 +1,7 @@
 # BERT-Medium NPU — design and handoff notes
 
 How the accelerator works, how to build and test it, and where the remaining
-time goes. Cycle counts are for one inference (`public_test_0`) on the Arty
+time goes. New to the project? Start with [`HANDOFF.md`](HANDOFF.md). Cycle counts are for one inference (`public_test_0`) on the Arty
 A7-100T (65 MHz, then 70, 75, 80, 85, 90, 95 and 100 MHz in the last rows). All results are
 bit-exact with the golden outputs.
 
@@ -36,20 +36,24 @@ bit-exact with the golden outputs.
 | + 100 MHz (registered EX redirect, two-cycle wrong-path squash) | 19.4 M | 5.0% shorter period, +0.48% cycles |
 | + 4-lane EWISE | 19.1 M | broadcast-input passes (LayerNorm `x − m`, attention pre-chain, GATHER copies) at 4 elements/cycle |
 | + two GEMM channels per DSP | 13.4 M | every FULLY_CONNECTED at 400 MACs/cycle (DSP pre-adder packing, section 2) |
+| + EWISE row sums | 12.9 M | LayerNorm's squared differences summed on the fly, never written (section 2) |
+| + D-cache cleared at reset; 95 MHz | 12.9 M | repeated `make run` safe; 5% longer period for timing margin |
 
-Full board run (8,000,000-byte arena, unmodified `build_SoC.tcl`,
-WNS +0.115 ns at 100 MHz, built from a fresh clone with `make prog`):
+Full board run of the submission (8,000,000-byte arena, unmodified
+`build_SoC.tcl`, **95 MHz**, WNS +0.267 ns, built from a fresh clone with
+`make prog`). The same design met 100 MHz with +0.031 ns (64.3 M cycles,
+0.643 s); 95 MHz was chosen for timing margin.
 
 | Samples | Result | Cycles |
 |---|---|---|
-| 0–4 | all PASS | 13.4 M, 13.2 M, 13.3 M, 13.3 M, 13.4 M |
-| Total | 5 / 5 PASS | **66.7 M** (0.666 s) |
+| 0–4 | all PASS | 12.9 M, 12.7 M, 12.7 M, 12.8 M, 12.9 M |
+| Total | 5 / 5 PASS | **64.1 M** (0.674 s at 95 MHz) |
 
 Per-round history, including failed attempts, is in [`NOTES.md`](../NOTES.md).
 The rules for which files may change are in [`CLAUDE.md`](../CLAUDE.md).
 
 The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
-(about 4,049 s), so this is about 6,080x faster in wall-clock time.
+(about 4,049 s), so this is about 6,000x faster in wall-clock time.
 
 ## 1. Overview
 
@@ -127,6 +131,12 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
 * Optional B row table (`B_ROWS`, ≤ 256 rows): B's row r starts at the r-th
   address of a table read before the first row, so output rows can share B
   rows (LayerNorm row sharing).
+* Optional row sums (`ROW_SUMS`, address in `X_OFF`): the int32 sum of
+  each output row's int8 values, one 4-byte write per row; with `NO_Y` the
+  values themselves are not written. LayerNorm uses it for
+  `Σ_c SQD(x, m)`. The collector adds a word's valid bytes, then the row
+  total; data segments have the writer port first and a finished sum waits
+  in one register (rows need N ≥ 5 when Y is also written).
 * The same op doubles as a strided copy engine for RESHAPE and TRANSPOSE.
 * Four lanes take one 32-bit buffer word of A and of B per cycle (a
   broadcast input gives all lanes its byte). Each lane has its own LA/LB copy
@@ -147,14 +157,18 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
 * ROWSUM writes one int32 sum per row. MEAN uses it; its float tail stays on
   the CPU.
 
-### Resources and timing (post-route, 100 MHz)
-* The NPU uses 22.0 K LUT, 21.2 K FF, 77 RAMB36, 25 RAMB18 and 236 DSPs;
-  with the CPU's 4 that is all 240 DSPs of the device (108.5 of 135 BRAM
-  tiles; 50.6 K of 63.4 K LUTs in the whole design). Packed GEMM added
-  about 8 K LUTs (wrap counters, wider row capture and drain FIFO) and 8
-  RAMB36 (16 W banks).
-* WNS is +0.115 ns at 100 MHz with the course's unmodified `build_SoC.tcl`
-  (which must not be changed), built from a fresh clone. Packed GEMM alone
+### Resources and timing (post-route, 95 MHz submission)
+* The NPU uses 22.4 K LUT, 21.3 K FF, 77 RAMB36, 25 RAMB18 and 236 DSPs
+  (GEMM 14.4 K LUT / 208 DSP, EWISE 3.5 K / 20, ROWOP 3.0 K / 8); with the
+  CPU's 4 that is all 240 DSPs of the device (108.5 of 135 BRAM tiles;
+  50.9 K of 63.4 K LUTs in the whole design). Packed GEMM added about 8 K
+  LUTs (wrap counters, wider row capture and drain FIFO) and 8 RAMB36
+  (16 W banks).
+* The submission runs at 95 MHz: WNS +0.267 ns with the course's unmodified
+  `build_SoC.tcl` (which must not be changed), built from a fresh clone.
+  At 100 MHz the same design gave +0.031 ns (with the D-cache reset walk),
+  +0.188 ns before it and +0.115 ns before the EWISE row sums (placement
+  noise). Packed GEMM alone
   gave +0.182 ns in the development tree but −0.428 ns from a fresh clone
   (the tree's regenerated block-design files change placement); the two CPU
   fixes below closed it. +0.022 ns before packed GEMM, +0.079 ns before the
@@ -452,7 +466,7 @@ built during Invoke, and that number should be 0.
 
 | Flow | Command | Time |
 |---|---|---|
-| RTL testbench (24 cases, random AXI stalls) | `tools/hw_sim/run.sh [STALL=1]` — needs Vivado on PATH and a prior `make sw_build` (for gemmlowp headers) | ~15 s |
+| RTL testbench (44 cases, random AXI stalls) | `tools/hw_sim/run.sh [STALL=1]` — needs Vivado on PATH and a prior `make sw_build` (for gemmlowp headers) | ~15 s |
 | Host simulation (C model of the NPU, 5 samples) | `cd tools/host_sim && make -j16 && ./build/host_sim 5` | ~10 s |
 | Rewritten model vs stock model on random inputs (+ 5 golden) | `tools/host_sim/compare_models.sh [N]` → prints IDENTICAL / DIFFERENT | ~2 min |
 | Regenerate the rewritten model | `tools/model_rewrite/run.sh` (see `tools/model_rewrite/README.md`) | ~10 s |
@@ -483,7 +497,8 @@ now mostly bound by reading W and X at about 3.9 B/cycle). See NOTES.md.
 | SQD, SUB | 1.0 M, 0.8 M | LayerNorm is MEAN, SQD, MEAN, ADD, RSQRT, MUL ×3, SUB, ADD: about 15 passes over a 64 KB tensor. A fused LayerNorm epilogue op would remove most of them. |
 
 * **Clock:** allowed in 5 MHz steps via `PLATFORM_CLOCK_HZ` in
-  `Platform/sw/app/platform_config.h`. Slack must stay ≥ 0. 100 MHz has
-  +0.182 ns. 105 MHz shortens the period by 0.48 ns, so it would need about
-  0.4 ns more on every path above that slack, and builds vary by about
-  ±0.3 ns (section 2).
+  `Platform/sw/app/platform_config.h`. Slack must stay ≥ 0. The submission
+  runs at 95 MHz (+0.267 ns from a fresh clone); 100 MHz also met timing
+  (+0.031 ns) but with little margin, and builds vary by about ±0.3 ns
+  (section 2). Any negative slack zeroes the basic score, so check a fresh
+  clone (`tools/hw_build_only.sh`) before raising the clock.
