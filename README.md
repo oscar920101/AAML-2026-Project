@@ -1,5 +1,30 @@
 # Final Project: BERT-Medium Accelerator
 
+## Summary
+
+| | |
+|---|---|
+| Result | 5 / 5 public tests PASS (outputs identical to the golden values) |
+| Latency, 5 samples | **674 ms** (64,105,941 cycles at 95 MHz); baseline about 4,049 s |
+| Clock / timing | 95 MHz, WNS +0.267 ns, WHS +0.007 ns (fresh clone, unmodified `build_SoC.tcl`) |
+| How to run | the course flow, unchanged: `make prog`, then `make run`, menu `t` |
+| Resources | 50.9 K / 63.4 K LUT, 108.5 / 135 BRAM, 240 / 240 DSP (NPU: 22.4 K LUT, 236 DSP) |
+
+- **NPU** (`Platform/hw/srcs/NPU.v`, `npu_*.v`), driven by the patched
+  `batch_matmul.h` and `fully_connected.h` (`Platform/sw/tflm_patches/`):
+  - GEMM engine for FULLY_CONNECTED and BATCH_MATMUL (200 DSPs; two output
+    channels per DSP for FULLY_CONNECTED).
+  - Elementwise engine for ADD, SUB, MUL, SQUARED_DIFFERENCE and row copies,
+    4 elements per cycle, with optional per-row sums.
+  - Row engine for SOFTMAX and MEAN.
+  - It reads and writes DDR directly over its AXI master; extra non-AXI wires
+    invalidate the CPU's D-cache lines it writes.
+- **Software:** fused LayerNorm and attention ops, an offline rewrite of the
+  model that is bit-exact for any input, and Prepare-time tables (details
+  below).
+- **Design notes and results:** [`docs/NPU_DESIGN.md`](docs/NPU_DESIGN.md);
+  log of every optimization round: [`NOTES.md`](NOTES.md).
+
 ## Additional Comment
 Please specify any additional comment you want the TAs to know when grading your project.
 
@@ -82,7 +107,10 @@ Please specify any additional comment you want the TAs to know when grading your
   `build_SoC.tcl`). `build_SoC.tcl` and the `.xdc` files are unchanged.
   The design also meets 100 MHz (WNS +0.031 ns, fresh clone); the submission
   uses 95 MHz (+0.267 ns) for timing margin. The "for N MHz" items below
-  name the clock at which each timing fix was added.
+  name the clock at which each timing fix was added. The committed block
+  design files still show the 80 MHz values of an earlier build;
+  `build_SoC.tcl` sets the clock wizard from `PLATFORM_CLOCK_HZ` at build
+  time (the timing report shows a 10.526 ns, 95 MHz CPU clock).
 - **CPU changes for 100 MHz (same instruction behavior):**
   - `Backend_top.v` / `PipelineCtrl.v`: a branch mispredict or `fence.i`
     reaches the frontend one cycle later, from registers (+1 cycle per EX
