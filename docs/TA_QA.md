@@ -22,7 +22,7 @@
 | 12/06 | `project.mk` 評分用哪份 | 自訂設定就 `git add -f` 加進 repo，評分用我們的；沒加就用預設 | 已 commit（arena 8,000,000、改寫後的模型） |
 | 12/06 | NPU 的 AXI 寬度 32 → 128 bit | 不行（AXI 相關設定都不能改） | AXI 不動 |
 | 12/06 | block design 加 CPU–NPU 間非 AXI 的 req/ack | 可以（spec 允許為 hardware coherence 加 port） | round 3 的硬體 coherence |
-| 12/06 | 最後一層 attention 本身也只算 query 第 0 列 | 對任意輸入數學等價、跑得起來就可以 | **尚未實作**：pass 4 從 attention 之後開始。有沒有收益要看最後一層是不是 uniform 層（待查） |
+| 12/06 | 最後一層 attention 本身也只算 query 第 0 列 | 對任意輸入數學等價、跑得起來就可以 | 不需要另外做：最後一層是 uniform 層（`AAML_UNIFORM_ATTN`），Q/K 投影已省掉，context 本來就只算一列（模型改寫工具的輸出可確認） |
 | 12/07 | cycle 計數範圍、Prepare 跑幾次 | 「可以在 runner 和 profile 中自行確認」 | 已確認：課程原始 `tflm_runner.cc` 只在 `interpreter.Invoke()` 前後讀 `mcycle`；`AllocateTensors()`（Prepare）在迴圈前只跑一次，不計時 |
 | 12/07 | 離線圖轉換（合併 Q/K/V FC、預先轉置 weight、刪除不會被讀的 op）；評分用哪個模型 | 做得到就可以；評分用我們的模型 | 模型改寫 358 → 96 個 op。**合併 Q/K/V 也允許**（尚未做） |
 | 12/07 | 一個 kernel 一路算完後面幾個 op（例：FFN 中間結果不寫回 DRAM） | 做得到就可以 | **FFN 融合在規格上允許**（尚未做，需大改 GEMM） |

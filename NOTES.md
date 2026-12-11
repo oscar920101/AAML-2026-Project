@@ -39,6 +39,7 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
 | 27 | 2026-12-11 | exp/ewrowsum → main | EWISE row sums (flags 64/128): the int8 outputs of each row are summed into an int32 written to `X_OFF + 4r`, optionally without writing Y. LayerNorm gets `Σ_c SQD(x, m)` directly: sq is no longer written and read back by ROWSUM. hw_sim now runs every generated case (it stopped at 24 of 37). | 64,329,859 (643 ms) | 100 MHz | +0.188 ns clean clone (`out_v18_100.bit`) | Kept: 5/5 PASS, −3.5% (main 666 ms). hw_sim 44/44 both stall modes; host sim identical on 100 random inputs. Merged to main together with rounds 28/29. |
 | 28 | 2026-12-11 | exp/dcinit | D-cache valid / dirty cleared by a 512-cycle walk after reset: a second `make run` without `make prog` crashed (main too), because stale dirty lines survived the UART reset and the boot ROM's `fence.i` wrote them over the new image. | 64,329,859 (643 ms) | 100 MHz | +0.031 ns clean clone (`out_v19_100.bit`) | Kept: repeated runs A, A, B (other data), A all 5/5 PASS on one programming (main crashes on the second run). Unit test of the walk (iverilog). |
 | 29 | 2026-12-11 | exp/safe95 → main | Clock 95 MHz (`platform_config.h`) for timing margin, user's decision: the basic score comes first. | 64,105,941 (674 ms) | 95 MHz | +0.267 ns clean clone (`out_v20_95.bit`) | Kept (user's decision, although slower than 666 ms): 5/5 PASS; repeated runs A, A, B, A all 5/5 PASS on one programming; CPU stress test matched; spec check clean. Rounds 27–29 merged together. |
+| 30 | 2026-12-12 | exp/add-ln | Model rewrite pass 6: the residual ADD in front of each of the 17 LayerNorms is folded into `AAML_LAYER_NORM` (version 2, inputs a, b, γ, β, eps). The ADD runs on EWISE with `NPU_EW_ROW_SUMS`, so it writes x and its row sums in one pass and the separate x row-sum pass is gone (`npu_binary_int8_row_sums()`). `layer_norm.o` added to the linker hot list. Step timing now behind its own `STEP_PROFILE` flag. 96 → 79 ops. | 62,417,476 (657 ms) | 95 MHz | +0.267 ns (same bitstream, no RTL change) | 5/5 PASS, −2.5% (main 674 ms; 675 ms re-measured the same day). Host sim identical on 100 random inputs, CPU fallback identical too. Not merged yet. |
 
 ## Notes
 
@@ -604,7 +605,7 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
   `out_v20_95.bit`. `run_eval.sh` now defaults to `Platform/build/out.bit`.
 - Tools (2026-12-12, no design change): per-step timing inside a kernel,
   `Platform/sw/project/step_profiler.h` (`STEP_*` macros, only with
-  `OP_PROFILE`) and `tools/board/step_sum.awk`; `layer_norm.cc` has ten
+  `OP_PROFILE`; its own flag `STEP_PROFILE` since round 30) and `tools/board/step_sum.awk`; `layer_norm.cc` has ten
   marks. The default build is the same program as main: identical
   instructions and addresses, identical `.rodata` / `.data` / model, except
   15 `TF_LITE_ENSURE` line numbers in Prepare's error messages. (A first
@@ -629,6 +630,59 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
     (≈ 2.8%); dedup plus the two MEAN tails are ≈ 0.40 M of pure CPU
     (38–120 cycles per row for table lookups: likely D-cache misses, not
     yet measured); the NPU driver costs 1.5–3.5 K per launch.
+- Round 30 (residual ADD folded into LayerNorm, exp/add-ln).
+  - **Why this target.** The main profile above (404fae2, sample 1): FC
+    7.82 M (62%) is bound by weight bandwidth and the DSPs are all used;
+    LayerNorm 2.83 M plus its residual ADD 0.67 M is the next block. The
+    LayerNorm step timing showed the first step (x row sums, 23.5 K per
+    call, almost all NPU reading the whole tensor again) can go away: the
+    ADD that produces x can write the row sums itself (EWISE `ROW_SUMS`,
+    round 27). Estimate ≈ 0.36 M per sample (≈ 2.8%).
+  - **Model (pass 6, `FoldResidualAdds` in `pass_layernorm.cc`).** In this
+    model every LayerNorm input x is an ADD(a, b) that nothing else reads.
+    The pass requires: the ADD is x's producer and x has one reader, no
+    fused activation, 2 inputs / 1 output, all int8 with per-tensor
+    quantization. Then the LayerNorm becomes version 2 with inputs
+    (a, b, γ, β, eps), the ADD's output quantization is kept in the custom
+    options, and the ADD is removed. All 17 match; 96 → 79 ops.
+    `--no-addln` turns it off, and the output without it is byte-identical
+    to the committed round-29 model.
+  - **Kernel.** Version 2's Prepare computes the ADD parameters with the
+    stock `AddOpParams` code and checks shapes and types; Eval calls
+    `npu_binary_int8_row_sums()` (EWISE ADD with `NPU_EW_ROW_SUMS`, Y kept)
+    into a scratch buffer, then continues with x = that buffer and the
+    returned sums. If the NPU cannot take it (fewer than
+    `NPU_EW_MIN_COLS_SUMS_AND_Y` = 5 columns, unsupported broadcast), it
+    runs the stock `BroadcastAdd4DSlow`, declares the store
+    (`npu_note_cpu_write`) and sums the rows on the CPU. The two R = 1
+    calls of the last layer take the NPU path too (C = 512).
+  - **Checks.** `compare_models.sh 100`: IDENTICAL (98 distinct outputs),
+    golden 5/5. CPU fallback: host sim built with `-DNPU_DISABLE_EWISE`
+    gives outputs identical to the stock model on 100 random inputs.
+  - **Board (95 MHz, main's bitstream, no RTL change).** 5/5 PASS,
+    62,429,024 cycles, 657 ms (main 64,167,458 / 675 ms re-measured the
+    same day; 64,105,941 / 674 ms in round 29). Per sample −0.34 to
+    −0.35 M (−2.7%). With `layer_norm.o` in the linker hot list:
+    62,417,476, 657 ms; within run-to-run noise, kept because CLAUDE.md
+    asks for per-node kernels in the hot list.
+  - **Profile after (OP_PROFILE only, sample 1).** TOTAL 12.32 M (main
+    12.69 M). AAML_LAYER_NORM 17 calls 3.13 M (NPU 2.32 M, cache 0.15 M);
+    no ADD op any more (main: LayerNorm 2.83 M + ADD 0.67 M = 3.50 M). NPU
+    busy 11.11 M (main 11.41 M). EWISE 242 calls, 0 fallbacks.
+  - **LayerNorm steps after** (separate step run, sample 1, average of the
+    15 R = 125 calls, cycles): add with row sums 44.5 K (CPU 5.8 K), MEAN
+    tail → m 5.1 K, SQD row sums 24.7 K, r 7.1 K, dedup 15.1 K, rg 6.9 K,
+    ms 12.8 K, t 15.2 K, xs 39.1 K, y 39.1 K. The ADD pass reads two int8
+    tensors and writes one, so it costs about what main's ADD (≈ 39 K) and
+    the x row sums (23.5 K) did together minus the second read of x.
+  - **Tool fix.** With both `OP_PROFILE` and the step marks on, the
+    `[STEP]` printing happened inside the op and LayerNorm's `[PROF]` grew
+    to 29.3 M. The step marks now need `-DSTEP_PROFILE`, and the docs say
+    to time steps in a separate run.
+  - **Docs fix.** The [CLS] pass rewrites 24 ops and slices one input (the
+    tool's own count); the docs said 25 and 2, which were the numbers
+    before uniform attention. TA_QA: the "last layer query row 0" item
+    needs nothing more, because the last layer is a uniform layer.
 - Findings 2026-12-09 night (not implemented):
   - **Padding skip is not exact for this model.** SUB(1, mask) has scale
     39.2 / zp 127, so mask 0 and mask 1 quantize to the same value (127). The

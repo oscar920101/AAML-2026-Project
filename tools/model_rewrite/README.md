@@ -18,7 +18,7 @@ rewritten one on random inputs in the host simulation.
 | `pass_layout.cc` | passes 1–2 |
 | `pass_attention.cc` | pass 3 |
 | `pass_cls_row.cc` | pass 4 |
-| `pass_layernorm.cc` | pass 5 |
+| `pass_layernorm.cc` | passes 5–6 |
 | `cleanup.cc` | removes unused tensors and buffers, remaps indices |
 | `list_ops.py` | prints a model's ops and tensors (`pip install tflite`) |
 
@@ -53,6 +53,13 @@ rewritten one on random inputs in the host simulation.
    MEAN, ADD(eps), RSQRT, MUL(γ), MUL(x, ·), MUL(m, ·), SUB(β, ·), ADD) become
    **`AAML_LAYER_NORM`** (`layer_norm.cc`), which runs the same steps with
    the stock arithmetic. Runs after pass 4. `--no-ln` turns this off.
+6. **Residual ADD.** When the LayerNorm's input x = ADD(a, b) is read by
+   nothing else (all 17 in this model), the ADD is folded in too:
+   `AAML_LAYER_NORM(a, b, γ, β, eps)`, custom_options version 2 with x's
+   quantization appended. The kernel runs the same ADD (stock parameters,
+   NPU or reference code) and the NPU writes the row sums of x while it writes
+   x, so `MEAN(x)` needs no separate pass. `--no-addln` turns this off (the
+   output is then the round-29 model byte for byte).
 
 Only single-consumer intermediates are folded. Unused tensors and buffers are
 removed at the end.

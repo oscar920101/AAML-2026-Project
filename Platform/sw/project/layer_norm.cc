@@ -28,10 +28,17 @@
 // distinct value, and x * rg and xs + t read their rows through the NPU's B
 // row table. Every element is still the same op on the same operands.
 //
-// inputs: x, gamma, beta, eps (all but x are constants); output: y
-// custom_options (little endian): u8 version (1), 3 x u8 0, then the
+// Residual ADD (version 2): when x = ADD(a, b) is used only by the LayerNorm,
+// the model rewrite folds that ADD in too. The op then computes x itself, and
+// the NPU writes the row sums of x while it writes x (EWISE row sums), so the
+// separate row-sum pass over x for m = MEAN(x) is gone. Same ADD arithmetic as
+// the stock kernel (AddOpParams, npu_binary_int8 or the reference fallback).
+//
+// inputs: x, gamma, beta, eps (all but x are constants), or with version 2
+// a, b, gamma, beta, eps; output: y
+// custom_options (little endian): u8 version (1 or 2), 3 x u8 0, then the
 // quantization (float scale, int32 zero point) of m, sq, v, ve, r, rg, xs,
-// ms, t.
+// ms, t, and with version 2 that of x.
 #include "layer_norm.h"
 
 #include <string.h>
@@ -52,11 +59,12 @@ namespace {
 
 using tflite::RuntimeShape;
 
-// OP_PROFILE builds print one [STEP] LN line per call: steps 1-10 are the
-// marks below (x row sums, m, SQD row sums, r, dedup, rg, ms, t, xs, y).
+// STEP_PROFILE builds print one [STEP] LN line per call: steps 1-10 are the
+// marks below (x row sums, or x = ADD(a, b) with its row sums when add=1; m,
+// SQD row sums, r, dedup, rg, ms, t, xs, y).
 STEP_PROFILER(g_ln_steps);
 
-enum { kX = 0, kGamma, kBeta, kEps };                               // inputs
+enum { kX = 0, kGamma, kBeta, kEps };  // inputs (version 2: a, b, gamma, beta, eps)
 enum { kM = 0, kSq, kV, kVe, kR, kRg, kXs, kMs, kT, kNumQuant };    // intermediates
 enum { kSqd = 0, kMulRg, kMulXs, kMulMs, kSubT, kAddY, kNumSteps };  // [R, C] steps
 const NpuBinOp kStepOp[kNumSteps] = {NPU_BIN_SQD, NPU_BIN_MUL, NPU_BIN_MUL,
@@ -64,7 +72,10 @@ const NpuBinOp kStepOp[kNumSteps] = {NPU_BIN_SQD, NPU_BIN_MUL, NPU_BIN_MUL,
 
 struct OpData {
   bool valid;
+  bool add;                 // version 2: x = ADD(a, b) is computed here
   Quant q[kNumQuant];
+  Quant qx;                 // version 2: quantization of x
+  tflite::ArithmeticParams p_add;  // version 2: the ADD
   int rows, cols;
   MeanTailTable* mean_x;    // m from the row sums of x
   MeanTailTable* mean_sq;   // v from the row sums of sq
@@ -74,17 +85,24 @@ struct OpData {
   bool share_rows;          // row sharing on the NPU (see the header comment)
   int scratch_idx;
   // scratch layout (after the sums): m, r, distinct values, row tables, buffers
-  size_t off_m, off_r, off_ur, off_um, off_tabs, off_a, off_b, off_c;
+  size_t off_m, off_r, off_ur, off_um, off_tabs, off_a, off_b, off_c, off_x;
 };
+
+// Index of input `i` (kX ... kEps): version 2 has a, b in place of x.
+inline int In(const OpData& d, int i) { return (d.add && i > kX) ? i + 1 : i; }
 
 void* Init(TfLiteContext* context, const char* buffer, size_t length) {
   auto* d = static_cast<OpData*>(
       tflite::GetMicroContext(context)->AllocatePersistentBuffer(sizeof(OpData)));
   if (d == nullptr) return nullptr;
   d->valid = false;
-  if (buffer != nullptr && length >= 4 + kNumQuant * 8 && buffer[0] == 1) {
+  if (buffer == nullptr || length < 4) return d;
+  const int version = buffer[0];
+  d->add = version == 2;
+  if ((version == 1 || version == 2) && length >= 4 + (kNumQuant + d->add) * 8) {
     const char* b = buffer + 4;
     for (int i = 0; i < kNumQuant; ++i, b += 8) d->q[i] = ReadQuant(b);
+    if (d->add) d->qx = ReadQuant(b);
     d->valid = true;
   }
   return d;
@@ -109,26 +127,45 @@ inline size_t AlignUp(size_t n) { return (n + 31) & ~(size_t)31; }
 TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
   auto* d = static_cast<OpData*>(node->user_data);
   TF_LITE_ENSURE(context, d != nullptr && d->valid);
-  TF_LITE_ENSURE_EQ(context, tflite::NumInputs(node), 4);
+  TF_LITE_ENSURE_EQ(context, tflite::NumInputs(node), d->add ? 5 : 4);
   TF_LITE_ENSURE_EQ(context, tflite::NumOutputs(node), 1);
   tflite::MicroContext* mc = tflite::GetMicroContext(context);
+  // x (version 1), or the ADD's inputs a, b (version 2)
   TfLiteTensor* x = mc->AllocateTempInputTensor(node, kX);
-  TfLiteTensor* gamma = mc->AllocateTempInputTensor(node, kGamma);
-  TfLiteTensor* beta = mc->AllocateTempInputTensor(node, kBeta);
-  TfLiteTensor* eps = mc->AllocateTempInputTensor(node, kEps);
+  TfLiteTensor* x2 = d->add ? mc->AllocateTempInputTensor(node, kX + 1) : nullptr;
+  TfLiteTensor* gamma = mc->AllocateTempInputTensor(node, In(*d, kGamma));
+  TfLiteTensor* beta = mc->AllocateTempInputTensor(node, In(*d, kBeta));
+  TfLiteTensor* eps = mc->AllocateTempInputTensor(node, In(*d, kEps));
   TfLiteTensor* y = mc->AllocateTempOutputTensor(node, 0);
-  TF_LITE_ENSURE(context, x && gamma && beta && eps && y);
+  TF_LITE_ENSURE(context, x && gamma && beta && eps && y && (x2 || !d->add));
   for (const TfLiteTensor* t : {x, gamma, beta, eps, y})
     TF_LITE_ENSURE(context, t->type == kTfLiteInt8);
+  if (d->add) {
+    TF_LITE_ENSURE(context, x2->type == kTfLiteInt8);
+    // a and b broadcast to y's shape, as the stock ADD allows
+    const int yn = tflite::NumDimensions(y);
+    TF_LITE_ENSURE(context, yn >= 1 && yn <= 4 && tflite::NumDimensions(x) <= yn &&
+                                tflite::NumDimensions(x2) <= yn);
+    for (const TfLiteTensor* t : {x, x2}) {
+      const int tn = tflite::NumDimensions(t);
+      for (int i = 1; i <= tn; ++i) {
+        const int dt = t->dims->data[tn - i], dy = y->dims->data[yn - i];
+        TF_LITE_ENSURE(context, dt == dy || dt == 1);
+      }
+    }
+    TF_LITE_ENSURE_STATUS(AddOpParams(context, QuantOf(x), QuantOf(x2), d->qx, &d->p_add));
+    npu_binary_prewarm(NPU_BIN_ADD, d->p_add);
+  }
   TF_LITE_ENSURE(context, tflite::IsConstantTensor(gamma) && tflite::IsConstantTensor(beta) &&
                               tflite::IsConstantTensor(eps));
 
-  // x: [..., C] = [R, C]; gamma, beta: [C]; eps: one value
-  const int xr = tflite::NumDimensions(x);
+  // x (= y's shape): [..., C] = [R, C]; gamma, beta: [C]; eps: one value
+  const TfLiteTensor* xs_shape = d->add ? y : x;
+  const int xr = tflite::NumDimensions(xs_shape);
   TF_LITE_ENSURE(context, xr >= 1);
-  const int C = x->dims->data[xr - 1];
+  const int C = xs_shape->dims->data[xr - 1];
   TF_LITE_ENSURE(context, C > 0);
-  const int R = tflite::NumElements(x) / C;
+  const int R = tflite::NumElements(xs_shape) / C;
   d->rows = R;
   d->cols = C;
   TF_LITE_ENSURE_EQ(context, tflite::NumElements(gamma), (int64_t)C);
@@ -136,7 +173,7 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
   TF_LITE_ENSURE_EQ(context, tflite::NumElements(eps), (int64_t)1);
   TF_LITE_ENSURE_EQ(context, tflite::NumElements(y), (int64_t)R * C);
 
-  const Quant qx = QuantOf(x), qy = QuantOf(y);
+  const Quant qx = d->add ? d->qx : QuantOf(x), qy = QuantOf(y);
   const Quant* q = d->q;
   TF_LITE_ENSURE_STATUS(MeanTable(context, C, qx, q[kM], &d->mean_x));
   TF_LITE_ENSURE_STATUS(MeanTable(context, C, q[kSq], q[kV], &d->mean_sq));
@@ -169,7 +206,7 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
                   npu_binary_supported(kStepOp[kAddY], d->p[kAddY]);
 
   // scratch: row sums, m, r, distinct r, distinct-pair m ([R] each), three
-  // row tables ([R] addresses each), three [R, C] buffers
+  // row tables ([R] addresses each), three [R, C] buffers, and x (version 2)
   d->off_m = AlignUp(4 * (size_t)R);
   d->off_r = d->off_m + AlignUp(R);
   d->off_ur = d->off_r + AlignUp(R);
@@ -178,10 +215,12 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
   d->off_a = d->off_tabs + AlignUp(3 * sizeof(uintptr_t) * R);
   d->off_b = d->off_a + AlignUp((size_t)R * C);
   d->off_c = d->off_b + AlignUp((size_t)R * C);
+  d->off_x = d->off_c + AlignUp((size_t)R * C);
   TF_LITE_ENSURE_STATUS(context->RequestScratchBufferInArena(
-      context, d->off_c + (size_t)R * C, &d->scratch_idx));
+      context, (d->add ? d->off_x : d->off_c) + (size_t)R * C, &d->scratch_idx));
 
   mc->DeallocateTempTfLiteTensor(x);
+  if (x2) mc->DeallocateTempTfLiteTensor(x2);
   mc->DeallocateTempTfLiteTensor(gamma);
   mc->DeallocateTempTfLiteTensor(beta);
   mc->DeallocateTempTfLiteTensor(eps);
@@ -302,10 +341,11 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
   const OpData& d = *static_cast<const OpData*>(node->user_data);
   using tflite::micro::GetEvalInput;
   using tflite::micro::GetTensorData;
-  const int8_t* x = GetTensorData<int8_t>(GetEvalInput(context, node, kX));
-  const int8_t* gamma = GetTensorData<int8_t>(GetEvalInput(context, node, kGamma));
-  const int8_t* beta = GetTensorData<int8_t>(GetEvalInput(context, node, kBeta));
-  int8_t* y = GetTensorData<int8_t>(tflite::micro::GetEvalOutput(context, node, 0));
+  const TfLiteEvalTensor* x_in = GetEvalInput(context, node, kX);
+  const int8_t* gamma = GetTensorData<int8_t>(GetEvalInput(context, node, In(d, kGamma)));
+  const int8_t* beta = GetTensorData<int8_t>(GetEvalInput(context, node, In(d, kBeta)));
+  TfLiteEvalTensor* y_out = tflite::micro::GetEvalOutput(context, node, 0);
+  int8_t* y = GetTensorData<int8_t>(y_out);
 
   uint8_t* scratch = static_cast<uint8_t*>(context->GetScratchBuffer(context, d.scratch_idx));
   int32_t* sums = reinterpret_cast<int32_t*>(scratch);
@@ -321,9 +361,27 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
 
   STEP_BEGIN(g_ln_steps);
   STEP_INFO(g_ln_steps, "R", R);
-  // m = MEAN(x)
-  fast_row_sums_int8(x, R, C, sums);
-  STEP_MARK(g_ln_steps);  // 1: x row sums
+  STEP_INFO(g_ln_steps, "add", d.add ? 1 : 0);
+  // x and its row sums (for m = MEAN(x))
+  const int8_t* x = GetTensorData<int8_t>(x_in);
+  if (d.add) {
+    // x = ADD(a, b) into scratch; the NPU sums each row of x as it writes it
+    const TfLiteEvalTensor* b_in = GetEvalInput(context, node, kX + 1);
+    int8_t* xb = reinterpret_cast<int8_t*>(scratch + d.off_x);
+    const RuntimeShape sa = tflite::micro::GetTensorShape(x_in);
+    const RuntimeShape sb = tflite::micro::GetTensorShape(b_in);
+    const RuntimeShape sy = tflite::micro::GetTensorShape(y_out);
+    const int8_t* bd = GetTensorData<int8_t>(b_in);
+    if (!npu_binary_int8_row_sums(NPU_BIN_ADD, d.p_add, sa, x, sb, bd, sy, xb, sums)) {
+      tflite::reference_integer_ops::BroadcastAdd4DSlow(d.p_add, sa, x, sb, bd, sy, xb);
+      npu_note_cpu_write(xb, (size_t)R * C);
+      fast_row_sums_int8(xb, R, C, sums);
+    }
+    x = xb;
+  } else {
+    fast_row_sums_int8(x, R, C, sums);
+  }
+  STEP_MARK(g_ln_steps);  // 1: x row sums (version 2: x = ADD(a, b) and its row sums)
   fast_mean_tail_lookup(sums, R, *d.mean_x, m);
   npu_note_cpu_write(m, R);
   STEP_MARK(g_ln_steps);  // 2: MEAN tail -> m

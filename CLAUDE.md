@@ -18,13 +18,15 @@ Experiment log: `NOTES.md`.
   Choose the target and estimate the gain from that profile, not from older
   numbers in the docs: the distribution changes after every merge. If the
   target op has several steps, time each step before changing it with
-  `Platform/sw/project/step_profiler.h` (`STEP_*` macros, empty without
-  `OP_PROFILE`; `layer_norm.cc` is the example) and sum the `[STEP]` lines
-  with `tools/board/step_sum.awk`. Put the profile's
+  `Platform/sw/project/step_profiler.h` (`STEP_*` macros, compiled only
+  with `-DSTEP_PROFILE`; `layer_norm.cc` is the example) and sum the
+  `[STEP]` lines with `tools/board/step_sum.awk`. Do that in a separate run:
+  the printing lands inside the op, so an `OP_PROFILE` + `STEP_PROFILE`
+  build overstates that op's `[PROF]` cycles. Put the profile's
   key numbers and the reason for the choice in the round's `NOTES.md` entry.
 - **The basic score comes first.** Any failed basic item (a wrong output,
   negative slack, a clock that is not a 5 MHz step, a forbidden change) makes
-  the whole project score 0. `main` is the safe submission (95 MHz, 674 ms,
+  the whole project score 0. `main` is the safe submission (95 MHz, 657 ms,
   WNS +0.267 ns, verified on the board). Never leave `main` worse or
   unverified; a faster but risky version stays on its branch.
 - Several team members work on this repo, each possibly with their own

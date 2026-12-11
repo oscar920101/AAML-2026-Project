@@ -38,16 +38,18 @@ bit-exact with the golden outputs.
 | + two GEMM channels per DSP | 13.4 M | every FULLY_CONNECTED at 400 MACs/cycle (DSP pre-adder packing, section 2) |
 | + EWISE row sums | 12.9 M | LayerNorm's squared differences summed on the fly, never written (section 2) |
 | + D-cache cleared at reset; 95 MHz | 12.9 M | repeated `make run` safe; 5% longer period for timing margin |
+| + residual ADD folded into LayerNorm (model rewrite pass 6) | 12.5 M | the ADD writes x and its row sums in one EWISE pass; no separate x row-sum pass (section 3) |
 
 Full board run of the submission (8,000,000-byte arena, unmodified
 `build_SoC.tcl`, **95 MHz**, WNS +0.267 ns, built from a fresh clone with
-`make prog`). The same design met 100 MHz with +0.031 ns (64.3 M cycles,
-0.643 s); 95 MHz was chosen for timing margin.
+`make prog`; the residual-ADD fold is software only and runs on the same
+bitstream). The hardware met 100 MHz with +0.031 ns (64.3 M cycles, 0.643 s
+before the fold); 95 MHz was chosen for timing margin.
 
 | Samples | Result | Cycles |
 |---|---|---|
-| 0–4 | all PASS | 12.9 M, 12.7 M, 12.7 M, 12.8 M, 12.9 M |
-| Total | 5 / 5 PASS | **64.1 M** (0.674 s at 95 MHz) |
+| 0–4 | all PASS | 12.6 M, 12.3 M, 12.4 M, 12.5 M, 12.6 M |
+| Total | 5 / 5 PASS | **62.4 M** (0.657 s at 95 MHz) |
 
 Per-round history, including failed attempts, is in [`NOTES.md`](../NOTES.md).
 The rules for which files may change are in [`CLAUDE.md`](../CLAUDE.md).
@@ -286,7 +288,7 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
 | AAML_HEAD_BMM (custom, from the model rewrite) | `head_bmm.cc`: one `npu_gemm_launch()` per head on column blocks of the FC outputs (row stride 512) |
 | AAML_ATTN_PRE (custom, model rewrite) | `attn_pre.cc`: one EWISE table-lookup pass (CPU fallback for a non-uniform mask) |
 | AAML_UNIFORM_ATTN (custom, model rewrite) | `uniform_attn.cc`: one softmax row (`fast_softmax_int8`), then p·V as an m = 1 GEMM per 256 output columns (CPU fallback) |
-| AAML_LAYER_NORM (custom, model rewrite) | `layer_norm.cc`: two ROWSUM + MEAN-tail passes, one table for RSQRT(ADD(v, eps)), six EWISE passes; `r·γ`, `m·r·γ` and `β − m·r·γ` only for distinct `r` / (`m`, `r`) rows, read back through the B row table (`npu_binary_rows_int8()`); parameters from Prepare |
+| AAML_LAYER_NORM (custom, model rewrite) | `layer_norm.cc`: x = the folded residual ADD with its row sums (EWISE `ROW_SUMS`, pass 6), then SQD row sums; two MEAN-tail lookups, one table for RSQRT(ADD(v, eps)); seven EWISE passes in all (ADD with row sums, SQD row sums, `r·γ`, `m·r·γ`, `β − m·r·γ`, `x·rg`, `xs + t`), no ROWOP; `r·γ`, `m·r·γ` and `β − m·r·γ` only for distinct `r` / (`m`, `r`) rows, read back through the B row table (`npu_binary_rows_int8()`); parameters from Prepare |
 | TRANSPOSE | `npu_transpose_rows_int8()`: strided copies on EWISE (none left in the rewritten model) |
 | RESHAPE | `npu_copy_bytes()` for ≥ 8 KB; `memcpy` otherwise (one tiny one left) |
 | SOFTMAX | `fast_softmax_int8()` → ROWOP; table-driven CPU code as fallback |
@@ -314,11 +316,12 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
 * `op_profiler.cc` prints per-op cycles, with the NPU-busy and
   cache-maintenance parts, when built with `-DOP_PROFILE`.
   `-DOP_PROFILE_TRACE` adds one line per node.
-* `step_profiler.h` times the steps inside one kernel in the same builds
+* `step_profiler.h` times the steps inside one kernel with `-DSTEP_PROFILE`
   (`STEP_BEGIN` / `STEP_MARK` / `STEP_INFO` / `STEP_END`, one `[STEP]` line
-  per call with cycles / NPU / cache per step; without `OP_PROFILE` the
-  macros are empty). `layer_norm.cc` uses it for its ten steps;
-  `tools/board/step_sum.awk` sums one sample.
+  per call with cycles / NPU / cache per step; without the flag the macros
+  are empty). `layer_norm.cc` uses it for its ten steps;
+  `tools/board/step_sum.awk` sums one sample. A separate flag from
+  `OP_PROFILE` because the printing falls inside the op's `[PROF]` time.
   `-DMODEL_SAMPLE_LIMIT=n` runs only the first n samples.
 * Kill switches for A/B testing: `-DNPU_DISABLE_EWISE`, `-DNPU_DISABLE_ROWOP`.
 
@@ -331,7 +334,8 @@ The board runs `Platform/sw/models/bert_medium_int8_fold.tflite`
 `tools/model_rewrite/run.sh`. `tools/model_rewrite/README.md` maps each
 pass to its source file. Every pass keeps the outputs byte-identical for
 any input. Passes 1–2 only change memory layout, pass 3 fuses attention,
-pass 4 limits the last layer to the [CLS] row, and pass 5 fuses LayerNorms.
+pass 4 limits the last layer to the [CLS] row, pass 5 fuses LayerNorms, and
+pass 6 folds the residual ADD in front of each LayerNorm into it.
 1. 32 RESHAPEs between FULLY_CONNECTED and TRANSPOSE are removed. TRANSPOSE
    reads the FC output, or writes the FC input, directly. The patched
    `transpose.cc` derives the 4-D shape from the side that has the
@@ -372,10 +376,12 @@ pass 4 limits the last layer to the [CLS] row, and pass 5 fuses LayerNorms.
 4. **[CLS] row only.** The classifier slices row 0 of the last encoder output.
    The tool walks back from that STRIDED_SLICE through row-wise ops (ADD,
    SUB, MUL, SQD, RSQRT, FC, MEAN over the last axis). This covers the last
-   output projection, residual ADD, both LayerNorms and the FFN: 25 ops.
+   residual ADDs, both LayerNorms and the FFN: 24 ops (the tool's count).
    - It inserts a STRIDED_SLICE of row 0 for each `[1, T, *]` or `[T, *]`
-     input that comes from outside the region. There are two: the context
-     and the previous layer's output.
+     input that comes from outside the region. There is one: the previous
+     layer's output. The last layer's attention is uniform (pass 3), so its
+     context and output projection are already one row. (Before uniform
+     attention the count was 25 ops with a second slice, of the context.)
    - The region's tensors get a row extent of 1.
 5. **LayerNorm.** The ten ops of each LayerNorm (x → MEAN → SQD → MEAN →
    ADD(eps) → RSQRT → MUL(γ) → MUL(x, ·) and MUL(m, ·) → SUB(β, ·) → ADD)
@@ -386,9 +392,18 @@ pass 4 limits the last layer to the [CLS] row, and pass 5 fuses LayerNorms.
    table path, and `r = RSQRT(ADD(v, eps))` as one 256-entry table (the
    stock RSQRT table code, `RsqrtInt8Table` in `elementwise.cc`). It runs
    after pass 4, so the last LayerNorm is matched with its row-0 shapes.
+6. **Residual ADD.** Every LayerNorm input x is a residual ADD(a, b) that
+   nothing else reads, so the ADD is folded in: `AAML_LAYER_NORM(a, b, γ, β,
+   eps)` (custom_options version 2, x's quantization appended). The kernel
+   computes x into its scratch with the ADD's stock parameters
+   (`AddOpParams`) through `npu_binary_int8_row_sums()`, which also sets the
+   EWISE `ROW_SUMS` flag: the row sums for `m = MEAN(x)` come with x, and
+   the separate ROWSUM pass over x is gone. If the NPU path is not available,
+   the reference ADD and the ROWSUM path run instead (same result).
+   `--no-addln` turns this off.
 
 Unused tensors and buffers are removed (`RemoveUnusedBuffers`). Result:
-358 → 96 ops.
+358 → 79 ops (96 without pass 6).
 
 Check: `tools/host_sim/build/host_sim -r N` runs N random inputs (token ids
 uniform over the vocabulary; masks are a leading run of 1s, or random 0/1

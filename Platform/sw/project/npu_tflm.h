@@ -20,6 +20,15 @@ bool npu_binary_int8(NpuBinOp op, const tflite::ArithmeticParams& p,
                      const tflite::RuntimeShape& shape2, const int8_t* in2,
                      const tflite::RuntimeShape& out_shape, int8_t* out);
 
+// npu_binary_int8() that also writes sums[r] = the sum of output row r (the
+// int8 results, rows = all but the last dimension). Needs a last dimension of
+// at least NPU_EW_MIN_COLS_SUMS_AND_Y; false = not supported (nothing done).
+bool npu_binary_int8_row_sums(NpuBinOp op, const tflite::ArithmeticParams& p,
+                              const tflite::RuntimeShape& shape1, const int8_t* in1,
+                              const tflite::RuntimeShape& shape2, const int8_t* in2,
+                              const tflite::RuntimeShape& out_shape, int8_t* out,
+                              int32_t* sums);
+
 // True if npu_binary_rows_int8() can run an op with these parameters (the
 // NPU path exists; npu_binary_int8() additionally checks the shapes).
 bool npu_binary_supported(NpuBinOp op, const tflite::ArithmeticParams& p);

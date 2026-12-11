@@ -1,5 +1,5 @@
 # Sum the [STEP] lines that Platform/sw/project/step_profiler.h prints
-# (OP_PROFILE builds) for one sample, per step.
+# (-DSTEP_PROFILE builds) for one sample, per step.
 #
 #   tr -d '\r' < ../logs/runs/final_<name>.log | awk -f tools/board/step_sum.awk \
 #       -v tag=LN -v sample=1 -v group=R \

@@ -43,7 +43,7 @@
 | BASIC 條件（任一項不過就 0 分） | 狀態 |
 |---|---|
 | batch_matmul、fully_connected 有硬體加速 | ✅ NPU 的 GEMM 引擎（`batch_matmul.h`、`fully_connected.h`、`NPU.v`） |
-| 效能 ≥ baseline | ✅ 674 ms，baseline 約 4,049 s（快約 6,000 倍） |
+| 效能 ≥ baseline | ✅ 657 ms，baseline 約 4,049 s（快約 6,000 倍） |
 | 所有輸出驗證通過（hidden test 誤差 0.01%） | ✅ 5/5 bit-exact；改寫後的模型在 100–200 筆隨機輸入上和原模型逐 byte 相同 |
 | 時脈是 5 MHz 的倍數 | ✅ 95 MHz |
 | slack 不為負 | ✅ WNS +0.267 ns、WHS +0.007 ns（乾淨 clone） |
@@ -57,7 +57,7 @@
 | 項目 | 數值 |
 |---|---|
 | 正確性 | 5 / 5 golden PASS（輸出與 golden 完全一致） |
-| Latency（5 筆總和） | **674 ms**（64,105,941 cycles） |
+| Latency（5 筆總和） | **657 ms**（62,417,476 cycles） |
 | Clock | 95 MHz |
 | WNS / WHS | +0.267 ns / +0.007 ns（從乾淨 clone、未修改的 `build_SoC.tcl` 建出） |
 | 對 baseline | baseline 263.17 G cycles @ 65 MHz ≈ 4,049 s → 約 6,000 倍 |
@@ -73,7 +73,8 @@ slack 會飄 ±0.3 ns，負 slack 會讓 BASIC 直接變 0，所以交 95 MHz。
 | 12/09 | 硬體 cache coherence、模型改寫、attention 融合，70 → 80 MHz | 1,322 ms |
 | 12/10 | 融合 LayerNorm、NPU 寫入合併，80 → 100 MHz、4-lane EWISE | 950 ms |
 | 12/11 | 一個 DSP 算兩個 FC channel | 666 ms |
-| 12/11 | EWISE 每列加總、修正 D-cache 連跑當機、改 95 MHz 留餘裕（**目前 main**） | **674 ms** |
+| 12/11 | EWISE 每列加總、修正 D-cache 連跑當機、改 95 MHz 留餘裕 | 674 ms |
+| 12/12 | Residual ADD 併入 LayerNorm（ADD 時順便算每列總和）（**目前 main**） | **657 ms** |
 
 LAT_rank（最多 20 分）看各組 latency 排名；再優化就是為了這部分。
 
@@ -81,7 +82,7 @@ LAT_rank（最多 20 分）看各組 latency 排名；再優化就是為了這�
 
 | # | 事項 | 誰 | 必要？ |
 |---|---|---|---|
-| 1 | 接受 GitHub 邀請 → clone → 照第 4 節跑出 5/5 PASS、約 674 ms，確認環境沒問題 | 每個人 | 必要 |
+| 1 | 接受 GitHub 邀請 → clone → 照第 4 節跑出 5/5 PASS、約 657 ms，確認環境沒問題 | 每個人 | 必要 |
 | 2 | 講定：誰負責 merge main 和最後交件（建議只有一個人 merge main） | 全組 | 必要 |
 | 3 | 認領簡報段落、做投影片（規定內容、建議大綱和現成數據在第 11 節） | 每個人 | 必要 |
 | 4 | README 補上組別、組員姓名與學號 | 負責交件的人 | 建議 |
@@ -165,7 +166,7 @@ DSP 已經用完，任何需要更多乘法器的新功能都要從現有的挪�
 
 ## 3. 軟體：每個 op 怎麼跑
 
-原始模型有 358 個 op，我們離線改寫成 96 個（`tools/model_rewrite/`），每一步對任何輸入都和原模型逐 byte 相同。
+原始模型有 358 個 op，我們離線改寫成 79 個（`tools/model_rewrite/`），每一步對任何輸入都和原模型逐 byte 相同。
 板子上跑的是 `Platform/sw/models/bert_medium_int8_fold.tflite`（`Platform/sw/project.mk` 的 `MODEL_FILE` 指定）。
 
 **模型改寫做了什麼：**
@@ -179,6 +180,7 @@ DSP 已經用完，任何需要更多乘法器的新功能都要從現有的挪�
    - **另外 2 層**換成 `AAML_ATTN_PRE`：三個運算合成一次查表。
 4. **最後一層只算 [CLS] 那一列**：分類器只用第 0 列，助教允許。
 5. **LayerNorm 十個 op 合成 `AAML_LAYER_NORM`**：步驟一樣，但參數在 Prepare 算好，還有「相同的列只算一次」等優化。
+6. **LayerNorm 前面的 residual ADD 也併進去**：ADD 在 NPU 上寫出 x 時順便算出每列總和，LayerNorm 不用再讀一次 x 求平均。
 
 **每個 op 在哪裡跑：**
 
@@ -186,8 +188,7 @@ DSP 已經用完，任何需要更多乘法器的新功能都要從現有的挪�
 |---|---|---|
 | FULLY_CONNECTED（38） | NPU GEMM | `tflm_patches/.../fully_connected.h` → `npu_gemm()` |
 | AAML_HEAD_BMM（4） | NPU GEMM，每個 head 一次 | `project/head_bmm.cc` |
-| AAML_LAYER_NORM（17） | NPU ROWOP（列總和）+ EWISE（6 次逐元素）+ CPU 查表 | `project/layer_norm.cc` |
-| ADD（17，residual） | NPU EWISE | `npu_binary_int8()`（`project/npu_tflm.cc`） |
+| AAML_LAYER_NORM（17，含 residual ADD） | NPU EWISE（7 次逐元素，其中 ADD 和 SQD 順便算每列總和）+ CPU 查表 | `project/layer_norm.cc` |
 | AAML_UNIFORM_ATTN（6） | 一列 softmax + 一次 m=1 的 GEMM | `project/uniform_attn.cc` |
 | AAML_ATTN_PRE（2） | NPU EWISE 查表 | `project/attn_pre.cc` |
 | SOFTMAX（2） | NPU ROWOP | `project/fast_softmax.cc` |
@@ -247,7 +248,7 @@ make run       # 編軟體、開 UART、上傳程式（約 4 分鐘），出現�
 
 `Platform/sw/project.mk` 已經 commit（arena 8,000,000 bytes、改寫後的模型），不用另外設定。
 
-**正常的輸出長這樣（每筆都要 PASS，最後的總時間約 674 ms）：**
+**正常的輸出長這樣（每筆都要 PASS，最後的總時間約 657 ms）：**
 
 ```
 ========== Running Test Case 0 ==========
@@ -255,15 +256,15 @@ make run       # 編軟體、開 UART、上傳程式（約 4 分鐘），出現�
 Output[0]: Actual=0.076653, Golden=0.076653 [PASS]
 Output[1]: Actual=0.204408, Golden=0.204408 [PASS]
 [Status] public_test_0: ALL OUTPUTS PASS.
-Cycles: 12942330
-Time (95000000 Hz): 136 ms
+Cycles: 12593453
+Time (95000000 Hz): 132 ms
 ...
 ========== Summary ==========
 Total PASS: 5
 Total FAIL: 0
 Total for 5 samples:
-Cycles: 64105941
-Time (95000000 Hz): 674 ms
+Cycles: 62417476
+Time (95000000 Hz): 657 ms
 ```
 
 **看 slack：** `make prog` 跑完後
@@ -431,12 +432,13 @@ git push origin main
    - 依這份 profile 選題目、估算能省多少（省下的 cycles ÷ TOTAL），**不要用文件裡舊版本的數字**：
      每合進一輪 main，時間分佈就會變（例如 LayerNorm 從 666 ms 版的 25% 降到 674 ms 版的 22%）。
    - 要優化的 op 裡面還分好幾步時（例如 LayerNorm），先用 `Platform/sw/project/step_profiler.h`
-     在那個 kernel 加分段計時（`STEP_BEGIN` / `STEP_MARK` / `STEP_END`，只在 `OP_PROFILE` 時編譯，
+     在那個 kernel 加分段計時（`STEP_BEGIN` / `STEP_MARK` / `STEP_END`，只在 `-DSTEP_PROFILE` 時編譯，
      預設 build 不變），量出每一步的 cycles、NPU、cache，再決定改哪一步。`layer_norm.cc` 已經有 10 段計時，
-     用法照它。統計某一筆 sample：
+     用法照它。**另外跑一次**（每行 `[STEP]` 是在 op 裡面印的，和 `OP_PROFILE` 一起開時該 op 的 `[PROF]` 數字會被灌大）：
      ```bash
-     tr -d '\r' < ../logs/runs/final_prof_main.log | awk -f tools/board/step_sum.awk -v tag=LN -v sample=1 -v group=R \
-       -v names="rowsum_x mean_m sqd_rowsum mean_r dedup rg ms t xs y"
+     DEFS="-DSTEP_PROFILE -DMODEL_SAMPLE_LIMIT=2" UNTIL="Total PASS" bash tools/board/run_eval.sh steps_main
+     tr -d '\r' < ../logs/runs/final_steps_main.log | awk -f tools/board/step_sum.awk -v tag=LN -v sample=1 -v group=R \
+       -v names="add_rowsum mean_m sqd_rowsum mean_r dedup rg ms t xs y"
      ```
    - 把這份 profile 的重點（TOTAL、前幾名 op、選題理由與預估收益）寫進這一輪的 `NOTES.md` 紀錄。
 2. **先查紀錄**：在 `NOTES.md` 搜尋相關關鍵字，看有沒有人試過、為什麼失敗。
@@ -444,7 +446,7 @@ git push origin main
 4. **先在 PC 上驗證正確性**（快）：改軟體或 C model，跑 `tools/host_sim`（5 筆）和
    `compare_models.sh 100`（隨機輸入），要 IDENTICAL。改 RTL 的話跑 `tools/hw_sim/run.sh 0` 和 `run.sh 1`。
 5. **上板量時間**：有改硬體就先 `make prog`，然後 `tools/board/run_eval.sh <name>`，看 5/5 PASS 和 `Time (...): N ms`。
-   比 674 ms 慢就放棄（也要記錄在 NOTES.md）。
+   比目前 main 慢就放棄（也要記錄在 NOTES.md）。
 6. **乾淨 clone 驗證 timing**（有改硬體才需要）：先 commit，再
    ```bash
    git clone -b exp/xxx-add-ln ~/路徑/AAML-2026-Project ~/clean_check
@@ -491,7 +493,7 @@ git push origin main
 | `Platform/sw/project/op_params.cc` | 從 TFLM 原本的函式算出被融合掉的 op 的參數 |
 | `Platform/sw/project/tflm_ops.cc` | 註冊自訂 op |
 | `Platform/sw/project/op_profiler.cc` | `-DOP_PROFILE` 的每個 op 計時 |
-| `Platform/sw/project/step_profiler.h`、`tools/board/step_sum.awk` | `-DOP_PROFILE` 時 kernel 內的分段計時（印 `[STEP]`）與統計 |
+| `Platform/sw/project/step_profiler.h`、`tools/board/step_sum.awk` | `-DSTEP_PROFILE` 時 kernel 內的分段計時（印 `[STEP]`）與統計 |
 | `Platform/sw/tflm_patches/` | 改過的 TFLM 檔案（`fully_connected.h`、`batch_matmul.h` 等），build 時蓋過原版 |
 | `Platform/sw/runtime/linker.ld` | 記憶體配置（熱點程式放一起、arena 固定位址） |
 | `Platform/sw/project.mk` | 編譯設定（arena 大小、模型檔） |
@@ -514,14 +516,14 @@ git push origin main
 
 | 投影片 | 內容 | 數據來源 |
 |---|---|---|
-| 1. 分工與成果 | 分工表；5/5 PASS、674 ms（baseline 約 4,049 s）、95 MHz、WNS +0.267 ns | 第 0 節 |
+| 1. 分工與成果 | 分工表；5/5 PASS、657 ms（baseline 約 4,049 s）、95 MHz、WNS +0.267 ns | 第 0 節 |
 | 2. Profiling 與系統架構 | 怎麼找瓶頸（`OP_PROFILE` 每個 op 的 cycles）；第 2 節的架構圖 | 第 2、6 節 |
 | 3. NPU 硬體 | GEMM（一個 DSP 算兩個 channel）、EWISE（查表）、ROWOP（softmax）、硬體 cache coherence、CPU 時序修正到 95 MHz | 第 2 節、README |
-| 4. 軟體與模型優化 | 模型改寫 358 → 96 個 op、uniform attention、LayerNorm 融合、只算 [CLS] 列、Prepare 預先算表 | 第 3 節 |
+| 4. 軟體與模型優化 | 模型改寫 358 → 79 個 op、uniform attention、LayerNorm 融合（含 residual ADD）、只算 [CLS] 列、Prepare 預先算表 | 第 3 節 |
 | 5. 評估 | 正確性、latency 演進表、資源用量表、目前的 profile | 本節以下的表格 |
 
 **加速的項目：** FULLY_CONNECTED、BATCH_MATMUL（GEMM 引擎）；ADD、SUB、MUL、SQUARED_DIFFERENCE、
-GATHER 複製（EWISE 引擎）；SOFTMAX、MEAN（ROWOP 引擎）；LayerNorm 整個融合成一個 op；attention
+GATHER 複製（EWISE 引擎）；SOFTMAX、MEAN（ROWOP 引擎）；LayerNorm（連同前面的 residual ADD）整個融合成一個 op；attention
 前處理融合；6/8 層 attention 偵測為 uniform 後省掉 Q/K 投影與 softmax；最後一層只算 [CLS] 列。
 
 **Latency 演進（每筆 inference 的 cycles，`public_test_0`；完整表格在 NPU_DESIGN.md 開頭）：**
@@ -537,7 +539,8 @@ GATHER 複製（EWISE 引擎）；SOFTMAX、MEAN（ROWOP 引擎）；LayerNorm �
 | + 融合 LayerNorm、時脈 70 → 100 MHz 的 CPU 時序修正 | 19.4 M |
 | + 一個 DSP 算兩個 FC channel | 13.4 M |
 | + EWISE 每列加總（LayerNorm） | 12.9 M |
-| 交件版：95 MHz（為了時序餘裕） | 12.9 M（5 筆 674 ms） |
+| 改 95 MHz（為了時序餘裕） | 12.9 M（5 筆 674 ms） |
+| + Residual ADD 併入 LayerNorm（交件版，95 MHz） | 12.5 M（5 筆 657 ms） |
 
 **HW utilization（95 MHz 版本，post-route）：**
 
@@ -550,19 +553,18 @@ GATHER 複製（EWISE 引擎）；SOFTMAX、MEAN（ROWOP 引擎）；LayerNorm �
 | └ ROWOP | 2,960 | 1,579 | 1 | 8 |
 | └ AXI 讀/寫 | 575 / 489 | 347 / 481 | 0 | 0 |
 
-**Profile（666 ms 版本、sample 1，13.2 M cycles；之後 row sums 讓 LayerNorm 再少一些）：**
+**Profile（657 ms 版本、sample 1，12.3 M cycles）：**
 
 | Op | Cycles | 佔比 | 說明 |
 |---|---|---|---|
-| FULLY_CONNECTED（38 次） | 7.83 M | 59% | 主要卡在讀 W、X 的頻寬（約 3.9 B/cycle） |
-| AAML_LAYER_NORM（17 次） | 3.35 M | 25% | 每次約 197 K，以寫回 DDR 為主（約 2.5 B/cycle） |
-| ADD（residual，17 次） | 0.66 M | 5% | |
-| AAML_HEAD_BMM | 0.45 M | 3% | |
+| FULLY_CONNECTED（38 次） | 7.81 M | 63% | 主要卡在讀 W、X 的頻寬（約 3.9 B/cycle） |
+| AAML_LAYER_NORM（17 次，含 residual ADD） | 3.13 M | 25% | 每次約 184 K，以讀寫 DDR 為主 |
+| AAML_HEAD_BMM | 0.45 M | 4% | |
 | SOFTMAX | 0.30 M | 2% | |
 | AAML_UNIFORM_ATTN | 0.21 M | 2% | |
-| AAML_ATTN_PRE | 0.20 M | 1% | |
+| AAML_ATTN_PRE | 0.19 M | 2% | |
 
-NPU 忙碌的時間佔 90%（11.9 M / 13.2 M），CPU 只剩少量工作。
+NPU 忙碌的時間佔 90%（11.1 M / 12.3 M），CPU 只剩少量工作。
 
 **Accuracy：** 5 筆 golden 全部和參考輸出一模一樣（bit-exact，不只是在 0.01% 內）。
 改寫後的模型和原始模型在 100–200 筆隨機輸入上逐 byte 相同（`compare_models.sh`）。
@@ -575,7 +577,7 @@ NPU 忙碌的時間佔 90%（11.9 M / 13.2 M），CPU 只剩少量工作。
 
 | 想法 | 預估 | 難度／風險 | 從哪裡下手 |
 |---|---|---|---|
-| Residual ADD 和下一個 LayerNorm 融合：ADD 時順便算出每列總和 Σx，LayerNorm 就少一次讀整個 tensor 的 ROWSUM | 約 2% | 低：EWISE 每列加總功能已經有了（`NPU_EW_ROW_SUMS`，寫 Y 時欄數要 ≥ 5） | `layer_norm.cc`、`tools/model_rewrite/pass_layernorm.cc`（讓 LayerNorm 吃 ADD 的兩個輸入） |
+| ~~Residual ADD 和下一個 LayerNorm 融合~~ | **已完成**（NOTES.md round 30，674 → 657 ms，−2.5%） | | |
 | LayerNorm 的 6 次 EWISE pass 合併或減少寫回 | 最多約 10% | 中：每一步的 int8 運算和捨入順序都要和 TFLM 一樣 | `layer_norm.cc`、`npu_ewise.v` |
 | FFN（FC 512→2048 → FC 2048→512）中間結果不寫回 DDR | 數 %（中間 125×2048 bytes 寫出再讀回） | 高：GEMM 引擎要大改 | `npu_gemm.v`、`npu.cc` |
 | 回到 100 MHz | 約 5% | 高：上次 slack 只有 +0.031 ns，要多次乾淨 clone build 都有明顯餘裕 | `platform_config.h`，可能要再修 CPU 時序 |

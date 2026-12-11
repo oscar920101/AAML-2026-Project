@@ -26,6 +26,9 @@ int FoldClsRow(Graph& G);
 
 // pass_layernorm.cc, pass 5: each ten-op LayerNorm -> AAML_LAYER_NORM.
 int FoldLayerNorms(Graph& G);
+// pass_layernorm.cc, pass 6: the residual ADD in front of an AAML_LAYER_NORM
+// is folded into it (version 2).
+int FoldResidualAdds(Graph& G);
 
 // cleanup.cc
 size_t RemoveUnusedTensors(ModelT& m);

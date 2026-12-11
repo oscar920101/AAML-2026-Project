@@ -5,7 +5,7 @@
 | | |
 |---|---|
 | Result | 5 / 5 public tests PASS (outputs identical to the golden values) |
-| Latency, 5 samples | **674 ms** (64,105,941 cycles at 95 MHz); baseline about 4,049 s |
+| Latency, 5 samples | **657 ms** (62,417,476 cycles at 95 MHz); baseline about 4,049 s |
 | Clock / timing | 95 MHz, WNS +0.267 ns, WHS +0.007 ns (fresh clone, unmodified `build_SoC.tcl`) |
 | How to run | the course flow, unchanged: `make prog`, then `make run`, menu `t` |
 | Resources | 50.9 K / 63.4 K LUT, 108.5 / 135 BRAM, 240 / 240 DSP (NPU: 22.4 K LUT, 236 DSP) |
@@ -77,10 +77,11 @@ Please specify any additional comment you want the TAs to know when grading your
       `MUL(·, −10000)` returns one value for every input.
     - Otherwise the CPU evaluates the chain per element.
   - **[CLS] row in the last layer.** The classifier reads only row 0 of the
-    last encoder output. The 25 row-wise ops after the last attention's P·V
-    (output projection, residual ADD, two LayerNorms, FFN) therefore run on
-    row 0 only, behind inserted STRIDED_SLICEs. The TAs allow computing only
-    the [CLS] row in the last layer.
+    last encoder output. The 24 row-wise ops after the last attention
+    (residual ADDs, two LayerNorms, FFN) therefore run on row 0 only, behind
+    an inserted STRIDED_SLICE of the previous layer's output (the last
+    layer's attention is uniform, so its context is already one row). The
+    TAs allow computing only the [CLS] row in the last layer.
   - **`AAML_LAYER_NORM` (`layer_norm.cc`), all 17 LayerNorms.** TFLite
     writes each LayerNorm as ten ops (MEAN, SQUARED_DIFFERENCE, MEAN, ADD,
     RSQRT, three MULs, SUB, ADD). The custom op runs the same ten steps with
@@ -93,11 +94,15 @@ Please specify any additional comment you want the TAs to know when grading your
     its (`m`, `r`) pair. These are computed once per distinct value (BERT has
     4–22 distinct `r` and 11–81 pairs in 125 rows), and the two full-size
     steps read them through the NPU's B row table (EWISE flag `B_ROWS`).
+    Residual ADD (pass 6): each LayerNorm's input x = ADD(a, b) is read by
+    nothing else, so the op takes a and b and computes x itself with the
+    ADD's stock parameters; the NPU writes the row sums of x while it writes
+    x (EWISE flag `ROW_SUMS`), so `MEAN(x)` needs no separate pass over x.
   - All fused ops get the parameters of the ops they replace from
     `op_params.{h,cc}`, which calls the same TFLM functions as the stock
     kernels (SQUARED_DIFFERENCE and RSQRT share that code with their stock
     kernels).
-  - The rewritten model has 96 ops instead of 358, and its tensor buffers
+  - The rewritten model has 79 ops instead of 358, and its tensor buffers
     are 16-byte aligned (the converter's were 4-byte aligned).
   - Check: `tools/host_sim` with `-r N` runs N random inputs (random token
     ids; masks with a leading run of 1s or random 0/1). The original and the

@@ -146,4 +146,39 @@ int FoldLayerNorms(Graph& G) {
   return n;
 }
 
+// Pass 6: an AAML_LAYER_NORM whose x = ADD(a, b) (the residual ADD) is read by
+// nothing else takes a, b instead of x (custom_options version 2: x's
+// quantization appended). The kernel runs the same ADD and gets the row sums
+// of x from the NPU while x is written.
+int FoldResidualAdds(Graph& G) {
+  int n = 0;
+  for (int k = 0; k < (int)G.g.operators.size(); ++k) {
+    if (!G.IsCustom(k, "AAML_LAYER_NORM")) continue;
+    OperatorT& ln = G.Op(k);
+    if (ln.inputs.size() != 4 || ln.custom_options.size() < 4 || ln.custom_options[0] != 1)
+      continue;
+    const int x = ln.inputs[0];
+    const int add = G.ProducerOf(x);
+    if (!Is(G, add, BuiltinOperator_ADD) || !G.SingleUse(x) || !NoActivation(G, add) ||
+        G.Op(add).inputs.size() != 2 || G.Op(add).outputs.size() != 1)
+      continue;
+    const int a = In(G, add, 0), b = In(G, add, 1);
+    if (G.Tensor(a).type != TensorType_INT8 || G.Tensor(b).type != TensorType_INT8 ||
+        G.Tensor(x).type != TensorType_INT8)
+      continue;
+    Quant qx;
+    if (!PerTensorQuant(G.Tensor(x), &qx)) continue;
+    Options o;
+    o.bytes = ln.custom_options;
+    o.bytes[0] = 2;
+    o.Q(qx);
+    ln.custom_options = o.bytes;
+    ln.inputs = {a, b, ln.inputs[1], ln.inputs[2], ln.inputs[3]};
+    G.drop[add] = true;
+    ++n;
+  }
+  G.Compact();
+  return n;
+}
+
 }  // namespace rewrite

@@ -1,6 +1,9 @@
 // Per-step timing inside one kernel, for finding where an op's time goes.
-// Only in builds with -DOP_PROFILE (like op_profiler.h); otherwise every macro
-// expands to nothing and the kernel compiles exactly as without them.
+// Only in builds with -DSTEP_PROFILE; otherwise every macro expands to nothing
+// and the kernel compiles exactly as without them. Its own flag, not
+// OP_PROFILE: the [STEP] lines are printed inside the op, so with OP_PROFILE
+// too the op's [PROF] cycles include the UART printing (use the two flags in
+// separate runs when the [PROF] numbers matter).
 //
 //   STEP_PROFILER(g_ln_steps);            // at file scope
 //   STEP_BEGIN(g_ln_steps);               // start of the kernel's Eval
@@ -18,7 +21,7 @@
 #ifndef STEP_PROFILER_H_
 #define STEP_PROFILER_H_
 
-#ifdef OP_PROFILE
+#ifdef STEP_PROFILE
 #include <stdint.h>
 #include <stdio.h>
 

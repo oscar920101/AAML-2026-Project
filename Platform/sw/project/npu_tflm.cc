@@ -195,13 +195,15 @@ bool npu_binary_row_sums_int8(NpuBinOp op, const tflite::ArithmeticParams& p,
 static bool npu_binary_int8_impl(NpuBinOp op, const tflite::ArithmeticParams& p,
                                  const tflite::RuntimeShape& shape1, const int8_t* in1,
                                  const tflite::RuntimeShape& shape2, const int8_t* in2,
-                                 const tflite::RuntimeShape& out_shape, int8_t* out);
+                                 const tflite::RuntimeShape& out_shape, int8_t* out,
+                                 int32_t* sums);
 
 bool npu_binary_int8(NpuBinOp op, const tflite::ArithmeticParams& p,
                      const tflite::RuntimeShape& shape1, const int8_t* in1,
                      const tflite::RuntimeShape& shape2, const int8_t* in2,
                      const tflite::RuntimeShape& out_shape, int8_t* out) {
-  const bool ok = npu_binary_int8_impl(op, p, shape1, in1, shape2, in2, out_shape, out);
+  const bool ok =
+      npu_binary_int8_impl(op, p, shape1, in1, shape2, in2, out_shape, out, nullptr);
   if (ok) ++g_npu_ew_calls; else ++g_npu_ew_fallbacks;
 #ifdef HOST_SIM
   if (!ok) fprintf(stderr, "npu_binary_int8: fallback op=%d\n", (int)op);
@@ -209,10 +211,23 @@ bool npu_binary_int8(NpuBinOp op, const tflite::ArithmeticParams& p,
   return ok;
 }
 
+bool npu_binary_int8_row_sums(NpuBinOp op, const tflite::ArithmeticParams& p,
+                              const tflite::RuntimeShape& shape1, const int8_t* in1,
+                              const tflite::RuntimeShape& shape2, const int8_t* in2,
+                              const tflite::RuntimeShape& out_shape, int8_t* out,
+                              int32_t* sums) {
+  const bool ok = npu_binary_int8_impl(op, p, shape1, in1, shape2, in2, out_shape, out, sums);
+  if (ok) ++g_npu_ew_calls; else ++g_npu_ew_fallbacks;
+  return ok;
+}
+
+// sums == nullptr: plain op. Otherwise also sums[r] = sum of output row r
+// (rows of the last dimension), written by the NPU next to Y.
 static bool npu_binary_int8_impl(NpuBinOp op, const tflite::ArithmeticParams& p,
                                  const tflite::RuntimeShape& shape1, const int8_t* in1,
                                  const tflite::RuntimeShape& shape2, const int8_t* in2,
-                                 const tflite::RuntimeShape& out_shape, int8_t* out) {
+                                 const tflite::RuntimeShape& out_shape, int8_t* out,
+                                 int32_t* sums) {
   if (shape1.DimensionsCount() > 4 || shape2.DimensionsCount() > 4 ||
       out_shape.DimensionsCount() > 4)
     return false;
@@ -233,6 +248,7 @@ static bool npu_binary_int8_impl(NpuBinOp op, const tflite::ArithmeticParams& p,
   }
   const int cols = o[3];
   if (cols < 1 || cols > NPU_EW_MAX_COLS) return false;
+  if (sums && cols < NPU_EW_MIN_COLS_SUMS_AND_Y) return false;
   // fold the three outer dimensions into rows with one stride per input
   int rows = 1, rs1 = 0, rs2 = 0;
   for (int i = 2; i >= 0; --i) {
@@ -259,6 +275,7 @@ static bool npu_binary_int8_impl(NpuBinOp op, const tflite::ArithmeticParams& p,
     c.a = in1 + (size_t)r0 * rs1;
     c.b = in2 + (size_t)r0 * rs2;
     c.y = out + (size_t)r0 * cols;
+    c.row_sums = sums ? sums + r0 : nullptr;
     c.rows = n;
     npu_ewise(c);
   }
