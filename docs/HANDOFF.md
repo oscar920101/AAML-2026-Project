@@ -5,6 +5,54 @@
 在 [`../NOTES.md`](../NOTES.md)，規則在 [`../CLAUDE.md`](../CLAUDE.md)，給助教的
 說明在 [`../README.md`](../README.md)。
 
+## 0. 先看這裡：做到哪、接下來做什麼
+
+### 現在做到哪（2026-12-11）
+
+**拿到 BASIC 80 分的條件都已經滿足，main 就是可以直接交的版本。** 優化暫停，正在交接。
+
+| BASIC 條件（任一項不過就 0 分） | 狀態 |
+|---|---|
+| batch_matmul、fully_connected 有硬體加速 | ✅ NPU 的 GEMM 引擎（`batch_matmul.h`、`fully_connected.h`、`NPU.v`） |
+| 效能 ≥ baseline | ✅ 674 ms，baseline 約 4,049 s（快約 6,000 倍） |
+| 所有輸出驗證通過（hidden test 誤差 0.01%） | ✅ 5/5 bit-exact；改寫後的模型在 100–200 筆隨機輸入上和原模型逐 byte 相同 |
+| 時脈是 5 MHz 的倍數 | ✅ 95 MHz |
+| slack 不為負 | ✅ WNS +0.267 ns、WHS +0.007 ns（乾淨 clone） |
+| 自訂模型/memory layout 要在 README 說明並上傳 | ✅ README 開頭已說明，`.tflite` 已 commit |
+
+另外也驗證過：燒一次連跑 4 次 `make run` 都 PASS、CPU 壓力測試通過、從 GitHub clone
+建出的程式和板子上測過的逐 byte 相同。
+
+**進度歷程（5 筆總時間）：**
+
+| 日期 | 版本 | 時間 |
+|---|---|---|
+| 12/09 | GEMM + EWISE + ROWOP 三個引擎，65 MHz | 3,611 ms |
+| 12/09 | 硬體 cache coherence、模型改寫、attention 融合，70 → 80 MHz | 1,322 ms |
+| 12/10 | 融合 LayerNorm、NPU 寫入合併，80 → 100 MHz、4-lane EWISE | 950 ms |
+| 12/11 | 一個 DSP 算兩個 FC channel | 666 ms |
+| 12/11 | EWISE 每列加總、修正 D-cache 連跑當機、改 95 MHz 留餘裕（**目前 main**） | **674 ms** |
+
+LAT_rank（最多 20 分）看各組 latency 排名；再優化就是為了這部分。
+
+### 接下來要做的事（截止 2026/12/24 10:00）
+
+| # | 事項 | 誰 | 必要？ |
+|---|---|---|---|
+| 1 | 接受 GitHub 邀請 → clone → 照第 3 節跑出 5/5 PASS、約 674 ms，確認環境沒問題 | 每個人 | 必要 |
+| 2 | 講定：誰負責 merge main 和最後交件（建議只有一個人 merge main） | 全組 | 必要 |
+| 3 | 認領簡報段落、做投影片（規定內容和現成數據在第 6 節） | 每個人 | 必要 |
+| 4 | README 補上組別、組員姓名與學號 | 負責交件的人 | 建議 |
+| 5 | 繼續優化（點子在第 7 節）：開 `exp/<名字>` branch，四項標準全過且比 main 快才 merge | 有興趣的人 | 可選 |
+| 6 | 在 Discord 問助教「轉換後的 .h 沒 commit（190 MB，由 Makefile 從 .tflite 產生）可不可以」 | 任一人 | 可選 |
+| 7 | 12/24 10:00 前在 E3 交 repo 連結和投影片（每組一份）；main 最後一個 commit 要在這之前 | repo 擁有者 | 必要 |
+| 8 | 12/24 10:00 一過，把 repo 改成 Public（沒公開會 0 分） | repo 擁有者 | 必要 |
+| 9 | 12/24 10:10 簡報，每組最多 5 分鐘，每人講自己的部分 | 全組 | 必要 |
+
+用 Claude Code 等 AI 助理的話：repo 根目錄的 `CLAUDE.md` 會被自動讀取，裡面有全部規則和踩過的坑。
+第一次可以這樣開頭：「先讀 CLAUDE.md、docs/HANDOFF.md 和 NOTES.md 最後幾輪。我要負責＿＿＿。
+先用中文說計畫和要動哪些檔案，等我確認再開始。」
+
 ## 1. 目前狀態（main）
 
 | 項目 | 數值 |
