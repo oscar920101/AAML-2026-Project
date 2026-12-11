@@ -154,6 +154,11 @@ module dcache_pro(
 	parameter CL_DONE = 10;     // fence.i walk: all 512 sets clean
 	parameter COH = 11;         // NPU line invalidation: compare the tags
 	parameter COH_WR = 12;      // ...and clear the matching way's valid/dirty
+	// After reset: clear valid and dirty of every set (walk_idx 0..511), no
+	// write-back. The bits are LUT RAM without a reset, so a reset (the UART
+	// DTR reset of `make run`) used to keep the previous program's lines, and
+	// the boot ROM's fence.i then wrote its dirty lines over the new image.
+	parameter INIT = 13;
 
     reg [3:0]cs, ns;
 
@@ -179,7 +184,7 @@ module dcache_pro(
 	assign clean_done_o = (cs == CL_DONE);
 
 	wire [8:0] walk_idx_nx = (cs == IDLE) ? 9'd0 :
-	                         (cs == CL_SCAN && !(walk_dty0 | walk_dty1)) ? walk_idx + 9'd1 :
+	                         (cs == INIT || (cs == CL_SCAN && !(walk_dty0 | walk_dty1))) ? walk_idx + 9'd1 :
 	                         walk_idx;
 
 	always@(posedge clk or negedge rst_n)begin
@@ -231,7 +236,7 @@ module dcache_pro(
     // state control //
     always@(posedge clk or negedge rst_n)begin //state update
         if(!rst_n)
-            cs <= IDLE;
+            cs <= INIT;
         else
             cs <= ns;
     end
@@ -271,16 +276,16 @@ module dcache_pro(
 			IDLE:    idx_alt_nx = clean_all_i ? walk_idx_nx :                         // -> CL_SCAN
 			                      (comp_mode | flush_i | writeback_i) ? idx_i :      // -> WM / RM
 			                      coh_idx;                                           // -> COH
-			CL_SCAN, CL_WM, CL_WMEND:
+			CL_SCAN, CL_WM, CL_WMEND, INIT:
 			         idx_alt_nx = walk_idx_nx;
 			COH:     idx_alt_nx = coh_idx;
 			default: idx_alt_nx = hold_idx_i;
 		endcase
 	end
 	always@(posedge clk or negedge rst_n)begin
-		if(!rst_n)begin
-			idx_cpu_w0 <= 1'b1;
-			idx_cpu_w1 <= 1'b1;
+		if(!rst_n)begin             // INIT first: walk_idx (0) through idx_alt
+			idx_cpu_w0 <= 1'b0;
+			idx_cpu_w1 <= 1'b0;
 			idx_alt    <= 0;
 		end
 		else begin
@@ -351,6 +356,7 @@ module dcache_pro(
 			CL_DONE: ns = IDLE;
 			COH:     ns = COH_WR;
 			COH_WR:  ns = IDLE;
+			INIT:    ns = (walk_idx == 9'd511) ? IDLE : INIT;
 			default:ns = IDLE;
 		endcase
 	end
@@ -430,6 +436,10 @@ module dcache_pro(
 			COH_WR: begin         // vld_i = dty_i = 0: clear both bits of a matching way
 						wr_vld = {coh_m1, coh_m0};
 						wr_dty = {coh_m1, coh_m0};
+					end
+			INIT:   begin         // vld_i = dty_i = 0: clear both ways of set walk_idx
+						wr_vld = 2'b11;
+						wr_dty = 2'b11;
 					end
 			RECOMP: begin
                         //cpu_wr = {(hold_tag_i == tag_1) & hold_cpu_wr, (hold_tag_i == tag_0) & hold_cpu_wr};
