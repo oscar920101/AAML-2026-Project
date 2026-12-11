@@ -329,6 +329,8 @@ BERT 可能剛好沒用到，golden 照樣 PASS，換了 hidden test 才出錯�
 
 ### 6.1 每個 op 花多少時間
 
+**每一輪優化開始前都要用目前的 main 跑一次**（第 8 節第 1 步），依最新的分佈選題目。
+
 ```bash
 DEFS="-DOP_PROFILE -DMODEL_SAMPLE_LIMIT=2" UNTIL="npu_ewise calls" tools/board/run_eval.sh prof
 ```
@@ -417,22 +419,36 @@ git push origin main
 
 以「把 residual ADD 和 LayerNorm 融合」為例：
 
-1. **先查紀錄**：在 `NOTES.md` 搜尋相關關鍵字，看有沒有人試過、為什麼失敗。
-2. **開 branch**：`git checkout main && git pull && git checkout -b exp/xxx-add-ln`。
-3. **先在 PC 上驗證正確性**（快）：改軟體或 C model，跑 `tools/host_sim`（5 筆）和
+1. **先看整體時間花在哪（每一輪都要做）**：用**目前的 main** 在板子上跑一次 profile（第 6.1 節），
+   看每個 op 的 cycles 和佔比，以及 `cycles` 減掉 `npu`、`cache` 後剩下的 CPU 時間：
+   ```bash
+   DEFS="-DOP_PROFILE -DMODEL_SAMPLE_LIMIT=2" UNTIL="npu_ewise calls" bash tools/board/run_eval.sh prof_main
+   grep PROF ../logs/runs/final_prof_main.log
+   ```
+   - 時間：已有 bitstream 約 4–5 分鐘（編譯軟體約 2 分鐘、燒錄上傳跑 2 筆約 2.5 分鐘）。
+     沒有 `Platform/build/out.bit`，或上次建完之後 main 改過 `Platform/hw/`，要先
+     `bash tools/hw_build_only.sh`（約 12–25 分鐘）。只改軟體或文件時同一個 bitstream 可以一直用。
+   - 依這份 profile 選題目、估算能省多少（省下的 cycles ÷ TOTAL），**不要用文件裡舊版本的數字**：
+     每合進一輪 main，時間分佈就會變（例如 LayerNorm 從 666 ms 版的 25% 降到 674 ms 版的 22%）。
+   - 要優化的 op 裡面還分好幾步時（例如 LayerNorm），先在那個 kernel 加只在 `#ifdef OP_PROFILE`
+     時編譯的 `perf_get_mcycle64()` 計時點，量出每一步的 cycles，再決定改哪一步。
+   - 把這份 profile 的重點（TOTAL、前幾名 op、選題理由與預估收益）寫進這一輪的 `NOTES.md` 紀錄。
+2. **先查紀錄**：在 `NOTES.md` 搜尋相關關鍵字，看有沒有人試過、為什麼失敗。
+3. **開 branch**：`git checkout main && git pull && git checkout -b exp/xxx-add-ln`。
+4. **先在 PC 上驗證正確性**（快）：改軟體或 C model，跑 `tools/host_sim`（5 筆）和
    `compare_models.sh 100`（隨機輸入），要 IDENTICAL。改 RTL 的話跑 `tools/hw_sim/run.sh 0` 和 `run.sh 1`。
-4. **上板量時間**：有改硬體就先 `make prog`，然後 `tools/board/run_eval.sh <name>`，看 5/5 PASS 和 `Time (...): N ms`。
+5. **上板量時間**：有改硬體就先 `make prog`，然後 `tools/board/run_eval.sh <name>`，看 5/5 PASS 和 `Time (...): N ms`。
    比 674 ms 慢就放棄（也要記錄在 NOTES.md）。
-5. **乾淨 clone 驗證 timing**（有改硬體才需要）：先 commit，再
+6. **乾淨 clone 驗證 timing**（有改硬體才需要）：先 commit，再
    ```bash
    git clone -b exp/xxx-add-ln ~/路徑/AAML-2026-Project ~/clean_check
    cd ~/clean_check && tools/hw_build_only.sh
    grep -A3 'WNS(ns)' Platform/build/reports/post_route_timing_summary.rpt | head -4
    ```
    WNS、WHS 都要 ≥ 0。用這個 `Platform/build/out.bit` 再跑一次 `run_eval.sh`（設 `BIT=...`）。
-6. **依改動類型的額外檢查**（第 5 節）。
-7. **記錄**：在 `NOTES.md` 加一列（做了什麼、cycles、ms、時脈、WNS、結果），成功或失敗都要寫。
-8. **進 main**：照第 7.3 節。commit 訊息寫清楚改了什麼、ms、時脈、slack。
+7. **依改動類型的額外檢查**（第 5 節）。
+8. **記錄**：在 `NOTES.md` 加一列（做了什麼、cycles、ms、時脈、WNS、結果），成功或失敗都要寫。
+9. **進 main**：照第 7.3 節。commit 訊息寫清楚改了什麼、ms、時脈、slack。
 
 ---
 

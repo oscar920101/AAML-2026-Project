@@ -10,6 +10,16 @@ Experiment log: `NOTES.md`.
 - Current status, commands and test tools: `docs/HANDOFF.md`. Before trying an
   idea, search `NOTES.md` for it: many ideas were already tried, some failed
   (rounds 24 and 26, for example), and the notes say why.
+- **Before every optimization round, profile the current `main` on the board
+  first** (`DEFS="-DOP_PROFILE -DMODEL_SAMPLE_LIMIT=2" UNTIL="npu_ewise calls"
+  bash tools/board/run_eval.sh <name>`, see `docs/HANDOFF.md` 6.1 and 8;
+  about 4–5 min with an existing bitstream, plus 12–25 min for
+  `tools/hw_build_only.sh` if there is none or `Platform/hw/` changed).
+  Choose the target and estimate the gain from that profile, not from older
+  numbers in the docs: the distribution changes after every merge. If the
+  target op has several steps, time each step with `perf_get_mcycle64()`
+  marks behind `#ifdef OP_PROFILE` before changing it. Put the profile's
+  key numbers and the reason for the choice in the round's `NOTES.md` entry.
 - **The basic score comes first.** Any failed basic item (a wrong output,
   negative slack, a clock that is not a 5 MHz step, a forbidden change) makes
   the whole project score 0. `main` is the safe submission (95 MHz, 674 ms,
