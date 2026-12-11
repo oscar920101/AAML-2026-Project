@@ -4,6 +4,19 @@ Sources: the course spec (nycu-caslab.github.io/AAML2026/project/final_project.h
 and TA answers on Discord (2026-12-02 to 12-07). Design notes: `docs/NPU_DESIGN.md`.
 Experiment log: `NOTES.md`.
 
+## Read first
+
+- Current status, commands and test tools: `docs/HANDOFF.md`. Before trying an
+  idea, search `NOTES.md` for it: many ideas were already tried, some failed
+  (rounds 24 and 26, for example), and the notes say why.
+- **The basic score comes first.** Any failed basic item (a wrong output,
+  negative slack, a clock that is not a 5 MHz step, a forbidden change) makes
+  the whole project score 0. `main` is the safe submission (95 MHz, 674 ms,
+  WNS +0.267 ns, verified on the board). Never leave `main` worse or
+  unverified; a faster but risky version stays on its branch.
+- Several team members work on this repo, each possibly with their own
+  assistant. Do not rewrite or revert other people's work on `main`.
+
 ## Files we may change
 
 | Path | Allowed change |
@@ -45,9 +58,25 @@ The output must be bit-exact for **any** input, not just the 5 samples.
 ## Definition of done (every round)
 
 1. All 5 golden tests PASS on the board (`make run`, menu `t`).
-2. WNS ≥ 0, with an unmodified `build_SoC.tcl`.
+2. WNS ≥ 0, with an unmodified `build_SoC.tcl`, **from a fresh clone** of the
+   branch (`tools/hw_build_only.sh` in the clone). The development tree's
+   number is not reliable: Vivado regenerates the block-design files there,
+   which changes placement (seen: +0.182 ns in the tree, −0.428 ns from a
+   fresh clone). Builds also vary by about ±0.3 ns, so very small slack is a
+   risk.
 3. `PLATFORM_CLOCK_HZ` is a multiple of 5 MHz.
 4. Only allowed files are changed. Check with `git diff --stat upstream/main`.
+
+Extra checks, depending on what changed:
+
+- RTL: `tools/hw_sim/run.sh` and `STALL=1 tools/hw_sim/run.sh` all PASS; add a
+  case to `tools/hw_sim/gen_tests.cc` for new behavior.
+- Op semantics, kernels or the model rewrite: `tools/host_sim/compare_models.sh 100`
+  prints IDENTICAL; update the C model `tools/host_sim/npu_model.cc` with
+  the RTL.
+- CPU, caches, boot or clock: `tools/board/rerun_test.sh` prints `RERUN_OK`
+  (program once, `make run` four times) and `tools/board/cpu_stress/run.sh`
+  prints `STRESS_MATCH`.
 
 ## Git workflow
 
@@ -60,3 +89,32 @@ The output must be bit-exact for **any** input, not just the 5 samples.
 - Never force-push, and never change repo visibility.
 - Ask the user before an architectural trade-off or anything that might violate the spec.
 - Submission time is the last commit on `main`. Make no commits to `main` after **2026/12/24 10:00**. The repo must be public after the deadline, but the user does that.
+- Several people push to `main`. Before merging, `git fetch`, merge the
+  latest `origin/main` into your branch, and verify again (the four checks);
+  then fast-forward `main` and push. If the push is rejected, fetch and
+  repeat. Never force-push.
+- **Never commit the block-design files Vivado regenerates in the working
+  tree** (`Platform/hw/srcs/sources_1/bd/**`, `.bd` / `.xci`). Restore them
+  with `git checkout -- Platform/hw/srcs/sources_1/bd` before committing.
+  Stage files by name; do not use `git add -A` or `git commit -a`.
+  The only allowed block-design change, the non-AXI coherence wires, is
+  already committed.
+
+## Pitfalls (from NOTES.md)
+
+- Keep the D-cache `INIT` walk in `dcache_pro.v`. Without it a second
+  `make run` without `make prog` crashes (round 28).
+- Do not raise the clock above 95 MHz without several fresh-clone builds that
+  all have clear margin. 100 MHz met timing once with only +0.031 ns.
+- The CPU timing paths have little margin: a larger NPU can break CPU timing
+  (load path D-cache → WB, EX redirect). When WNS drops, look at which
+  paths fail in the timing report before changing the NPU further.
+- Only one program may use the UART at a time (`make run`, `screen`,
+  `run_board.py`). Do not `killall vivado` in scripts while a build is running.
+- Under WSL (usbipd) opening the UART does not always reset the board (no
+  "SYNC"): open it again. That is the host, not the design.
+- Code placement changes I-cache behavior: an unrelated change can move the
+  total by about ±1%. Compare steady-state samples 1–4, and add per-node
+  kernels to the hot list in `linker.ld`.
+- New kernels that touch buffers the NPU reads or writes must follow the
+  cache-coherence rules in `docs/NPU_DESIGN.md` section 4.
