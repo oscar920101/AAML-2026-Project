@@ -314,6 +314,11 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
 * `op_profiler.cc` prints per-op cycles, with the NPU-busy and
   cache-maintenance parts, when built with `-DOP_PROFILE`.
   `-DOP_PROFILE_TRACE` adds one line per node.
+* `step_profiler.h` times the steps inside one kernel in the same builds
+  (`STEP_BEGIN` / `STEP_MARK` / `STEP_INFO` / `STEP_END`, one `[STEP]` line
+  per call with cycles / NPU / cache per step; without `OP_PROFILE` the
+  macros are empty). `layer_norm.cc` uses it for its ten steps;
+  `tools/board/step_sum.awk` sums one sample.
   `-DMODEL_SAMPLE_LIMIT=n` runs only the first n samples.
 * Kill switches for A/B testing: `-DNPU_DISABLE_EWISE`, `-DNPU_DISABLE_ROWOP`.
 

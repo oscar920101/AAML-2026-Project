@@ -17,8 +17,10 @@ Experiment log: `NOTES.md`.
   `tools/hw_build_only.sh` if there is none or `Platform/hw/` changed).
   Choose the target and estimate the gain from that profile, not from older
   numbers in the docs: the distribution changes after every merge. If the
-  target op has several steps, time each step with `perf_get_mcycle64()`
-  marks behind `#ifdef OP_PROFILE` before changing it. Put the profile's
+  target op has several steps, time each step before changing it with
+  `Platform/sw/project/step_profiler.h` (`STEP_*` macros, empty without
+  `OP_PROFILE`; `layer_norm.cc` is the example) and sum the `[STEP]` lines
+  with `tools/board/step_sum.awk`. Put the profile's
   key numbers and the reason for the choice in the round's `NOTES.md` entry.
 - **The basic score comes first.** Any failed basic item (a wrong output,
   negative slack, a clock that is not a 5 MHz step, a forbidden change) makes

@@ -40,6 +40,7 @@
 #include "npu.h"
 #include "npu_tflm.h"
 #include "op_params.h"
+#include "step_profiler.h"
 #include "tensorflow/lite/kernels/internal/reference/integer_ops/add.h"
 #include "tensorflow/lite/kernels/internal/reference/integer_ops/mul.h"
 #include "tensorflow/lite/kernels/internal/reference/sub.h"
@@ -50,6 +51,10 @@
 namespace {
 
 using tflite::RuntimeShape;
+
+// OP_PROFILE builds print one [STEP] LN line per call: steps 1-10 are the
+// marks below (x row sums, m, SQD row sums, r, dedup, rg, ms, t, xs, y).
+STEP_PROFILER(g_ln_steps);
 
 enum { kX = 0, kGamma, kBeta, kEps };                               // inputs
 enum { kM = 0, kSq, kV, kVe, kR, kRg, kXs, kMs, kT, kNumQuant };    // intermediates
@@ -264,23 +269,32 @@ TfLiteStatus SharedRowsTail(const OpData& d, uint8_t* scratch, const int8_t* x,
     row_t[i] = (uintptr_t)(b + (size_t)(pe & 0xffff) * C);
   }
   npu_note_cpu_write(ur, d.off_a - d.off_ur);  // ur, um and the tables
+  STEP_INFO(g_ln_steps, "k1", k1);
+  STEP_INFO(g_ln_steps, "k2", k2);
 
   const int32_t k1_dims[2] = {k1, C}, k1_col[2] = {k1, 1};
   const int32_t k2_dims[2] = {k2, C}, vec_dims[1] = {C};
   const RuntimeShape rg_shape(2, k1_dims), ur_shape(2, k1_col);
   const RuntimeShape t_shape(2, k2_dims), vec(1, vec_dims);
+  STEP_MARK(g_ln_steps);  // 5: dedup
   Step(d, kMulRg, ur_shape, ur, vec, gamma, rg_shape, a);  // a = rg, one row per r
+  STEP_MARK(g_ln_steps);  // 6: rg
   bool ok = npu_binary_rows_int8(kStepOp[kMulMs], d.p[kMulMs], um, true, a, (size_t)k1 * C,
                                  pair_rg, k2, C, c);       // c = ms, one row per pair
+  STEP_MARK(g_ln_steps);  // 7: ms
   Step(d, kSubT, vec, beta, t_shape, c, t_shape, b);       // b = t, one row per pair
+  STEP_MARK(g_ln_steps);  // 8: t
   ok = ok && npu_binary_rows_int8(kStepOp[kMulXs], d.p[kMulXs], x, false, a, (size_t)k1 * C,
                                   row_rg, R, C, c);        // c = xs
+  STEP_MARK(g_ln_steps);  // 9: xs
   ok = ok && npu_binary_rows_int8(kStepOp[kAddY], d.p[kAddY], c, false, b, (size_t)k2 * C,
                                   row_t, R, C, y);         // y = xs + t
+  STEP_MARK(g_ln_steps);  // 10: y
   if (!ok) {
     MicroPrintf("AAML_LAYER_NORM: NPU row-table step failed");
     return kTfLiteError;
   }
+  STEP_END(g_ln_steps, "LN");
   return kTfLiteOk;
 }
 
@@ -305,16 +319,23 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
   const int32_t full_dims[2] = {R, C}, col_dims[2] = {R, 1}, vec_dims[1] = {C};
   const RuntimeShape full(2, full_dims), col(2, col_dims), vec(1, vec_dims);
 
+  STEP_BEGIN(g_ln_steps);
+  STEP_INFO(g_ln_steps, "R", R);
   // m = MEAN(x)
   fast_row_sums_int8(x, R, C, sums);
+  STEP_MARK(g_ln_steps);  // 1: x row sums
   fast_mean_tail_lookup(sums, R, *d.mean_x, m);
   npu_note_cpu_write(m, R);
+  STEP_MARK(g_ln_steps);  // 2: MEAN tail -> m
   // row sums of sq = SQUARED_DIFFERENCE(x, m); the NPU adds up its int8
   // results without storing them (else sq goes to a and is summed from there)
+  STEP_INFO(g_ln_steps, "fb", 0);
   if (!npu_binary_row_sums_int8(kStepOp[kSqd], d.p[kSqd], x, m, R, C, sums)) {
+    STEP_INFO(g_ln_steps, "fb", 1);  // SQD on the CPU path
     Step(d, kSqd, full, x, col, m, full, a);
     fast_row_sums_int8(a, R, C, sums);
   }
+  STEP_MARK(g_ln_steps);  // 3: SQD row sums
   // r = RSQRT(ADD(MEAN(sq), eps)), via v in the same buffer
   fast_mean_tail_lookup(sums, R, *d.mean_sq, r);
   for (int i = 0; i < R; ++i) {
@@ -326,12 +347,21 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
     r[i] = d.r_of_v[v];
   }
   npu_note_cpu_write(r, R);
+  STEP_MARK(g_ln_steps);  // 4: MEAN tail + RSQRT table -> r
+  STEP_INFO(g_ln_steps, "sh", d.share_rows ? 1 : 0);
   if (d.share_rows) return SharedRowsTail(d, scratch, x, gamma, beta, m, r, a, b, c, y);
+  // without row sharing, steps 5-9 are rg, xs, ms, t, y
   Step(d, kMulRg, col, r, vec, gamma, full, a);  // a = rg (sq is done)
+  STEP_MARK(g_ln_steps);
   Step(d, kMulXs, full, x, full, a, full, b);    // b = xs
+  STEP_MARK(g_ln_steps);
   Step(d, kMulMs, col, m, full, a, full, c);     // c = ms
+  STEP_MARK(g_ln_steps);
   Step(d, kSubT, vec, beta, full, c, full, a);   // a = t (rg is done)
+  STEP_MARK(g_ln_steps);
   Step(d, kAddY, full, b, full, a, full, y);     // y = xs + t
+  STEP_MARK(g_ln_steps);
+  STEP_END(g_ln_steps, "LN");
   return kTfLiteOk;
 }
 

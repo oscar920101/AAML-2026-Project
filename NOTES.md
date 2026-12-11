@@ -602,6 +602,33 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
   `tools/board/rerun_test.sh` (+ `rerun_runs.py`, `reverse_samples.py`) and
   `tools/board/cpu_stress/run.sh`. Both checked on the board with
   `out_v20_95.bit`. `run_eval.sh` now defaults to `Platform/build/out.bit`.
+- Tools (2026-12-12, no design change): per-step timing inside a kernel,
+  `Platform/sw/project/step_profiler.h` (`STEP_*` macros, only with
+  `OP_PROFILE`) and `tools/board/step_sum.awk`; `layer_norm.cc` has ten
+  marks. The default build is the same program as main: identical
+  instructions and addresses, identical `.rodata` / `.data` / model, except
+  15 `TF_LITE_ENSURE` line numbers in Prepare's error messages. (A first
+  version stored the `SharedRowsTail` status before returning it, which
+  changed the register allocation of `Eval`; the plain `return` keeps it.)
+  - **Profile of main 398bfe3 (95 MHz, sample 1, unmodified build):**
+    TOTAL 12.69 M; FULLY_CONNECTED 38 calls 7.82 M (62%, NPU 7.67 M),
+    AAML_LAYER_NORM 17 calls 2.83 M (22%, NPU 2.08 M, cache 0.15 M, CPU
+    ≈ 0.60 M), ADD 0.67 M, HEAD_BMM 0.45 M, SOFTMAX 0.30 M, UNIFORM_ATTN
+    0.21 M, ATTN_PRE 0.19 M. NPU busy 11.41 M (90%); CPU-only ≈ 1.06 M.
+  - **LayerNorm per step** (sample 1, average of the 15 R = 125 calls,
+    cycles total / of which CPU): x row sums 23.5 K / 1.5 K, MEAN tail → m
+    5.2 K / 5.2 K, SQD row sums 25.2 K / 2.6 K, MEAN tail + RSQRT → r 7.1 K /
+    7.1 K, dedup 15.0 K / 15.0 K (12.6–18.2 K, grows with k2), rg 6.5 K /
+    3.5 K, ms 13.7 K / 2.3 K and t 14.9 K / 2.6 K (6.6 K at k2 = 11, 34 K
+    at k2 = 111), xs 39.5 K / 1.7 K, y 39.3 K / 1.6 K (NPU 35.6 K each).
+    The two R = 1 calls (last layer) take 36 K each. The marks add about
+    5 K CPU cycles per call (17 calls: 2.92 M against 2.83 M unprofiled;
+    NPU and cache match within 0.3%), so compare CPU parts relatively.
+  - Reading: removing the x row-sum pass (residual ADD writing the row sums,
+    which EWISE `ROW_SUMS` already supports) would save ≈ 0.36 M per sample
+    (≈ 2.8%); dedup plus the two MEAN tails are ≈ 0.40 M of pure CPU
+    (38–120 cycles per row for table lookups: likely D-cache misses, not
+    yet measured); the NPU driver costs 1.5–3.5 K per launch.
 - Findings 2026-12-09 night (not implemented):
   - **Padding skip is not exact for this model.** SUB(1, mask) has scale
     39.2 / zp 127, so mask 0 and mask 1 quantize to the same value (127). The

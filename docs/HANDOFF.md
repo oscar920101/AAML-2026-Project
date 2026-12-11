@@ -430,8 +430,14 @@ git push origin main
      `bash tools/hw_build_only.sh`（約 12–25 分鐘）。只改軟體或文件時同一個 bitstream 可以一直用。
    - 依這份 profile 選題目、估算能省多少（省下的 cycles ÷ TOTAL），**不要用文件裡舊版本的數字**：
      每合進一輪 main，時間分佈就會變（例如 LayerNorm 從 666 ms 版的 25% 降到 674 ms 版的 22%）。
-   - 要優化的 op 裡面還分好幾步時（例如 LayerNorm），先在那個 kernel 加只在 `#ifdef OP_PROFILE`
-     時編譯的 `perf_get_mcycle64()` 計時點，量出每一步的 cycles，再決定改哪一步。
+   - 要優化的 op 裡面還分好幾步時（例如 LayerNorm），先用 `Platform/sw/project/step_profiler.h`
+     在那個 kernel 加分段計時（`STEP_BEGIN` / `STEP_MARK` / `STEP_END`，只在 `OP_PROFILE` 時編譯，
+     預設 build 不變），量出每一步的 cycles、NPU、cache，再決定改哪一步。`layer_norm.cc` 已經有 10 段計時，
+     用法照它。統計某一筆 sample：
+     ```bash
+     tr -d '\r' < ../logs/runs/final_prof_main.log | awk -f tools/board/step_sum.awk -v tag=LN -v sample=1 -v group=R \
+       -v names="rowsum_x mean_m sqd_rowsum mean_r dedup rg ms t xs y"
+     ```
    - 把這份 profile 的重點（TOTAL、前幾名 op、選題理由與預估收益）寫進這一輪的 `NOTES.md` 紀錄。
 2. **先查紀錄**：在 `NOTES.md` 搜尋相關關鍵字，看有沒有人試過、為什麼失敗。
 3. **開 branch**：`git checkout main && git pull && git checkout -b exp/xxx-add-ln`。
@@ -485,6 +491,7 @@ git push origin main
 | `Platform/sw/project/op_params.cc` | 從 TFLM 原本的函式算出被融合掉的 op 的參數 |
 | `Platform/sw/project/tflm_ops.cc` | 註冊自訂 op |
 | `Platform/sw/project/op_profiler.cc` | `-DOP_PROFILE` 的每個 op 計時 |
+| `Platform/sw/project/step_profiler.h`、`tools/board/step_sum.awk` | `-DOP_PROFILE` 時 kernel 內的分段計時（印 `[STEP]`）與統計 |
 | `Platform/sw/tflm_patches/` | 改過的 TFLM 檔案（`fully_connected.h`、`batch_matmul.h` 等），build 時蓋過原版 |
 | `Platform/sw/runtime/linker.ld` | 記憶體配置（熱點程式放一起、arena 固定位址） |
 | `Platform/sw/project.mk` | 編譯設定（arena 大小、模型檔） |
