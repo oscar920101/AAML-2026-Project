@@ -1,15 +1,43 @@
 # 交接說明（給組員）
 
-這份是接手用的入口：目前做到哪、怎麼建置與驗證、哪些檔案能改、簡報要用的數據、
-還能往哪裡優化。細節設計在 [`NPU_DESIGN.md`](NPU_DESIGN.md)，每一輪實驗（含失敗）
-在 [`../NOTES.md`](../NOTES.md)，規則在 [`../CLAUDE.md`](../CLAUDE.md)，給助教的
-說明在 [`../README.md`](../README.md)。
+這份是接手這個專題的入口，照順序讀就能知道：現在做到哪、接下來要做什麼、系統怎麼運作、
+怎麼建置與驗證、怎麼用 git 一起改、簡報要用的數據、還能往哪裡優化。
+
+其他文件（需要細節時再看）：
+
+| 文件 | 內容 |
+|---|---|
+| [`../README.md`](../README.md) | 給助教看的說明（英文）：結果摘要、自訂模型與 memory layout、每一項 CPU 改動 |
+| [`NPU_DESIGN.md`](NPU_DESIGN.md) | 硬體與軟體的完整設計（英文）：暫存器、每個引擎的演算法、cache coherence |
+| [`../NOTES.md`](../NOTES.md) | 每一輪優化的紀錄（英文），**包含失敗的嘗試和原因** |
+| [`../CLAUDE.md`](../CLAUDE.md) | 能改／不能改的完整規則（AI 助理會自動讀這份） |
+| `Platform/sw/project/npu.h` | NPU 暫存器與每個運算的精確定義（RTL、C model、testbench 都照它） |
+
+## 目錄
+
+0. [先看這裡：做到哪、接下來做什麼](#0-先看這裡做到哪接下來做什麼)
+1. [題目與評分規則](#1-題目與評分規則)
+2. [系統架構（白話版）](#2-系統架構白話版)
+3. [軟體：每個 op 怎麼跑](#3-軟體每個-op-怎麼跑)
+4. [第一次跑起來](#4-第一次跑起來)
+5. [測試工具與合格標準](#5-測試工具與合格標準)
+6. [怎麼看效能（profile）與時序（WNS）](#6-怎麼看效能profile與時序wns)
+7. [Git 協作流程（新手版）](#7-git-協作流程新手版)
+8. [做一輪優化的完整步驟](#8-做一輪優化的完整步驟)
+9. [能改／不能改](#9-能改不能改)
+10. [檔案地圖](#10-檔案地圖)
+11. [簡報素材](#11-簡報素材)
+12. [還可以做的優化](#12-還可以做的優化)
+13. [踩過的坑與常見問題](#13-踩過的坑與常見問題)
+
+---
 
 ## 0. 先看這裡：做到哪、接下來做什麼
 
-### 現在做到哪（2026-12-11）
+### 現在做到哪（2026-12-12）
 
-**拿到 BASIC 80 分的條件都已經滿足，main 就是可以直接交的版本。** 優化暫停，正在交接。
+**拿到 BASIC 80 分的條件都已經滿足，GitHub 上的 main 就是可以直接交的版本。**
+優化暫停，正在交接。
 
 | BASIC 條件（任一項不過就 0 分） | 狀態 |
 |---|---|
@@ -18,10 +46,23 @@
 | 所有輸出驗證通過（hidden test 誤差 0.01%） | ✅ 5/5 bit-exact；改寫後的模型在 100–200 筆隨機輸入上和原模型逐 byte 相同 |
 | 時脈是 5 MHz 的倍數 | ✅ 95 MHz |
 | slack 不為負 | ✅ WNS +0.267 ns、WHS +0.007 ns（乾淨 clone） |
-| 自訂模型/memory layout 要在 README 說明並上傳 | ✅ README 開頭已說明，`.tflite` 已 commit |
+| 自訂模型／memory layout 要在 README 說明並上傳 | ✅ README 開頭已說明，`.tflite` 已 commit |
 
 另外也驗證過：燒一次連跑 4 次 `make run` 都 PASS、CPU 壓力測試通過、從 GitHub clone
 建出的程式和板子上測過的逐 byte 相同。
+
+**目前 main 的數字：**
+
+| 項目 | 數值 |
+|---|---|
+| 正確性 | 5 / 5 golden PASS（輸出與 golden 完全一致） |
+| Latency（5 筆總和） | **674 ms**（64,105,941 cycles） |
+| Clock | 95 MHz |
+| WNS / WHS | +0.267 ns / +0.007 ns（從乾淨 clone、未修改的 `build_SoC.tcl` 建出） |
+| 對 baseline | baseline 263.17 G cycles @ 65 MHz ≈ 4,049 s → 約 6,000 倍 |
+
+95 MHz 是刻意留的餘裕：設計在 100 MHz 也過（WNS +0.031 ns、643 ms），但每次 build 的
+slack 會飄 ±0.3 ns，負 slack 會讓 BASIC 直接變 0，所以交 95 MHz。
 
 **進度歷程（5 筆總時間）：**
 
@@ -39,125 +80,427 @@ LAT_rank（最多 20 分）看各組 latency 排名；再優化就是為了這�
 
 | # | 事項 | 誰 | 必要？ |
 |---|---|---|---|
-| 1 | 接受 GitHub 邀請 → clone → 照第 3 節跑出 5/5 PASS、約 674 ms，確認環境沒問題 | 每個人 | 必要 |
+| 1 | 接受 GitHub 邀請 → clone → 照第 4 節跑出 5/5 PASS、約 674 ms，確認環境沒問題 | 每個人 | 必要 |
 | 2 | 講定：誰負責 merge main 和最後交件（建議只有一個人 merge main） | 全組 | 必要 |
-| 3 | 認領簡報段落、做投影片（規定內容和現成數據在第 6 節） | 每個人 | 必要 |
+| 3 | 認領簡報段落、做投影片（規定內容、建議大綱和現成數據在第 11 節） | 每個人 | 必要 |
 | 4 | README 補上組別、組員姓名與學號 | 負責交件的人 | 建議 |
-| 5 | 繼續優化（點子在第 7 節）：開 `exp/<名字>` branch，四項標準全過且比 main 快才 merge | 有興趣的人 | 可選 |
+| 5 | 繼續優化（點子在第 12 節）：照第 8 節的步驟，四項標準全過且比 main 快才 merge | 有興趣的人 | 可選 |
 | 6 | 在 Discord 問助教「轉換後的 .h 沒 commit（190 MB，由 Makefile 從 .tflite 產生）可不可以」 | 任一人 | 可選 |
 | 7 | 12/24 10:00 前在 E3 交 repo 連結和投影片（每組一份）；main 最後一個 commit 要在這之前 | repo 擁有者 | 必要 |
 | 8 | 12/24 10:00 一過，把 repo 改成 Public（沒公開會 0 分） | repo 擁有者 | 必要 |
 | 9 | 12/24 10:10 簡報，每組最多 5 分鐘，每人講自己的部分 | 全組 | 必要 |
 
-用 Claude Code 等 AI 助理的話：repo 根目錄的 `CLAUDE.md` 會被自動讀取，裡面有全部規則和踩過的坑。
-第一次可以這樣開頭：「先讀 CLAUDE.md、docs/HANDOFF.md 和 NOTES.md 最後幾輪。我要負責＿＿＿。
-先用中文說計畫和要動哪些檔案，等我確認再開始。」
+用 Claude Code 等 AI 助理的話：repo 根目錄的 `CLAUDE.md` 會被自動讀取，裡面有全部規則和
+踩過的坑。第一次可以這樣開頭：
 
-## 1. 目前狀態（main）
+> 先讀 CLAUDE.md、docs/HANDOFF.md 和 NOTES.md 最後幾輪。我要負責＿＿＿。
+> 先用中文說計畫和要動哪些檔案，等我確認再開始。
 
-| 項目 | 數值 |
+AI 如果提議 `git push --force`、`git add -A`、改 `build_SoC.tcl` 或 `.xdc`，一律拒絕。
+
+---
+
+## 1. 題目與評分規則
+
+**題目：** 在 Arty A7-100T FPGA 上的 RISC-V SoC 加速 BERT-Medium（int8 量化）的推論。
+模型：8 層 encoder、hidden 512、8 個 head、FFN 2048，輸入長度 125 個 token，輸出 2 個分類分數。
+課程提供 CPU、SoC、TFLM（TensorFlow Lite Micro）軟體和評分流程，我們做 NPU 與軟體優化。
+
+**助教的評分流程：** clone repo → `make prog`（建 bitstream、燒錄）→ `make run`（編軟體、
+上傳、選單按 `t`）→ 跑 5 筆 public test 和可能的 hidden test，輸出誤差要在 0.01% 內。
+
+**分數：** `BASIC ×（80 + LAT_rank（最多 20）+ Present）`
+
+- **BASIC 是 0 或 1**：上面第 0 節的條件任一項不過就是 0，整個專題 0 分。
+- **LAT_rank**：5 筆總時間（ms，不是 cycles）在各組間的排名。
+- **Present**：沒上台報告，或只是 Lab 2 程度的實作，扣 30 分。
+
+**交件：** 2026/12/24 10:00 前，E3 交 repo 連結和投影片。**以 main 最後一個 commit 的時間為準**。
+截止前 repo 要 Private，截止後要改 Public，否則 0 分。
+
+---
+
+## 2. 系統架構（白話版）
+
+```
+                      CUSTOM-0 指令（設定暫存器、啟動、等待）
+  CPU（RISC-V rv32im）──────────────────────────────> NPU.v（32 個設定暫存器）
+   │  D-cache 16 KB                                     │
+   │     ▲ coherence：NPU 寫某條 cache line 前，        ├─ npu_gemm   矩陣乘法（FC、BATCH_MATMUL）
+   │     └─ 先叫 CPU 把那條 line 作廢（非 AXI 的線）     ├─ npu_ewise  逐元素運算（ADD/SUB/MUL/SQD、複製）
+   │                                                    └─ npu_rowop  每列運算（SOFTMAX、列總和）
+   │ AXI                                                 │ AXI（NPU 自己的 master）
+   └───────────────────────> DDR3 <──────────────────────┘
+```
+
+**一次 FULLY_CONNECTED 怎麼跑：**
+
+1. TFLM 執行到 FC 時，呼叫我們改過的 `tflm_patches/.../fully_connected.h`。
+2. 它呼叫 driver（`Platform/sw/project/npu.cc` 的 `npu_gemm()`）。driver 先把 NPU 要讀的資料從
+   CPU 的 D-cache 寫回 DDR（clean），再用 CUSTOM-0 指令把位址、大小、量化參數寫進 NPU 的暫存器。
+3. 發 START，NPU 自己從 DDR 讀 X、W、bias，算完 requantize 成 int8，直接寫回 DDR。
+4. CPU 發 WAIT 等它做完。NPU 寫回時會透過 coherence 線讓 CPU cache 裡的舊資料作廢，
+   所以 CPU 之後讀到的一定是新結果。
+
+**三個引擎：**
+
+| 引擎 | 做什麼 | 重點 |
+|---|---|---|
+| GEMM（`npu_gemm.v`） | `Y = requant(Σ (X+x_off)(W+w_off) + bias)` | 25 列 × 8 個 DSP = 200 個 DSP。FC 的權重 zero point 是 0，可以把兩個權重塞進一個 DSP 的前置加法器（`w_a·2^16 + w_b`），一個 DSP 同時算兩個輸出 channel，每 cycle 400 個乘加。進位用計數器修正，結果和原本完全相同 |
+| EWISE（`npu_ewise.v`） | TFLM 的 int8 ADD/SUB/MUL/SQUARED_DIFFERENCE | TFLM 對每個輸入做的 rescale 只跟 int8 值有關，所以 driver 事先算成兩張 256 格的表（LUT），硬體查表後相加或相乘再 requantize。每 cycle 4 個元素。也可以當搬資料的引擎，或順便算每一列的總和 |
+| ROWOP（`npu_rowop.v`） | SOFTMAX、MEAN 用的列總和 | 完全照 TFLM int8 softmax 的算法（查 exp 表、加總、倒數、縮放），結果 bit-exact |
+
+**requantize（`npu_requant.v`）：** 把 int32 累加結果乘上量化倍率、加 zero point、截到 int8，
+完全照 TFLM 的 `MultiplyByQuantizedMultiplier`，所以 NPU 結果和 CPU 算的一模一樣。
+
+**為什麼要改 CPU：** 時脈從 65 MHz 拉到 95 MHz，CPU 很多路徑會太慢（timing 不過），所以做了很多
+「行為不變、只改時序」的修改，例如多加一級暫存器。README 逐檔列出每一項。
+另外修了一個課程原碼的 bug：D-cache 的 valid/dirty 沒有 reset，現在開機時會先清一遍（`INIT`）。
+
+**資源用量（95 MHz 版，post-route）：** LUT 80%、BRAM 80%、**DSP 240/240 = 100%**。
+DSP 已經用完，任何需要更多乘法器的新功能都要從現有的挪。
+
+---
+
+## 3. 軟體：每個 op 怎麼跑
+
+原始模型有 358 個 op，我們離線改寫成 96 個（`tools/model_rewrite/`），每一步對任何輸入都和原模型逐 byte 相同。
+板子上跑的是 `Platform/sw/models/bert_medium_int8_fold.tflite`（`Platform/sw/project.mk` 的 `MODEL_FILE` 指定）。
+
+**模型改寫做了什麼：**
+
+1. **拿掉 32 個 RESHAPE**：RESHAPE 只是換個形狀看同一塊記憶體，不用真的搬。
+2. **Attention 的 BATCH_MATMUL + TRANSPOSE 合成 `AAML_HEAD_BMM`**：每個 head 直接讀寫大矩陣裡的對應欄位區塊，不用轉置搬資料。
+3. **Attention 前處理**：softmax 前面有 `MUL(×0.125) → ADD(mask) → ADD(常數)`。
+   - **8 層裡有 6 層**，這個 MUL 對所有 256 種 int8 輸入都得到同一個值（量化後 0.125 太小），
+     所以 softmax 每一列都一樣，P·V 每一列也一樣。整塊（Q/K 投影、Q·Kᵀ、softmax、P·V）換成
+     `AAML_UNIFORM_ATTN`，只算一列。Prepare 時會用 TFLM 的算法重新檢查這個性質，不成立就報錯，不會算錯。
+   - **另外 2 層**換成 `AAML_ATTN_PRE`：三個運算合成一次查表。
+4. **最後一層只算 [CLS] 那一列**：分類器只用第 0 列，助教允許。
+5. **LayerNorm 十個 op 合成 `AAML_LAYER_NORM`**：步驟一樣，但參數在 Prepare 算好，還有「相同的列只算一次」等優化。
+
+**每個 op 在哪裡跑：**
+
+| op（次數） | 在哪跑 | 程式 |
+|---|---|---|
+| FULLY_CONNECTED（38） | NPU GEMM | `tflm_patches/.../fully_connected.h` → `npu_gemm()` |
+| AAML_HEAD_BMM（4） | NPU GEMM，每個 head 一次 | `project/head_bmm.cc` |
+| AAML_LAYER_NORM（17） | NPU ROWOP（列總和）+ EWISE（6 次逐元素）+ CPU 查表 | `project/layer_norm.cc` |
+| ADD（17，residual） | NPU EWISE | `npu_binary_int8()`（`project/npu_tflm.cc`） |
+| AAML_UNIFORM_ATTN（6） | 一列 softmax + 一次 m=1 的 GEMM | `project/uniform_attn.cc` |
+| AAML_ATTN_PRE（2） | NPU EWISE 查表 | `project/attn_pre.cc` |
+| SOFTMAX（2） | NPU ROWOP | `project/fast_softmax.cc` |
+| GATHER（embedding） | NPU EWISE 複製 | `tflm_patches/.../gather.cc` |
+| 其他（TANH、QUANTIZE 等，各 1 次） | CPU（原版或查表） | |
+
+**Prepare 預先算表：** 所有查表（EWISE 的 LUT、softmax 的 exp 表、MEAN 的尾端換算、RSQRT/TANH）
+都在 TFLM 的 Prepare 階段用原本的算法建好，推論時只查表。
+
+**cache coherence（加新 kernel 時一定要懂）：** NPU 直接讀寫 DDR，CPU 的資料可能還在 cache 裡。
+- NPU **讀**的資料：driver 會先把那段 CPU cache 寫回 DDR（clean）。
+- NPU **寫**的資料：硬體自動讓 CPU cache 裡那幾條 line 作廢。
+- 如果你的 kernel 呼叫 NPU 之後又用 CPU 寫 tensor 記憶體，要照 NPU_DESIGN.md 第 4 節處理
+  （設定 `g_npu_node_npu_only = false`），不然之後的 NPU 運算可能讀到舊資料。
+
+---
+
+## 4. 第一次跑起來
+
+### 4.1 環境
+
+- Linux 或 WSL（Ubuntu），Vivado **2024.1**（版本一定要一樣），課程給的 RISC-V toolchain
+  （`riscv64-unknown-elf-gcc` 10.1）在 PATH 裡。
+- Arty A7-100T 接 USB。WSL 要先在 Windows 的 PowerShell（系統管理員）執行
+  `usbipd attach --wsl --busid <id>`（`usbipd list` 可查 busid）。
+- 一次只能有一個程式開 UART（`make run`、`screen`、`run_board.py` 不要同時開）。
+
+### 4.2 clone
+
+要先在 GitHub 接受邀請，再設定 SSH key 或 GitHub CLI 登入（私有 repo 不能用帳號密碼 clone）。
+
+```bash
+# 方法 A：SSH（設一次之後都不用密碼）
+ssh-keygen -t ed25519                  # 一路 Enter
+cat ~/.ssh/id_ed25519.pub              # 複製整行 → GitHub 頭像 → Settings → SSH and GPG keys → New SSH key
+ssh -T git@github.com                  # 看到 "Hi <帳號>!" 就成功
+git clone git@github.com:oscar920101/AAML-2026-Project.git
+
+# 方法 B：GitHub CLI
+sudo apt install gh && gh auth login   # 選 GitHub.com → HTTPS → 瀏覽器登入
+git clone https://github.com/oscar920101/AAML-2026-Project.git
+
+# 第一次用 git 要設定名字（commit 會顯示）
+git config --global user.name  "你的名字"
+git config --global user.email "GitHub 帳號的 email"
+```
+
+clone 到 Linux / WSL 的家目錄，不要放在 `/mnt/c/...`（很慢，也可能出問題）。
+
+### 4.3 建置與執行
+
+```bash
+cd AAML-2026-Project/Platform
+make prog      # 建 bitstream 並燒錄，約 13–25 分鐘（看電腦），產生 build/out.bit
+make run       # 編軟體、開 UART、上傳程式（約 4 分鐘），出現選單後按 t
+```
+
+`Platform/sw/project.mk` 已經 commit（arena 8,000,000 bytes、改寫後的模型），不用另外設定。
+
+**正常的輸出長這樣（每筆都要 PASS，最後的總時間約 674 ms）：**
+
+```
+========== Running Test Case 0 ==========
+...
+Output[0]: Actual=0.076653, Golden=0.076653 [PASS]
+Output[1]: Actual=0.204408, Golden=0.204408 [PASS]
+[Status] public_test_0: ALL OUTPUTS PASS.
+Cycles: 12942330
+Time (95000000 Hz): 136 ms
+...
+========== Summary ==========
+Total PASS: 5
+Total FAIL: 0
+Total for 5 samples:
+Cycles: 64105941
+Time (95000000 Hz): 674 ms
+```
+
+**看 slack：** `make prog` 跑完後
+
+```bash
+grep -A3 'WNS(ns)' build/reports/post_route_timing_summary.rpt | head -4
+```
+
+第一欄是 WNS（setup），第五欄是 WHS（hold），都要 ≥ 0。
+
+### 4.4 常見問題
+
+| 症狀 | 原因與處理 |
 |---|---|
-| 正確性 | 5 / 5 golden PASS（輸出與 golden 完全一致，bit-exact） |
-| Latency（5 筆總和） | **674 ms**（64,105,941 cycles） |
-| Clock | 95 MHz（5 MHz 的倍數） |
-| WNS | +0.267 ns（從乾淨 clone、未修改的 `build_SoC.tcl` 建出） |
-| 對 baseline | baseline 263.17 G cycles @ 65 MHz ≈ 4,049 s → 約 6,000 倍 |
-| 連續 `make run`（不重新 `make prog`） | A、A、B（換資料）、A 共 4 次都 5/5 PASS |
+| `vivado: command not found` | 先 `source ~/Xilinx/Vivado/2024.1/settings64.sh`（路徑依安裝位置） |
+| `riscv64-unknown-elf-g++: not found` | toolchain 的 `bin` 目錄沒加進 PATH |
+| `make run` 一直等、沒有選單 / 沒有 SYNC | 板子沒接進 WSL（`usbipd attach`）、另一個程式開著 UART、或 WSL 下 DTR reset 沒觸發：關掉重跑一次 |
+| 開 UART 權限不足 | `sudo usermod -aG dialout $USER`，重新登入 |
+| 正在跑的 Vivado build 突然不見 | `make prog` / `make run` 開頭會 `killall vivado`，會殺掉同一台電腦上其他 Vivado build |
+| 結果 FAIL 或當機 | 先確認 bitstream 是用同一份程式碼 `make prog` 建的；再看第 13 節 |
 
-95 MHz 是刻意留的餘裕：設計在 100 MHz 也過（WNS +0.031 ns、643 ms），但每次
-build 的 slack 會飄 ±0.3 ns，負 slack 會讓 BASIC 直接變 0，所以交 95 MHz。
+---
 
-## 2. 環境
-
-- Vivado **2024.1**（和課程 template 相同）、`riscv64-unknown-elf-gcc` 10.1
-  （課程提供的版本，放在 PATH）。
-- Arty A7-100T。WSL 下用 `usbipd attach --wsl --busid <id>` 把板子接進來。
-- 只能有一個程式開著 UART（`make run`、`screen`、`run_board.py` 不要同時開）。
-
-## 3. 建置、執行、驗證
-
-```
-git clone <repo>; cd AAML-2026-Project/Platform
-make prog        # 建 bitstream 並燒錄（約 13 分鐘），會印 WNS
-make run         # 編軟體、JTAG 上傳、開 UART；選單按 t 跑 5 筆 golden
-```
-
-`Platform/sw/project.mk` 已經 commit（arena 8,000,000 bytes、改寫後的模型），
-不用另外設定。其他常用流程（都在 repo 的 `tools/`）：
+## 5. 測試工具與合格標準
 
 | 用途 | 指令 | 時間 |
 |---|---|---|
-| RTL testbench（44 個 case，隨機 AXI stall） | `tools/hw_sim/run.sh`、`STALL=1 tools/hw_sim/run.sh` | ~15 s |
-| Host 模擬（NPU 的 C model 跑 5 筆） | `cd tools/host_sim && make -j16 && ./build/host_sim 5` | ~10 s |
+| RTL testbench（44 個 case，有／沒有隨機 AXI stall 兩種模式） | `tools/hw_sim/run.sh 0` 和 `tools/hw_sim/run.sh 1`（要先 `make sw_build` 一次，Vivado 要在 PATH） | 每種約 5 分鐘 |
+| Host 模擬（NPU 的 C model 在 PC 上跑 5 筆） | `cd tools/host_sim && make -j16 && ./build/host_sim 5` | ~10 s |
 | 改寫模型 vs 原始模型，隨機輸入比對 | `tools/host_sim/compare_models.sh 100` → 要印 IDENTICAL | ~2 min |
-| 只建 bitstream 看 WNS（乾淨 clone） | `tools/hw_build_only.sh` | ~13 min |
+| 只建 bitstream 看 WNS（不燒錄） | `tools/hw_build_only.sh` | ~13–25 min |
 | 板子上跑 5 筆（像助教那樣） | `tools/board/run_eval.sh <name>`；加 `DEFS="-DOP_PROFILE"` 會印每個 op 的 cycles | ~4 min |
 | 燒一次、連跑 4 次 `make run`（A、A、B、A，B 是 5 筆資料倒序） | `tools/board/rerun_test.sh [name]` → 要印 `RERUN_OK` | ~25 min |
-| CPU stress test（乘除法、各種寬度讀寫與 cache 換出、分支/遞迴，和 PC 算的答案比對） | `tools/board/cpu_stress/run.sh [name]` → 要印 `STRESS_MATCH` | ~5 min |
+| CPU stress test（乘除法、各種寬度讀寫與 cache 換出、分支／遞迴，和 PC 算的答案比對） | `tools/board/cpu_stress/run.sh [name]` → 要印 `STRESS_MATCH` | ~5 min |
 
-板子工具預設用 `Platform/build/out.bit`（`make prog` 產生的），要用別的 bitstream 就設
-`BIT=...`；UART 不是 `/dev/ttyUSB1` 就設 `PORT=...`。bitstream 必須是從同一份程式碼建的。
+板子工具預設用 `Platform/build/out.bit`（`make prog` 產生的），要用別的 bitstream 就設 `BIT=...`；
+UART 不是 `/dev/ttyUSB1` 就設 `PORT=...`。bitstream 必須是從同一份程式碼建的。
+log 預設放在 repo 上一層的 `logs/runs/`。
 
-**每一輪合格標準（四項都要過才可以 merge 進 main）：**
+**每一輪的合格標準（四項都要過，而且比 main 快，才可以 merge 進 main）：**
 
 1. 板子上 5/5 PASS。
-2. WNS ≥ 0，用**乾淨 clone** 建（開發中的工作目錄會重生 bd 檔，placement 不同，
-   曾經開發目錄 +0.18 ns、乾淨 clone −0.43 ns）。
+2. WNS ≥ 0，用**乾淨 clone** 建（見第 8 節）。開發中的工作目錄會重生 bd 檔，placement 不同，
+   曾經開發目錄 +0.18 ns、乾淨 clone −0.43 ns。
 3. `PLATFORM_CLOCK_HZ` 是 5 MHz 的倍數。
-4. 只動了允許的檔案：`git diff --stat upstream/main` 檢查。
+4. 只動了允許的檔案（第 9 節）。
 
-**改了 CPU、cache、boot 或時脈的話，另外要跑：**
+**依改動類型的額外檢查：**
 
-- `tools/board/rerun_test.sh`：助教可能燒一次就連跑好幾次（例如先 public 再 hidden test）。
-  舊版 main 就有「第二次 `make run` 當機」的 bug（D-cache 留著上一個程式的髒資料），
-  平常每次重燒錄是測不出來的。
-- `tools/board/cpu_stress/run.sh`：CPU 改壞了某種指令組合時，BERT 可能剛好沒用到，
-  golden 照樣 PASS，換了 hidden test 或改了程式才出錯。
+| 改了什麼 | 還要跑 |
+|---|---|
+| NPU 的 RTL | `tools/hw_sim/run.sh 0` 和 `run.sh 1` 兩種模式全 PASS；新行為要在 `tools/hw_sim/gen_tests.cc` 加 case；同步改 C model `tools/host_sim/npu_model.cc` |
+| kernel、op 的算法、模型改寫 | `tools/host_sim/compare_models.sh 100` 印 IDENTICAL |
+| CPU、cache、boot、時脈 | `tools/board/rerun_test.sh`（`RERUN_OK`）和 `tools/board/cpu_stress/run.sh`（`STRESS_MATCH`） |
 
-只改 NPU 或軟體 kernel 的話，golden + `tools/hw_sim`（改 RTL 時）+ `compare_models.sh`
-（改模型或 op 語意時）就夠了。
+為什麼要後兩個：助教可能燒一次就連跑好幾次（先 public 再 hidden test），舊版 main 就有
+「第二次 `make run` 當機」的 bug，平常每次重燒錄測不出來；CPU 改壞了某種指令組合時，
+BERT 可能剛好沒用到，golden 照樣 PASS，換了 hidden test 才出錯。
 
-## 4. 能改／不能改（完整表格在 CLAUDE.md）
+---
 
-- 可以：`NPU.v`、`npu_*.v`、CPU 微架構（不能動 `mcycle`）、`Platform/sw/project/*`、
-  `Platform/sw/tflm_patches/**`、`project.mk`、`linker.ld`、`platform_config.h` 的時脈、
-  `tools/`、`docs/`。
-- 不能：`build_SoC.tcl`、`.xdc`、AXI 介面與 memory map、`tflite-micro/` 底下任何檔案、
-  另開 NPU clock domain、改評分流程（`make prog`、`make run`、選單 `t`、golden 檢查）。
-- block design 只能多加非 AXI 的 coherence port（已經有了）。
-- 輸出要對**任何輸入**都 bit-exact，不能只對 5 筆 sample。hidden test 長度 125，mask 是
-  前段連續 1、後面全 0。
+## 6. 怎麼看效能（profile）與時序（WNS）
 
-## 5. 檔案地圖
+### 6.1 每個 op 花多少時間
+
+```bash
+DEFS="-DOP_PROFILE -DMODEL_SAMPLE_LIMIT=2" UNTIL="npu_ewise calls" tools/board/run_eval.sh prof
+```
+
+（`MODEL_SAMPLE_LIMIT=2` 只跑 2 筆，比較快。印出的是最後一筆的 profile。）輸出範例（666 ms 版）：
+
+```
+[PROF] op calls cycles permille npu cache
+[PROF] ADD 17 664971 50 536939 11385
+[PROF] AAML_LAYER_NORM 17 3345216 253 2556226 144131
+[PROF] FULLY_CONNECTED 38 7826045 592 7667772 21830
+...
+[PROF] TOTAL - 13209877
+[PROF] npu_busy - 11888756
+```
+
+| 欄位 | 意思 |
+|---|---|
+| calls | 這個 op 一筆推論中跑幾次 |
+| cycles | 總共花的 cycles |
+| permille | 佔全部的千分比（592 = 59.2%） |
+| npu | 其中 NPU 在算的 cycles |
+| cache | 其中 cache 維護（clean）花的 cycles |
+
+`cycles` 遠大於 `npu` 的 op，代表時間花在 CPU 上，是優化目標。
+
+### 6.2 時序
+
+- 報告：`Platform/build/reports/post_route_timing_summary.rpt`（`make prog` 或 `tools/hw_build_only.sh` 產生）。
+- WNS 變差時，先看報告裡失敗的路徑在哪個模組（CPU 還是 NPU）再決定怎麼改。
+  CPU 的路徑餘裕很小，NPU 變大就可能讓 CPU 的路徑不過（例如 D-cache → WB 的 load 路徑、EX 的 redirect）。
+- 同一份程式碼每次 build 的 slack 會差約 ±0.3 ns，slack 很小時多 build 幾次確認。
+
+---
+
+## 7. Git 協作流程（新手版）
+
+**原則：main 永遠是可以交的版本。** 自己的修改都在自己的 branch 上做，驗證完才進 main。
+
+### 7.1 每天開始前：拿最新的 main
+
+```bash
+git checkout main
+git pull                     # 把別人 push 的修改拿下來
+```
+
+### 7.2 開自己的 branch 做事
+
+```bash
+git checkout -b exp/你的名字-主題        # 例如 exp/paul-ln-fusion
+# ……改程式……
+git status                               # 看改了哪些檔案
+git add 檔案1 檔案2                       # 一個一個指定，不要用 git add -A 或 git add .
+git commit -m "做了什麼，結果（ms、時脈、slack）"
+git push -u origin exp/你的名字-主題      # 推到 GitHub 自己的 branch（備份、給別人看）
+```
+
+**不要 commit 的東西：**
+- `Platform/hw/srcs/sources_1/bd/` 底下的 `.bd`、`.xci`：Vivado 建置時會自動改寫，不是你改的。
+  commit 前用 `git checkout -- Platform/hw/srcs/sources_1/bd` 還原。
+- `Platform/build/` 底下的東西、bitstream、log（已在 `.gitignore`）。
+
+### 7.3 驗證通過、要進 main 的時候（只由負責 merge 的人做）
+
+```bash
+git checkout exp/你的名字-主題
+git fetch origin
+git merge origin/main          # 先把最新的 main 合進來；有衝突就解決
+# ……重新驗證四項標準（別人的修改可能影響你的結果）……
+git checkout main
+git pull
+git merge --ff-only exp/你的名字-主題
+git push origin main
+```
+
+### 7.4 禁止事項
+
+- **`git push --force`（force push）**：會用你電腦上的版本硬蓋掉 GitHub 上的，別人 push 的修改會消失。
+  push 被拒絕時，先 `git pull` 再 push。
+- 直接在 main 上改還沒驗證的東西。
+- 12/24 10:00 之後 commit 到 main。
+
+---
+
+## 8. 做一輪優化的完整步驟
+
+以「把 residual ADD 和 LayerNorm 融合」為例：
+
+1. **先查紀錄**：在 `NOTES.md` 搜尋相關關鍵字，看有沒有人試過、為什麼失敗。
+2. **開 branch**：`git checkout main && git pull && git checkout -b exp/xxx-add-ln`。
+3. **先在 PC 上驗證正確性**（快）：改軟體或 C model，跑 `tools/host_sim`（5 筆）和
+   `compare_models.sh 100`（隨機輸入），要 IDENTICAL。改 RTL 的話跑 `tools/hw_sim/run.sh 0` 和 `run.sh 1`。
+4. **上板量時間**：有改硬體就先 `make prog`，然後 `tools/board/run_eval.sh <name>`，看 5/5 PASS 和 `Time (...): N ms`。
+   比 674 ms 慢就放棄（也要記錄在 NOTES.md）。
+5. **乾淨 clone 驗證 timing**（有改硬體才需要）：先 commit，再
+   ```bash
+   git clone -b exp/xxx-add-ln ~/路徑/AAML-2026-Project ~/clean_check
+   cd ~/clean_check && tools/hw_build_only.sh
+   grep -A3 'WNS(ns)' Platform/build/reports/post_route_timing_summary.rpt | head -4
+   ```
+   WNS、WHS 都要 ≥ 0。用這個 `Platform/build/out.bit` 再跑一次 `run_eval.sh`（設 `BIT=...`）。
+6. **依改動類型的額外檢查**（第 5 節）。
+7. **記錄**：在 `NOTES.md` 加一列（做了什麼、cycles、ms、時脈、WNS、結果），成功或失敗都要寫。
+8. **進 main**：照第 7.3 節。commit 訊息寫清楚改了什麼、ms、時脈、slack。
+
+---
+
+## 9. 能改／不能改
+
+完整表格在 `CLAUDE.md`，摘要：
+
+- **可以**：`NPU.v`、`npu_*.v`、CPU 微架構（不能動 `mcycle` 等效能計數器）、`Platform/sw/project/*`、
+  `Platform/sw/tflm_patches/**`、`project.mk`、`linker.ld`、`platform_config.h` 的時脈（5 MHz 的倍數）、
+  `tools/`、`docs/`、`README.md`、`NOTES.md`。
+- **不能**：`build_SoC.tcl`、`.xdc`、AXI 介面與 memory map、`tflite-micro/` 底下任何檔案
+  （要改就複製到 `tflm_patches/`）、另開 NPU clock domain、改評分流程（`make prog`、`make run`、選單 `t`、golden 檢查）。
+- block design 只能多加非 AXI 的 coherence port（已經有了，不用再動）。
+- 輸出要對**任何輸入**都 bit-exact，不能只對 5 筆 sample 調。hidden test 長度 125，mask 是前段連續 1、後面全 0。
+- 助教允許：依輸入或量化參數動態跳過、op 融合、Prepare 階段預先計算（要寫在 README）、離線改寫模型、
+  最後一層只算 [CLS] 列。
+
+---
+
+## 10. 檔案地圖
 
 | 路徑 | 內容 |
 |---|---|
-| `Platform/hw/srcs/NPU.v` | NPU 頂層：32 個設定暫存器、CUSTOM-0 指令、三個引擎的仲裁 |
-| `Platform/hw/srcs/npu_gemm.v`、`npu_ram.v` | GEMM 引擎（200 DSP，FC 一個 DSP 算兩個 channel） |
-| `Platform/hw/srcs/npu_ewise.v`、`npu_requant.v` | Elementwise 引擎（ADD/SUB/MUL/SQD、LUT、每列加總），每 cycle 4 個元素 |
-| `Platform/hw/srcs/npu_rowop.v` | ROWOP 引擎（softmax、MEAN 的列運算） |
-| `Platform/hw/srcs/npu_axi_rd.v`、`npu_axi_wr.v` | NPU 直接讀寫 DDR |
-| `Platform/hw/srcs/sources_1/imports/dcache_pro.v` 等 | CPU（為了時序與 coherence 改過的部分，README 逐檔列出） |
-| `Platform/sw/project/npu.{h,cc}`、`npu_tflm.{h,cc}` | NPU driver、給 kernel 用的介面 |
-| `Platform/sw/tflm_patches/` | 改過的 TFLM kernel（`batch_matmul.h`、`fully_connected.h` 等，呼叫 NPU） |
+| `Platform/hw/srcs/NPU.v` | NPU 頂層：設定暫存器、CUSTOM-0 指令解碼、三個引擎的切換、coherence 線 |
+| `Platform/hw/srcs/npu_gemm.v`、`npu_ram.v` | GEMM 引擎（200 DSP，FC 一個 DSP 算兩個 channel）、BRAM 與 DSP 包裝 |
+| `Platform/hw/srcs/npu_ewise.v`、`npu_requant.v` | EWISE 引擎（查表、每列加總、4 lanes）、requantize |
+| `Platform/hw/srcs/npu_rowop.v` | ROWOP 引擎（softmax、列總和） |
+| `Platform/hw/srcs/npu_axi_rd.v`、`npu_axi_wr.v` | NPU 讀寫 DDR（AXI burst、寫入合併、發 coherence 請求） |
+| `Platform/hw/srcs/sources_1/imports/` | CPU（`dcache_pro.v`、`Backend_top.v`、`Exec.v` 等；改了什麼見 README） |
+| `Platform/sw/project/npu.h` | **NPU 的規格**：暫存器、每個 op 的精確算法 |
+| `Platform/sw/project/npu.cc`、`npu_tflm.cc` | NPU driver、cache 維護、給 kernel 用的介面（`npu_gemm`、`npu_binary_int8` 等） |
 | `Platform/sw/project/layer_norm.cc`、`uniform_attn.cc`、`attn_pre.cc`、`head_bmm.cc` | 自訂 fused op |
+| `Platform/sw/project/fast_softmax.cc`、`fast_reduce.cc` | SOFTMAX、MEAN 的快速版本 |
+| `Platform/sw/project/op_params.cc` | 從 TFLM 原本的函式算出被融合掉的 op 的參數 |
+| `Platform/sw/project/tflm_ops.cc` | 註冊自訂 op |
+| `Platform/sw/project/op_profiler.cc` | `-DOP_PROFILE` 的每個 op 計時 |
+| `Platform/sw/tflm_patches/` | 改過的 TFLM 檔案（`fully_connected.h`、`batch_matmul.h` 等），build 時蓋過原版 |
+| `Platform/sw/runtime/linker.ld` | 記憶體配置（熱點程式放一起、arena 固定位址） |
+| `Platform/sw/project.mk` | 編譯設定（arena 大小、模型檔） |
+| `Platform/sw/app/platform_config.h` | `PLATFORM_CLOCK_HZ`（時脈） |
 | `Platform/sw/models/bert_medium_int8_fold.tflite` | 改寫後的模型（`tools/model_rewrite/run.sh` 產生） |
-| `tools/hw_sim/`、`tools/host_sim/`、`tools/model_rewrite/` | RTL testbench、host 模擬、模型改寫 |
-| `tools/board/` | 板子工具：`run_eval.sh`（5 筆評測）、`rerun_test.sh`（連跑 4 次）、`cpu_stress/`（CPU 壓力測試）、`run_board.py`（底層：燒錄、上傳、按鍵） |
+| `tools/model_rewrite/` | 模型改寫工具（每個 pass 一個檔案，見其中的 README） |
+| `tools/host_sim/` | 在 PC 上跑整個推論（NPU 用 C model 模擬） |
+| `tools/hw_sim/` | NPU 的 RTL testbench |
+| `tools/board/` | 板子工具：`run_eval.sh`、`rerun_test.sh`、`cpu_stress/`、`run_board.py`（底層：燒錄、上傳、按鍵） |
 
-## 6. 簡報素材
+---
 
-簡報 2026/12/24 10:10，每組最多 5 分鐘，**每個人講自己負責的部分**。規定內容：
-分工表、加速了哪些 op、軟體 profiling 策略與硬體架構、NPU 與 kernel 的優化、
+## 11. 簡報素材
+
+**時間與規定：** 2026/12/24 10:10，每組最多 5 分鐘，**每個人講自己負責的部分**。
+規定內容：分工表、加速了哪些項目、軟體 profiling 策略與硬體架構、NPU 與 kernel 的優化、
 評估（accuracy、latency、HW utilization）。
 
-**加速的項目：** FULLY_CONNECTED、BATCH_MATMUL（GEMM 引擎）；ADD、SUB、MUL、
-SQUARED_DIFFERENCE、GATHER 複製（EWISE 引擎）；SOFTMAX、MEAN（ROWOP 引擎）；
-LayerNorm 整個融合成一個 op；attention 前處理鏈融合；6/8 層 attention 偵測為
-uniform 後直接省掉 Q/K 投影與 softmax；最後一層只算 [CLS] 列。
+**建議大綱（3 人、約 5 張投影片，依實際分工調整）：**
 
-**Latency 演進（每筆 inference 的 cycles，`public_test_0`）：** 完整表格在
-NPU_DESIGN.md 開頭。重點：
+| 投影片 | 內容 | 數據來源 |
+|---|---|---|
+| 1. 分工與成果 | 分工表；5/5 PASS、674 ms（baseline 約 4,049 s）、95 MHz、WNS +0.267 ns | 第 0 節 |
+| 2. Profiling 與系統架構 | 怎麼找瓶頸（`OP_PROFILE` 每個 op 的 cycles）；第 2 節的架構圖 | 第 2、6 節 |
+| 3. NPU 硬體 | GEMM（一個 DSP 算兩個 channel）、EWISE（查表）、ROWOP（softmax）、硬體 cache coherence、CPU 時序修正到 95 MHz | 第 2 節、README |
+| 4. 軟體與模型優化 | 模型改寫 358 → 96 個 op、uniform attention、LayerNorm 融合、只算 [CLS] 列、Prepare 預先算表 | 第 3 節 |
+| 5. 評估 | 正確性、latency 演進表、資源用量表、目前的 profile | 本節以下的表格 |
+
+**加速的項目：** FULLY_CONNECTED、BATCH_MATMUL（GEMM 引擎）；ADD、SUB、MUL、SQUARED_DIFFERENCE、
+GATHER 複製（EWISE 引擎）；SOFTMAX、MEAN（ROWOP 引擎）；LayerNorm 整個融合成一個 op；attention
+前處理融合；6/8 層 attention 偵測為 uniform 後省掉 Q/K 投影與 softmax；最後一層只算 [CLS] 列。
+
+**Latency 演進（每筆 inference 的 cycles，`public_test_0`；完整表格在 NPU_DESIGN.md 開頭）：**
 
 | 版本 | Cycles / inference |
 |---|---|
@@ -170,6 +513,7 @@ NPU_DESIGN.md 開頭。重點：
 | + 融合 LayerNorm、時脈 70 → 100 MHz 的 CPU 時序修正 | 19.4 M |
 | + 一個 DSP 算兩個 FC channel | 13.4 M |
 | + EWISE 每列加總（LayerNorm） | 12.9 M |
+| 交件版：95 MHz（為了時序餘裕） | 12.9 M（5 筆 674 ms） |
 
 **HW utilization（95 MHz 版本，post-route）：**
 
@@ -184,39 +528,52 @@ NPU_DESIGN.md 開頭。重點：
 
 **Profile（666 ms 版本、sample 1，13.2 M cycles；之後 row sums 讓 LayerNorm 再少一些）：**
 
-| Op | Cycles | 說明 |
-|---|---|---|
-| FULLY_CONNECTED | 7.83 M | 主要卡在讀 W、X（約 3.9 B/cycle） |
-| AAML_LAYER_NORM（17 次） | 3.35 M | 每次 197 K，寫回 DDR 為主（約 2.5 B/cycle） |
-| ADD（residual） | 0.66 M | |
-| AAML_HEAD_BMM | 0.45 M | |
-| SOFTMAX | 0.30 M | |
-| AAML_UNIFORM_ATTN | 0.21 M | |
-| AAML_ATTN_PRE | 0.20 M | |
+| Op | Cycles | 佔比 | 說明 |
+|---|---|---|---|
+| FULLY_CONNECTED（38 次） | 7.83 M | 59% | 主要卡在讀 W、X 的頻寬（約 3.9 B/cycle） |
+| AAML_LAYER_NORM（17 次） | 3.35 M | 25% | 每次約 197 K，以寫回 DDR 為主（約 2.5 B/cycle） |
+| ADD（residual，17 次） | 0.66 M | 5% | |
+| AAML_HEAD_BMM | 0.45 M | 3% | |
+| SOFTMAX | 0.30 M | 2% | |
+| AAML_UNIFORM_ATTN | 0.21 M | 2% | |
+| AAML_ATTN_PRE | 0.20 M | 1% | |
 
-**Accuracy：** 5 筆 golden 全部和參考輸出一模一樣。改寫後的模型和原始模型在 100–200 筆
-隨機輸入上 byte-identical（`compare_models.sh`），hidden test 的容許誤差是 0.01%。
+NPU 忙碌的時間佔 90%（11.9 M / 13.2 M），CPU 只剩少量工作。
 
-## 7. 還可以做的優化（由我估計，未驗證）
+**Accuracy：** 5 筆 golden 全部和參考輸出一模一樣（bit-exact，不只是在 0.01% 內）。
+改寫後的模型和原始模型在 100–200 筆隨機輸入上逐 byte 相同（`compare_models.sh`）。
 
-| 想法 | 預估 | 風險 |
-|---|---|---|
-| Residual ADD 和下一個 LayerNorm 融合，順便在 ADD 時算出 Σx | 約 2% | 低；EWISE row sums 已經有了 |
-| FFN 融合（FC → GELU/requant → FC 不寫回中間結果） | 數 % | 中；GEMM 引擎要能接 EWISE 的輸出 |
-| LayerNorm 的寫回：減少 pass 數或把 MUL/SUB/ADD 串成一個 pass | 最多約 10% | 中；要先確認所有 int8 運算順序不變 |
-| 回到 100 MHz | 約 5% | 高；slack 只有 +0.03 ns，要多次乾淨 clone build 確認 |
+---
 
-做任何優化都照第 3 節的四項標準，開 `exp/<name>` branch，失敗也記在 NOTES.md。
+## 12. 還可以做的優化
 
-## 8. 踩過的坑
+由我估計，**都還沒驗證**。開始前先在 NOTES.md 搜尋，看有沒有相關紀錄。
 
-- **CPU 改動先看乾淨 clone 的 WNS**，開發目錄的數字不準（見第 3 節）。
-- **D-cache 的 valid/dirty 沒有 reset**（課程原碼）：第二次 `make run` 會把上一個程式的
-  髒資料寫回蓋掉新映像。已經用開機後清除一次（`dcache_pro.v` 的 `INIT` 狀態）修好，
-  不要拿掉。
-- WSL 下開 UART 有時候沒有觸發 DTR reset（看不到 `SYNC`），是主機端的問題，重開一次即可。
-- 程式碼擺放會影響 I-cache，無關的修改可能讓總時間變動 ±1%；比較版本時看 sample 1–4。
-- 新的 kernel 會讀寫 NPU 用到的 buffer 時，注意 cache coherence（NPU_DESIGN.md 第 4 節）。
-- 改了 RTL 就在 `tools/hw_sim/gen_tests.cc` 加 case；改了 op 語意就同步改
-  `tools/host_sim/npu_model.cc`。
-- 截止時間 2026/12/24 10:00 之後**不要再 commit 到 main**（以 main 最後一個 commit 時間為準）。
+| 想法 | 預估 | 難度／風險 | 從哪裡下手 |
+|---|---|---|---|
+| Residual ADD 和下一個 LayerNorm 融合：ADD 時順便算出每列總和 Σx，LayerNorm 就少一次讀整個 tensor 的 ROWSUM | 約 2% | 低：EWISE 每列加總功能已經有了（`NPU_EW_ROW_SUMS`，寫 Y 時欄數要 ≥ 5） | `layer_norm.cc`、`tools/model_rewrite/pass_layernorm.cc`（讓 LayerNorm 吃 ADD 的兩個輸入） |
+| LayerNorm 的 6 次 EWISE pass 合併或減少寫回 | 最多約 10% | 中：每一步的 int8 運算和捨入順序都要和 TFLM 一樣 | `layer_norm.cc`、`npu_ewise.v` |
+| FFN（FC 512→2048 → FC 2048→512）中間結果不寫回 DDR | 數 %（中間 125×2048 bytes 寫出再讀回） | 高：GEMM 引擎要大改 | `npu_gemm.v`、`npu.cc` |
+| 回到 100 MHz | 約 5% | 高：上次 slack 只有 +0.031 ns，要多次乾淨 clone build 都有明顯餘裕 | `platform_config.h`，可能要再修 CPU 時序 |
+| CPU 在 NPU 運算時同時做別的事（非同步） | 不確定 | 高：牽涉 coherence 的時機（目前 coherence 只在 CPU 等待時進行） | `NPU.v`、`npu.cc` |
+
+FC 已經接近讀資料的頻寬上限（AXI 寬度不能改），再快主要只能靠提高時脈或少讀資料。
+
+做任何優化都照第 8 節的步驟，失敗也要記在 NOTES.md。
+
+---
+
+## 13. 踩過的坑與常見問題
+
+- **WNS 一定要看乾淨 clone 建的**，開發目錄的數字不準（第 5 節）。
+- **D-cache 的 valid/dirty 原本沒有 reset**（課程原碼）：第二次 `make run` 會把上一個程式的髒資料
+  寫回蓋掉新程式。已經用開機時清除一次（`dcache_pro.v` 的 `INIT` 狀態）修好，**不要拿掉**。
+- **不要 commit Vivado 改寫的 bd/.xci 檔**（第 7.2 節）。
+- WSL 下開 UART 有時不會觸發 reset（看不到 `SYNC`），是電腦端的問題，重跑一次即可。
+- **程式碼擺放會影響 I-cache**：無關的修改可能讓總時間變動 ±1%。比較兩個版本時看 sample 1–4；
+  新增每個 node 都會跑的 kernel 時，把它加進 `linker.ld` 的熱點清單。
+- 新的 kernel 會讀寫 NPU 用到的 buffer 時，注意 cache coherence（第 3 節、NPU_DESIGN.md 第 4 節）。
+- 改了 RTL 就在 `tools/hw_sim/gen_tests.cc` 加 case；改了 op 語意就同步改 `tools/host_sim/npu_model.cc`。
+- `make prog` / `make run` 會 `killall vivado`，會殺掉同一台電腦上正在跑的其他 Vivado build。
+- DSP 已經用到 240/240，加新的乘法器要從現有的挪。
+- **截止時間 2026/12/24 10:00 之後不要再 commit 到 main**（以 main 最後一個 commit 的時間為準）。

@@ -1,6 +1,7 @@
 #!/bin/bash
 # Build test vectors and run the NPU RTL testbench with Vivado xsim.
-#   tools/hw_sim/run.sh [STALL=0|1]
+#   tools/hw_sim/run.sh [0|1]     argument = STALL: 1 (default) adds random
+#                                 AXI stalls, 0 runs without them
 # Needs Vivado on PATH (source <Vivado>/settings64.sh) and the TFLM tree
 # (Platform/build/sw/src, created by "make sw_build") for the gemmlowp headers.
 set -e

@@ -466,7 +466,7 @@ built during Invoke, and that number should be 0.
 
 | Flow | Command | Time |
 |---|---|---|
-| RTL testbench (44 cases, random AXI stalls) | `tools/hw_sim/run.sh [STALL=1]` — needs Vivado on PATH and a prior `make sw_build` (for gemmlowp headers) | ~15 s |
+| RTL testbench (44 cases, without / with random AXI stalls) | `tools/hw_sim/run.sh 0`, `tools/hw_sim/run.sh 1` (the argument is the STALL value, default 1) — needs Vivado on PATH and a prior `make sw_build` (for gemmlowp headers) | ~5 min each |
 | Host simulation (C model of the NPU, 5 samples) | `cd tools/host_sim && make -j16 && ./build/host_sim 5` | ~10 s |
 | Rewritten model vs stock model on random inputs (+ 5 golden) | `tools/host_sim/compare_models.sh [N]` → prints IDENTICAL / DIFFERENT | ~2 min |
 | Regenerate the rewritten model | `tools/model_rewrite/run.sh` (see `tools/model_rewrite/README.md`) | ~10 s |

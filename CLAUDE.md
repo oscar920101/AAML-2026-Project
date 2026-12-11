@@ -69,7 +69,8 @@ The output must be bit-exact for **any** input, not just the 5 samples.
 
 Extra checks, depending on what changed:
 
-- RTL: `tools/hw_sim/run.sh` and `STALL=1 tools/hw_sim/run.sh` all PASS; add a
+- RTL: `tools/hw_sim/run.sh 0` and `tools/hw_sim/run.sh 1` (without / with
+  random AXI stalls) all PASS; add a
   case to `tools/hw_sim/gen_tests.cc` for new behavior.
 - Op semantics, kernels or the model rewrite: `tools/host_sim/compare_models.sh 100`
   prints IDENTICAL; update the C model `tools/host_sim/npu_model.cc` with
