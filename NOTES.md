@@ -47,6 +47,7 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
 | 35 | 2026-12-12 | exp/ln-fuse (local only) | EWISE fused LayerNorm mode (flags[8]): one launch computes x = ADD(a, b) (written, and kept on chip), m by a binary search over MEAN's step table, and the SQD row sums through the same lanes with a second requant set; each row writes {m, SQD row sum}. LayerNorm's x row sums, CPU MEAN tail and SQD pass are gone. | 57,355,621 (603 ms) | 95 MHz | +0.245 ns fresh clone (WHS +0.017 ns) | 5/5 PASS, −2.3% vs round 34 (618 ms), −8.2% vs main. hw_sim 64/64 (STALL 0 and 1), host sim identical on 100 inputs (fused, and with `-DNPU_DISABLE_LN_FUSE`). Not pushed (local experiment). |
 | 36 | 2026-12-12 | exp/ln-fuse2 (local only) | Fused LayerNorm mode: the SQD row r − 1 is issued quad by quad interleaved with ADD row r (two element counters, two row accumulators, alternating priority), so the writes of x are spread instead of bursting. | 56,646,415 (596 ms) | 95 MHz | +0.093 ns fresh clone (WHS +0.010 ns) | 5/5 PASS, −1.2% vs round 35 (603 ms), −9.3% vs main. hw_sim 64/64 (STALL 0 and 1). Software unchanged. Small slack (worst paths: D-cache `idx_cpu_w1` → `dcache_data_vld_o`, NPU read data fanout; not changed logic). Not pushed (local experiment). |
 | 37 | 2026-12-12 | exp/brow-reuse (local only) | EWISE B row table: a row whose table entry equals the previous row's is not loaded again; it reads the buffer slot of that load (a 4-entry FIFO gives each row its load). Helps LayerNorm `x · rg` (rows of one r are often adjacent) and GATHER. | 56,166,338 (591 ms) | 95 MHz | +0.064 ns fresh clone (WHS +0.006 ns) | 5/5 PASS, −0.8% vs round 36 (596 ms), −10.0% vs main. hw_sim 69/69 (STALL 0 and 1). Software unchanged. Small slack (worst: CPU EX_MEM → EX compare, GEMM xv fanout; not changed logic). Not pushed (local experiment). |
+| 38 | 2026-12-12 | exp/ln-chain (local only) | EWISE chain mode (flags[9]): LayerNorm `xs = x · rg` and `y = xs + t` in one launch; xs stays in the on-chip x buffer, the t rows come through the row table (2R entries: rg rows, then t rows) on tag T into a 4-slot C buffer, and the ADD uses LA2/LB2 and the second requant set. | 54,188,560 (570 ms) | 95 MHz | **−0.008 ns** fresh clone (WHS +0.009 ns) | 5/5 PASS, −3.5% vs round 37 (591 ms), −13.2% vs main. hw_sim 79/79 (STALL 0 and 1); host sim identical on 100 inputs. **Fails timing** by 8 ps on one CPU D-cache path (`idx_alt` → `dcache_data_vld_o`, logic not changed; LUT 52,389 = 82.6%). Not usable as a submission yet. Not pushed. |
 
 ## Notes
 
@@ -903,6 +904,50 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
   - **Board.** 5/5 PASS, 56,166,338 cycles (11,190,964 / 11,118,047 /
     11,213,894 / 11,279,973 / 11,363,460), **591 ms**: −96 K per sample
     (less than the 0.2 M estimate: these passes are also bound by writes).
+- Round 38 (EWISE chain mode, exp/ln-chain, local only).
+  - **Why.** Round-37 profile, LayerNorm R = 125 per call: xs 33.4 K, y
+    37.2 K cycles. Both passes are bound by memory: xs writes 64 KB that y
+    reads back. Estimate about 28 K per call, about 0.42 M per sample.
+  - **RTL (`npu_ewise.v`).** Flag 9:
+    - The first step runs on the add stream (`cs_row`) and writes only to
+      the x buffer.
+    - The second step runs on the second stream (`sq_row`). It starts once
+      `xr_cnt > sq_row` (the xs row is in the buffer) and the C row is
+      loaded.
+    - Lane changes: `s2_b` comes from the C buffer, s7 uses the sum in
+      phase 2, and s5 uses products only in phase 1.
+    - Y segment addresses come from `sq_rowaddr`.
+    - The table request is 8M bytes; entries M and above go to `ctab_ram`.
+    - Per row the request generator now issues A, B (reused if equal), then
+      C on tag T.
+    - The C buffer has 4 slots of 512 words (2 BRAM36).
+    - The LUT is 4096 B.
+  - **Software.** `NpuEwise` has `chain`, `c`, `c_len` and `c_const`.
+    `layer_norm.cc` Prepare builds the 1024-entry LUT (the LUTs of `kMulXs`
+    and `kAddY`) when row sharing is on. `row_t` now follows `row_rg` in
+    scratch, so the two form one table. `-DNPU_DISABLE_LN_CHAIN` turns the
+    chain mode off.
+  - **Checks.**
+    - hw_sim: 10 new chain cases (all three first-step modes, A broadcast
+      and stride 0, odd sizes and alignment, 1, 256 (two cases) rows, 2048
+      and 1 columns). The TB memory is now 8 MB (the 4 MB image was full),
+      and the coherence line index was widened to match. 79/79 with STALL 0
+      and 1.
+    - `compare_models.sh 100`: IDENTICAL, golden 5/5. The chain path was
+      checked to run (temporary counter, removed).
+  - **Build (fresh clone of ffd42db).** WNS −0.008 ns (1 endpoint), WHS
+    +0.009 ns; LUT 52,389 (82.6%), BRAM 111.5
+    (`test-plan-before-code/bits/chain95.bit`). Failing path: CPU D-cache
+    `idx_alt_reg` → `dcache_data_vld_o_reg` (13 levels, 71% route). This is
+    the same D-cache path that was worst in round 36.
+  - **Board (measurement only, the bitstream misses timing).** 5/5 PASS,
+    54,188,560 cycles (10,795,143 / 10,724,320 / 10,804,343 / 10,881,378 /
+    10,983,376), **570 ms**: −0.40 M per sample, as estimated.
+  - **Open.** To be usable it needs WNS ≥ 0 from a fresh clone. Options:
+    1. Trim NPU area (e.g. drop the separate `ctab_ram`).
+    2. Shorten the D-cache `dcache_data_vld_o` path (CPU microarchitecture,
+       allowed).
+    3. Accept that it is 8 ps short and keep round 37.
 - Findings 2026-12-09 night (not implemented):
   - **Padding skip is not exact for this model.** SUB(1, mask) has scale
     39.2 / zp 127, so mask 0 and mask 1 quantize to the same value (127). The
