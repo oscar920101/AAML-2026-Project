@@ -58,7 +58,7 @@ void run_gemm() {
 
 // The engine's LA/LB copies: loaded from the LUT address unless KEEP_LUT is
 // set, in which case the previous op's tables are used.
-int32_t g_ew_lut[512];
+int32_t g_ew_lut[1280];
 
 void run_ewise() {
   const int8_t* a = (const int8_t*)regs[NPU_R_X_ADDR];
@@ -68,7 +68,9 @@ void run_ewise() {
   int8_t* y = (int8_t*)regs[NPU_R_Y_ADDR];
   const uint32_t ys = (uint32_t)regs[NPU_R_Y_STRIDE];
   const uint32_t flags = (uint32_t)regs[NPU_R_FLAGS];
-  if (!(flags & NPU_EW_KEEP_LUT)) memcpy(g_ew_lut, (const int32_t*)regs[NPU_R_B_ADDR], sizeof(g_ew_lut));
+  const bool lnf = flags & NPU_EW_LN_FUSE;
+  if (!(flags & NPU_EW_KEEP_LUT))
+    memcpy(g_ew_lut, (const int32_t*)regs[NPU_R_B_ADDR], (lnf ? 1280 : 512) * sizeof(int32_t));
   const int32_t* lut = g_ew_lut;
   const int rows = R32(NPU_R_M), cols = R32(NPU_R_N);
   const int32_t mult = R32(NPU_R_MULT), shift = R32(NPU_R_SHIFT);
@@ -77,11 +79,12 @@ void run_ewise() {
   const uint32_t mode = flags & (3u << 2);
   const uintptr_t* b_rows =
       (flags & NPU_EW_B_ROWS) ? (const uintptr_t*)regs[NPU_R_K] : nullptr;
-  int32_t* sums = (flags & NPU_EW_ROW_SUMS) ? (int32_t*)regs[NPU_R_X_OFF] : nullptr;
+  int32_t* sums = (flags & (NPU_EW_ROW_SUMS | NPU_EW_LN_FUSE)) ? (int32_t*)regs[NPU_R_X_OFF] : nullptr;
   const bool no_y = flags & NPU_EW_NO_Y;
   if (rows < 1 || rows > NPU_EW_MAX_ROWS || cols < 1 || cols > NPU_EW_MAX_COLS ||
       (b_rows && rows > NPU_EW_MAX_TABLE_ROWS) ||
-      (sums && !no_y && cols < NPU_EW_MIN_COLS_SUMS_AND_Y)) {
+      (sums && !no_y && cols < NPU_EW_MIN_COLS_SUMS_AND_Y) ||
+      (lnf && (mode != NPU_EW_MODE_ADD || b_rows || no_y || (flags & NPU_EW_ROW_SUMS)))) {
     fprintf(stderr, "NPU model: unsupported EWISE rows=%d cols=%d flags=%u\n", rows, cols, flags);
     abort();
   }
@@ -112,7 +115,25 @@ void run_ewise() {
       if (!no_y) y[(size_t)r * ys + c] = (int8_t)o;
       row_sum += o;
     }
-    if (sums) sums[r] = row_sum;
+    if (lnf) {  // m from the thresholds, then the SQD row sum (npu_ewise.v)
+      const int32_t* T = lut + 1024;
+      int cnt = 0;
+      for (int k = 0; k < 255; ++k) cnt += T[k] <= row_sum;
+      const uint8_t m = (uint8_t)(cnt - 128);
+      const int32_t mult2 = R32(NPU_R_MULT2), shift2 = R32(NPU_R_SHIFT2), zp2 = R32(NPU_R_ZP2);
+      const int32_t lo2 = R32(NPU_R_ACT_MIN2), hi2 = R32(NPU_R_ACT_MAX2);
+      int32_t sq = 0;
+      for (int c = 0; c < cols; ++c) {
+        const int32_t d = s18((int32_t)((uint32_t)lut[512 + (uint8_t)y[(size_t)r * ys + c]] +
+                                        (uint32_t)lut[768 + m]));
+        int32_t o = npu_mbqm((int32_t)((uint32_t)d * (uint32_t)d), mult2, shift2) + zp2;
+        o = o < lo2 ? lo2 : (o > hi2 ? hi2 : o);
+        sq += o;
+      }
+      sums[r] = (int32_t)(((uint32_t)m << 24) | ((uint32_t)sq & 0xFFFFFFu));
+    } else if (sums) {
+      sums[r] = row_sum;
+    }
   }
   ++g_ops;
 }

@@ -96,6 +96,11 @@ struct OpData {
   bool ew_ok[kNumSteps];
   NpuEwise ew_add;
   bool ew_add_ok;
+  // Fused first steps (NPU_EW_LN_FUSE): x = ADD(a, b), m, and the SQD row
+  // sums in one launch; row sums then hold {m, SQD row sum} words. Needs the
+  // ADD and SQD on the NPU, row sharing and r_direct.
+  bool fuse;
+  NpuEwise ew_fuse;
   int c_shift;              // log2(C) if C is a power of two, else -1
   int scratch_idx;
   // scratch layout (after the sums): m, r, distinct values, row tables, buffers
@@ -242,6 +247,33 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
                   npu_binary_supported(kStepOp[kMulXs], d->p[kMulXs]) &&
                   npu_binary_supported(kStepOp[kAddY], d->p[kAddY]);
 
+  d->fuse = false;
+#ifndef NPU_DISABLE_LN_FUSE
+  if (d->add && d->ew_add_ok && d->ew_ok[kSqd] && d->share_rows && d->r_direct != nullptr &&
+      d->ew_add.mode == NPU_EW_MODE_ADD && d->ew_add.b_rows == nullptr &&
+      d->ew_add.rows == R && d->ew_add.cols == C && d->ew_add.y_stride == (uint32_t)C &&
+      C >= NPU_EW_MIN_COLS_SUMS_AND_Y && C <= NPU_EW_MAX_COLS) {
+    // LUT: LA, LB of the ADD; LA2, LB2 of the SQD; T[k] = steps[k + 1] of
+    // MEAN(x) (T[255] = INT32_MAX)
+    uint8_t* raw = static_cast<uint8_t*>(mc->AllocatePersistentBuffer(1280 * 4 + 32));
+    TF_LITE_ENSURE(context, raw != nullptr);
+    int32_t* lut = reinterpret_cast<int32_t*>(((uintptr_t)raw + 31) & ~(uintptr_t)31);
+    memcpy(lut, d->ew_add.lut, 512 * sizeof(int32_t));
+    memcpy(lut + 512, d->ew[kSqd].lut, 512 * sizeof(int32_t));
+    for (int k = 0; k < 255; ++k) lut[1024 + k] = d->mean_x->steps[k + 1];
+    lut[1024 + 255] = INT32_MAX;
+    npu_cache_clean(lut, 1280 * sizeof(int32_t));
+    NpuEwise& e = d->ew_fuse;
+    e = d->ew_add;
+    e.lut = lut;
+    e.ln_fuse = true;
+    e.no_y = false;
+    e.mult2 = d->ew[kSqd].mult; e.shift2 = d->ew[kSqd].shift; e.zp2 = d->ew[kSqd].zp;
+    e.act_min2 = d->ew[kSqd].act_min; e.act_max2 = d->ew[kSqd].act_max;
+    d->fuse = true;
+  }
+#endif
+
   // scratch: row sums, m, r, distinct r, distinct-pair m ([R] each), three
   // row tables ([R] addresses each), three [R, C] buffers, and x (version 2)
   d->off_m = AlignUp(4 * (size_t)R);
@@ -315,6 +347,8 @@ DedupTables g_dedup;
 // rg, xs, ms, t and y with row sharing (see the header comment). m, r: [R];
 // a, b, c: [R, C] buffers.
 // r: [R], or nullptr to compute it here from the row sums of sq (d.r_direct).
+// kFused: sums[i] = {m, SQD row sum} words of the fused launch (m unused).
+template <bool kFused>
 TfLiteStatus SharedRowsTail(const OpData& d, uint8_t* scratch, const int8_t* x,
                             const int8_t* gamma, const int8_t* beta, const int8_t* m,
                             const int8_t* r, const int32_t* sums, int8_t* a, int8_t* b,
@@ -338,9 +372,18 @@ TfLiteStatus SharedRowsTail(const OpData& d, uint8_t* scratch, const int8_t* x,
   int k1 = 0, k2 = 0;
   for (int i = 0; i < R; ++i) {
     uint8_t rv;
-    if (r) {
+    int8_t mi;
+    if (kFused) {
+      const uint32_t w = (uint32_t)sums[i];
+      mi = (int8_t)(w >> 24);
+      int32_t s = (int32_t)(w << 8) >> 8;
+      s = s < lo ? lo : (s > hi ? hi : s);
+      rv = (uint8_t)rd[s - lo];
+    } else if (r) {
+      mi = m[i];
       rv = (uint8_t)r[i];
     } else {
+      mi = m[i];
       int32_t s = sums[i];
       s = s < lo ? lo : (s > hi ? hi : s);
       rv = (uint8_t)rd[s - lo];
@@ -353,7 +396,7 @@ TfLiteStatus SharedRowsTail(const OpData& d, uint8_t* scratch, const int8_t* x,
     }
     const size_t ri = re & 0xffff;
     const uintptr_t rg_row = (uintptr_t)(a + (cs >= 0 ? ri << cs : ri * C));
-    const uint16_t key = (uint16_t)(((uint8_t)m[i] << 8) | rv);
+    const uint16_t key = (uint16_t)(((uint8_t)mi << 8) | rv);
     unsigned h = ((key * 40503u) >> 7) & 511;
     uint32_t pe;
     for (;;) {
@@ -362,7 +405,7 @@ TfLiteStatus SharedRowsTail(const OpData& d, uint8_t* scratch, const int8_t* x,
         pe = tag | (uint32_t)k2;
         tab.pair_slot[h] = pe;
         tab.pair_key[k2] = key;
-        um[k2] = m[i];
+        um[k2] = mi;
         pair_rg[k2++] = rg_row;
         break;
       }
@@ -428,6 +471,23 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
   STEP_INFO(g_ln_steps, "add", d.add ? 1 : 0);
   // x and its row sums (for m = MEAN(x))
   const int8_t* x = GetTensorData<int8_t>(x_in);
+  if (d.fuse) {
+    // x = ADD(a, b) into scratch, m and the SQD row sums, in one launch
+    const int8_t* bd = GetTensorData<int8_t>(GetEvalInput(context, node, kX + 1));
+    int8_t* xb = reinterpret_cast<int8_t*>(scratch + d.off_x);
+    NpuEwise e = d.ew_fuse;
+    e.a = x; e.a_const = npu_is_model_const(x);
+    e.b = bd; e.b_const = npu_is_model_const(bd);
+    e.y = xb; e.row_sums = sums;
+    npu_ewise_counted(e);
+    STEP_INFO(g_ln_steps, "fb", 0);
+    STEP_MARK(g_ln_steps);  // 1: x = ADD(a, b), m and the SQD row sums
+    STEP_MARK(g_ln_steps);  // 2
+    STEP_MARK(g_ln_steps);  // 3
+    STEP_MARK(g_ln_steps);  // 4
+    STEP_INFO(g_ln_steps, "sh", 1);
+    return SharedRowsTail<true>(d, scratch, xb, gamma, beta, m, nullptr, sums, a, b, c, y);
+  }
   if (d.add) {
     // x = ADD(a, b) into scratch; the NPU sums each row of x as it writes it
     const TfLiteEvalTensor* b_in = GetEvalInput(context, node, kX + 1);
@@ -484,7 +544,7 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
   STEP_MARK(g_ln_steps);  // 4: MEAN tail + RSQRT table -> r (0 when r_inline)
   STEP_INFO(g_ln_steps, "sh", d.share_rows ? 1 : 0);
   if (d.share_rows)
-    return SharedRowsTail(d, scratch, x, gamma, beta, m, r_inline ? nullptr : r, sums, a, b,
+    return SharedRowsTail<false>(d, scratch, x, gamma, beta, m, r_inline ? nullptr : r, sums, a, b,
                           c, y);
   // without row sharing, steps 5-9 are rg, xs, ms, t, y
   Step(d, kMulRg, col, r, vec, gamma, full, a);  // a = rg (sq is done)

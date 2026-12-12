@@ -42,6 +42,11 @@
 #define NPU_R_ZP 15
 #define NPU_R_ACT_MIN 16
 #define NPU_R_ACT_MAX 17
+#define NPU_R_MULT2 18     // EWISE LN_FUSE: requant of the SQD rows
+#define NPU_R_SHIFT2 19
+#define NPU_R_ZP2 20
+#define NPU_R_ACT_MIN2 21
+#define NPU_R_ACT_MAX2 22
 #define NPU_NUM_REGS 32
 
 #define NPU_F_BIAS 1u
@@ -60,6 +65,14 @@
 //   of B + r*b_stride, so several rows can share one B row. rows <= 256.
 //   ROW_SUMS: int32 S[r] (S at X_OFF) = sum_c Y[r][c], the int8 outputs.
 //   Together with Y it needs cols >= 5; NO_Y: Y is not written.
+//   LN_FUSE (mode ADD, no B_ROWS / ROW_SUMS / NO_Y, cols >= 5): LayerNorm's
+//   first steps in one op. Per row: x = the ADD above, written to Y;
+//   m = (number of k < 255 with T[k] <= sum_c x[c]) - 128, T = lut[1024..1279]
+//   (int32, non-decreasing, T[255] = INT32_MAX); then
+//   q[c] = clamp(MBQM((LA2[x[c]] + LB2[m])^2, MULT2, SHIFT2) + ZP2, ACT_MIN2,
+//   ACT_MAX2), LA2 = lut[512..767], LB2 = lut[768..1023], |LA2 + LB2| < 2^17;
+//   and S[r] = (m << 24) | (sum_c q[c] & 0xFFFFFF) (S at X_OFF). q is not
+//   written.
 // registers: X_ADDR=A, X_STRIDE, W_ADDR=B, W_STRIDE, Y_ADDR, Y_STRIDE,
 //            B_ADDR=lut, FLAGS, M=rows, K=T, N=cols, X_OFF=S, MULT, SHIFT, ZP,
 //            ACT_MIN/MAX
@@ -72,6 +85,7 @@
 #define NPU_EW_B_ROWS 32u
 #define NPU_EW_ROW_SUMS 64u
 #define NPU_EW_NO_Y 128u
+#define NPU_EW_LN_FUSE 256u
 #define NPU_EW_MIN_COLS_SUMS_AND_Y 5
 #define NPU_EW_MAX_ROWS 4095
 #define NPU_EW_MAX_COLS 2048
@@ -138,6 +152,10 @@ struct NpuEwise {
   // no_y: only the sums are written (y is unused).
   int32_t* row_sums = nullptr;
   bool no_y = false;
+  // Optional fused LayerNorm (NPU_EW_LN_FUSE): lut has 1280 entries and
+  // row_sums receives the {m, SQD row sum} words; *2 = the SQD requant.
+  bool ln_fuse = false;
+  int32_t mult2 = 0, shift2 = 0, zp2 = 0, act_min2 = 0, act_max2 = 0;
 };
 // Launch an elementwise op and wait for it (handles D-cache maintenance,
 // including the B row table).

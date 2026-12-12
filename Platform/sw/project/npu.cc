@@ -251,7 +251,7 @@ void ewise_write_regs(const NpuEwise& e) {
   const uint32_t flags = (e.a_bcast ? NPU_EW_BCAST_A : 0u) |
                          (e.b_bcast ? NPU_EW_BCAST_B : 0u) |
                          (e.b_rows ? NPU_EW_B_ROWS : 0u) |
-                         (e.row_sums ? NPU_EW_ROW_SUMS : 0u) |
+                         (e.ln_fuse ? NPU_EW_LN_FUSE : (e.row_sums ? NPU_EW_ROW_SUMS : 0u)) |
                          (e.no_y ? NPU_EW_NO_Y : 0u) | e.mode;
   NPU_REGW(0, e.a, e.a_stride);
   NPU_REGW(2, e.b, e.b_stride);
@@ -262,6 +262,11 @@ void ewise_write_regs(const NpuEwise& e) {
   NPU_REGW(13, e.mult, e.shift);
   NPU_REGW(15, e.zp, e.act_min);
   NPU_REGW(17, e.act_max, 0);
+  if (e.ln_fuse) {
+    NPU_REGW(NPU_R_MULT2, e.mult2, e.shift2);
+    NPU_REGW(NPU_R_ZP2, e.zp2, e.act_min2);
+    NPU_REGW(NPU_R_ACT_MAX2, e.act_max2, 0);
+  }
   g_npu_node_npu_only = true;
 }
 }  // namespace
