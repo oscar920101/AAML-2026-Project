@@ -21,6 +21,7 @@ rewritten one on random inputs in the host simulation.
 | `pass_layernorm.cc` | passes 5–6 |
 | `pass_const.cc` | pass 7 (uses TFLM's `QuantizeMultiplier` and reference MUL, built from the TFLM tree) |
 | `pass_slice.cc` | pass 8 |
+| `pass_attnsm.cc` | pass 9 |
 | `cleanup.cc` | removes unused tensors and buffers, remaps indices |
 | `list_ops.py` | prints a model's ops and tensors (`pip install tflite`) |
 
@@ -81,6 +82,14 @@ rewritten one on random inputs in the host simulation.
    removed. Here: the classifier's `[:, 0, :]` on the one-row output of the
    last layer (after pass 4). `--no-slice` turns this off (the output is then
    the round-31 model byte for byte).
+9. **ATTN_PRE + SOFTMAX.** An `AAML_ATTN_PRE` (version 1) whose output C is
+   read only by an int8 SOFTMAX becomes `AAML_ATTN_PRE` version 2, which
+   writes the SOFTMAX output itself. The options are version 1's with the
+   version byte set to 2, then C's quantization and the softmax beta; the
+   kernel computes the softmax parameters with TFLM's
+   `CalculateSoftmaxParams`. Needs the ROWOP input remap (NPU flag 5) for
+   its NPU path. `--no-attnsm` turns this off (the output is then the
+   round-32 model byte for byte).
 
 Only single-consumer intermediates are folded. Unused tensors and buffers are
 removed at the end.

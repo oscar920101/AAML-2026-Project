@@ -42,6 +42,7 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
 | 30 | 2026-12-12 | exp/add-ln | Model rewrite pass 6: the residual ADD in front of each of the 17 LayerNorms is folded into `AAML_LAYER_NORM` (version 2, inputs a, b, γ, β, eps). The ADD runs on EWISE with `NPU_EW_ROW_SUMS`, so it writes x and its row sums in one pass and the separate x row-sum pass is gone (`npu_binary_int8_row_sums()`). `layer_norm.o` added to the linker hot list. Step timing now behind its own `STEP_PROFILE` flag. 96 → 79 ops. | 62,417,476 (657 ms) | 95 MHz | +0.267 ns (same bitstream, no RTL change) | 5/5 PASS, −2.5% (main 674 ms; 675 ms re-measured the same day). Host sim identical on 100 random inputs, CPU fallback identical too. Kept: merged to main (8ec3031). |
 | 31 | 2026-12-12 | exp/sw-overhead (local only) | Software overhead: model rewrite pass 7 folds the attention mask's `MUL(·, −10000)` (int8 output 127 for all 256 inputs) into a constant and removes the mask chain (CAST, SUB, QUANTIZE, RESHAPE, MUL); `AAML_UNIFORM_ATTN` computes its softmax row in Prepare when the mask is constant; GATHER in one EWISE launch (B row table); LayerNorm's seven EWISE launches set up in Prepare (`npu_binary_plan()` / `npu_binary_setup()`), shift instead of multiply in the dedup. 79 → 74 ops. | 60,348,210 (635 ms) | 95 MHz | +0.267 ns (same bitstream, no RTL change) | 5/5 PASS, −3.3% (main 657 ms). Host sim identical on 100 random inputs. Not pushed (local experiment). |
 | 32 | 2026-12-12 | exp/sw-overhead (local only) | Model rewrite pass 8 removes the identity STRIDED_SLICE in front of the pooler FC (74 → 73 ops); `AAML_ATTN_PRE` builds its table in Prepare when the mask is constant (it was built in the first sample's Invoke); LayerNorm looks up r straight from the SQD row sum (MEAN tail composed with RSQRT in Prepare) inside the dedup loop. | 60,087,169 (632 ms) | 95 MHz | +0.267 ns (same bitstream, no RTL change) | 5/5 PASS, −0.4% vs round 31 (635 ms), −3.8% vs main (657 ms). Host sim identical on 100 random inputs. Not pushed (local experiment). |
+| 33 | 2026-12-12 | exp/rowop-remap (local only) | ROWOP input remap (flag 5): a registered stage after the read data maps every row byte through a 256-byte table G (after E and S in the LUT read) before the row max and the buffer. `AAML_ATTN_PRE` version 2 (model rewrite pass 9) folds the SOFTMAX after it: one ROWOP softmax with the chain table as G, so the chain output is never stored. 73 → 71 ops. | 59,079,876 (621 ms) | 95 MHz | +0.153 ns fresh clone (WHS +0.008 ns) | 5/5 PASS, −1.7% vs round 32 (632 ms), −5.5% vs main (657 ms). hw_sim 49/49 (STALL 0 and 1), host sim identical on 100 random inputs, CPU fallback identical, RERUN_OK. Not pushed (local experiment). |
 
 ## Notes
 
@@ -762,6 +763,44 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
     part is within noise).
   - Checked and dropped: on-chip B rows for `x·rg` / `xs + t` is round 24
     (block load not overlapped; writes at ≈ 2.6 B/cycle bound the passes).
+- Round 33 (ROWOP input remap, exp/rowop-remap, local only).
+  - **Why this target.** Round 31 profile (sample 1): `AAML_ATTN_PRE` 2
+    calls 193 K (NPU 185 K): one EWISE table pass that reads the 1000×125
+    scores and writes C, which SOFTMAX (2 calls, 299 K) then reads again.
+    With the input bytes mapped through the chain table while ROWOP loads a
+    row, C is never written or read: estimate ≈ 0.19 M per sample.
+  - **RTL (`npu_rowop.v`).** Flag 5: the LUT read is 2304 bytes instead of
+    2048 (G = 64 words after E and S; G[v] is byte v & 3 of word v >> 2).
+    G is kept in four 64×32 LUTRAM copies, one per byte lane. Row words go
+    through one register stage (`rv_d`, mapped through G when the flag is
+    set, else unchanged) before the row max and the row buffer; the LUT
+    words do not, and G is complete before the first row word arrives. For
+    both modes (SOFTMAX and ROWSUM), one extra cycle of latency per op.
+  - **Software.** `AAML_ATTN_PRE` version 2: options gain C's quantization
+    and the softmax beta; Prepare gets the softmax parameters from TFLM's
+    `CalculateSoftmaxParams` (a stand-in int8 tensor with C's quantization)
+    and builds the ROWOP table E, S (`fast_softmax_copy_tables()`) and G_m
+    (constant mask). Eval: one `npu_rowop()` with `NPU_RO_SOFTMAX |
+    NPU_RO_REMAP`; a non-uniform mask (or `NPU_DISABLE_ROWOP`) computes C
+    into a scratch buffer on the CPU and runs `fast_softmax_int8()`. Pass 9
+    (`pass_attnsm.cc`) makes the version-2 ops; `--no-attnsm` gives the
+    round-32 model byte for byte. The C model (`npu_model.cc`) maps the
+    bytes the same way.
+  - **Checks.** hw_sim: 5 new ROWOP cases (softmax with a random and with a
+    monotone chain-like G, odd sizes and alignment, one column, the largest
+    row, a rowsum through G): 49/49 with STALL 1 and 0. `compare_models.sh
+    100`: IDENTICAL (98 distinct outputs), golden 5/5. Host sim with
+    `-DNPU_DISABLE_ROWOP` and the new model: identical to the stock model on
+    the same 100 inputs.
+  - **Build (fresh clone of 4c9b3a8, unmodified `build_SoC.tcl`).** WNS
+    +0.153 ns, WHS +0.008 ns, 0 failing endpoints, 95 MHz (10.526 ns); LUT
+    51,157 (80.7%), BRAM 108.5, DSP 240 (unchanged). Bitstream kept locally
+    as `test-plan-before-code/bits/remap95.bit`. ROWOP 3,265 LUTs (1,254 as
+    LUTRAM), about +0.26 K for the four G copies and the stage.
+  - **Board.** 5/5 PASS, 59,079,876 cycles (11,772,126 / 11,704,218 /
+    11,790,284 / 11,863,598 / 11,949,650), **621 ms**: −0.20 M per sample,
+    as estimated. `rerun_test.sh`: runs 0–3 each 5/5 PASS, 621 ms,
+    `RERUN_OK`.
 - Findings 2026-12-09 night (not implemented):
   - **Padding skip is not exact for this model.** SUB(1, mask) has scale
     39.2 / zp 127, so mask 0 and mask 1 quantize to the same value (127). The

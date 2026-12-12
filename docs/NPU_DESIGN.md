@@ -88,7 +88,7 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
 | `NPU.v` | Top: register file, command decode, engine muxing, AXI reader and writer |
 | `npu_gemm.v` | int8 GEMM, 25 x 8 DSP array (two channels per DSP for FULLY_CONNECTED), bias, requantization |
 | `npu_ewise.v` | Element-wise ops via two 256-entry int32 LUTs, 4 elements/cycle (4 lanes) |
-| `npu_rowop.v` | Per-row SOFTMAX (max, exp-sum, reciprocal, scale) and ROWSUM |
+| `npu_rowop.v` | Per-row SOFTMAX (max, exp-sum, reciprocal, scale) and ROWSUM, optional 256-byte input remap |
 | `npu_requant.v` | Bit-exact TFLM `MultiplyByQuantizedMultiplier` + zero point + clamp (9 stages) |
 | `npu_axi_rd.v` | Read requests {addr, len, tag} → AXI bursts (≤256 beats, no 4 KB crossing); unaligned starts are re-packed |
 | `npu_axi_wr.v` | Byte segments {addr, ≤8 bytes} → AXI writes with strobes. Consecutive segments of one 32-byte line are merged into one burst (≤8 beats; flushed when the line is full, the next segment does not continue it, or after 15 idle cycles). Asks the D-cache to invalidate each line before writing it |
@@ -158,6 +158,12 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
   - Rows must have ≤ 511 elements so the sum stays below 2^28.
 * ROWSUM writes one int32 sum per row. MEAN uses it; its float tail stays on
   the CPU.
+* Input remap (flag 5): the table read grows by 256 bytes G after E and S,
+  and a registered stage after the read data replaces every row byte x by
+  G[(uint8)x] before the row max and the row buffer (G stored as 64 words in
+  four LUTRAM copies, one per byte lane). SOFTMAX(G[S]) is then one pass:
+  `AAML_ATTN_PRE` version 2 puts its chain table G_m there, so the softmax
+  input C is never written (model rewrite pass 9).
 
 ### Resources and timing (post-route, 95 MHz submission)
 * The NPU uses 22.4 K LUT, 21.3 K FF, 77 RAMB36, 25 RAMB18 and 236 DSPs
@@ -286,7 +292,7 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
 | FULLY_CONNECTED, BATCH_MATMUL | `npu_gemm()` from the patched reference headers `fully_connected.h`, `batch_matmul.h` |
 | ADD, SUB, MUL, SQUARED_DIFFERENCE | `npu_binary_int8()` (`npu_tflm.cc`): builds the LUTs and folds broadcasts into 2-D; CPU fallback if unsupported |
 | AAML_HEAD_BMM (custom, from the model rewrite) | `head_bmm.cc`: one `npu_gemm_launch()` per head on column blocks of the FC outputs (row stride 512) |
-| AAML_ATTN_PRE (custom, model rewrite) | `attn_pre.cc`: one EWISE table-lookup pass (CPU fallback for a non-uniform mask) |
+| AAML_ATTN_PRE (custom, model rewrite) | `attn_pre.cc`: version 2 (pass 9, the softmax folded in): one ROWOP SOFTMAX with the chain table as input remap; version 1: one EWISE table-lookup pass; CPU chain + `fast_softmax_int8()` fallback for a non-uniform mask |
 | AAML_UNIFORM_ATTN (custom, model rewrite) | `uniform_attn.cc`: one softmax row (`fast_softmax_int8`), then p·V as an m = 1 GEMM per 256 output columns (CPU fallback) |
 | AAML_LAYER_NORM (custom, model rewrite) | `layer_norm.cc`: x = the folded residual ADD with its row sums (EWISE `ROW_SUMS`, pass 6), then SQD row sums; two MEAN-tail lookups, one table for RSQRT(ADD(v, eps)); seven EWISE passes in all (ADD with row sums, SQD row sums, `r·γ`, `m·r·γ`, `β − m·r·γ`, `x·rg`, `xs + t`), no ROWOP; with row sharing, `r` comes straight from the SQD row sum through one Prepare-time table (MEAN tail composed with RSQRT, used only when every reachable `v` is valid) inside the dedup loop; their `NpuEwise` parameters are set up in Prepare and Eval fills in only pointers and sizes; `r·γ`, `m·r·γ` and `β − m·r·γ` only for distinct `r` / (`m`, `r`) rows, read back through the B row table (`npu_binary_rows_int8()`); parameters from Prepare |
 | TRANSPOSE | `npu_transpose_rows_int8()`: strided copies on EWISE (none left in the rewritten model) |
@@ -337,7 +343,8 @@ any input. Passes 1–2 only change memory layout, pass 3 fuses attention,
 pass 4 limits the last layer to the [CLS] row, pass 5 fuses LayerNorms, and
 pass 6 folds the residual ADD in front of each LayerNorm into it, pass 7
 replaces MULs whose output is the same for every input by constants, and
-pass 8 drops a STRIDED_SLICE that copies its whole input in front of an FC.
+pass 8 drops a STRIDED_SLICE that copies its whole input in front of an FC,
+and pass 9 folds each SOFTMAX into the `AAML_ATTN_PRE` in front of it.
 1. 32 RESHAPEs between FULLY_CONNECTED and TRANSPOSE are removed. TRANSPOSE
    reads the FC output, or writes the FC input, directly. The patched
    `transpose.cc` derives the 4-D shape from the side that has the
@@ -417,9 +424,16 @@ pass 8 drops a STRIDED_SLICE that copies its whole input in front of an FC.
    inputs, is removed and the FCs read its input (FC ignores its input's
    shape). Here: the classifier's `[:, 0, :]` on the already one-row last
    layer output. `--no-slice` turns this off.
+9. **ATTN_PRE + SOFTMAX** (`pass_attnsm.cc`). An `AAML_ATTN_PRE` whose output
+   C is read only by an int8 SOFTMAX becomes `AAML_ATTN_PRE` version 2 with
+   the SOFTMAX's output; its options gain C's quantization and the softmax
+   beta, and the kernel gets the softmax parameters from TFLM's
+   `CalculateSoftmaxParams`. On the NPU it is one ROWOP softmax with the
+   chain table as input remap (ROWOP flag 5). `--no-attnsm` turns this off.
 
 Unused tensors and buffers are removed (`RemoveUnusedBuffers`). Result:
-358 → 73 ops (74 without pass 8, 79 without passes 7–8, 96 without passes 6–8).
+358 → 71 ops (73 without pass 9, 74 without passes 8–9, 79 without passes 7–9, 96 without
+passes 6–9).
 
 Check: `tools/host_sim/build/host_sim -r N` runs N random inputs (token ids
 uniform over the vocabulary; masks are a leading run of 1s, or random 0/1

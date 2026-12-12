@@ -166,7 +166,7 @@ DSP 已經用完，任何需要更多乘法器的新功能都要從現有的挪�
 
 ## 3. 軟體：每個 op 怎麼跑
 
-原始模型有 358 個 op，我們離線改寫成 73 個（`tools/model_rewrite/`），每一步對任何輸入都和原模型逐 byte 相同。
+原始模型有 358 個 op，我們離線改寫成 71 個（`tools/model_rewrite/`），每一步對任何輸入都和原模型逐 byte 相同。
 板子上跑的是 `Platform/sw/models/bert_medium_int8_fold.tflite`（`Platform/sw/project.mk` 的 `MODEL_FILE` 指定）。
 
 **模型改寫做了什麼：**
@@ -519,7 +519,7 @@ git push origin main
 | 1. 分工與成果 | 分工表；5/5 PASS、657 ms（baseline 約 4,049 s）、95 MHz、WNS +0.267 ns | 第 0 節 |
 | 2. Profiling 與系統架構 | 怎麼找瓶頸（`OP_PROFILE` 每個 op 的 cycles）；第 2 節的架構圖 | 第 2、6 節 |
 | 3. NPU 硬體 | GEMM（一個 DSP 算兩個 channel）、EWISE（查表）、ROWOP（softmax）、硬體 cache coherence、CPU 時序修正到 95 MHz | 第 2 節、README |
-| 4. 軟體與模型優化 | 模型改寫 358 → 73 個 op、uniform attention、LayerNorm 融合（含 residual ADD）、只算 [CLS] 列、Prepare 預先算表 | 第 3 節 |
+| 4. 軟體與模型優化 | 模型改寫 358 → 71 個 op、uniform attention、LayerNorm 融合（含 residual ADD）、只算 [CLS] 列、Prepare 預先算表 | 第 3 節 |
 | 5. 評估 | 正確性、latency 演進表、資源用量表、目前的 profile | 本節以下的表格 |
 
 **加速的項目：** FULLY_CONNECTED、BATCH_MATMUL（GEMM 引擎）；ADD、SUB、MUL、SQUARED_DIFFERENCE、

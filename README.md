@@ -16,7 +16,8 @@
     channels per DSP for FULLY_CONNECTED).
   - Elementwise engine for ADD, SUB, MUL, SQUARED_DIFFERENCE and row copies,
     4 elements per cycle, with optional per-row sums.
-  - Row engine for SOFTMAX and MEAN.
+  - Row engine for SOFTMAX and MEAN, with an optional 256-byte input table
+    (the attention score chain in front of the softmax).
   - It reads and writes DDR directly over its AXI master; extra non-AXI wires
     invalidate the CPU's D-cache lines it writes.
 - **Software:** fused LayerNorm and attention ops, an offline rewrite of the
@@ -81,6 +82,11 @@ Please specify any additional comment you want the TAs to know when grading your
       `MUL(·, −10000)` returns one value for every input. Since pass 7 the
       mask is a constant tensor, so Prepare builds this table.
     - Otherwise the CPU evaluates the chain per element.
+    - The SOFTMAX after it is folded in (pass 9, `AAML_ATTN_PRE` version 2):
+      the NPU's row engine maps every score through the chain table as it
+      loads the row (ROWOP input remap) and then runs the stock softmax
+      arithmetic, so the chain's output is never stored. The softmax
+      parameters come from TFLM's `CalculateSoftmaxParams`.
   - **[CLS] row in the last layer.** The classifier reads only row 0 of the
     last encoder output. The 24 row-wise ops after the last attention
     (residual ADDs, two LayerNorms, FFN) therefore run on row 0 only, behind
@@ -118,7 +124,7 @@ Please specify any additional comment you want the TAs to know when grading your
     `op_params.{h,cc}`, which calls the same TFLM functions as the stock
     kernels (SQUARED_DIFFERENCE and RSQRT share that code with their stock
     kernels).
-  - The rewritten model has 73 ops instead of 358, and its tensor buffers
+  - The rewritten model has 71 ops instead of 358, and its tensor buffers
     are 16-byte aligned (the converter's were 4-byte aligned).
   - Check: `tools/host_sim` with `-r N` runs N random inputs (random token
     ids; masks with a leading run of 1s or random 0/1). The original and the
