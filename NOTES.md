@@ -46,6 +46,7 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
 | 34 | 2026-12-12 | exp/ewise-once (local only) | EWISE: an input with row stride 0 (A, or B without the row table) is requested once and kept in buffer slot 0 instead of being read again for every row. | 58,719,485 (618 ms) | 95 MHz | +0.155 ns fresh clone (WHS +0.007 ns) | 5/5 PASS, −0.6% vs round 33 (621 ms). hw_sim 55/55 (STALL 0 and 1). Software unchanged. Not pushed (local experiment). |
 | 35 | 2026-12-12 | exp/ln-fuse (local only) | EWISE fused LayerNorm mode (flags[8]): one launch computes x = ADD(a, b) (written, and kept on chip), m by a binary search over MEAN's step table, and the SQD row sums through the same lanes with a second requant set; each row writes {m, SQD row sum}. LayerNorm's x row sums, CPU MEAN tail and SQD pass are gone. | 57,355,621 (603 ms) | 95 MHz | +0.245 ns fresh clone (WHS +0.017 ns) | 5/5 PASS, −2.3% vs round 34 (618 ms), −8.2% vs main. hw_sim 64/64 (STALL 0 and 1), host sim identical on 100 inputs (fused, and with `-DNPU_DISABLE_LN_FUSE`). Not pushed (local experiment). |
 | 36 | 2026-12-12 | exp/ln-fuse2 (local only) | Fused LayerNorm mode: the SQD row r − 1 is issued quad by quad interleaved with ADD row r (two element counters, two row accumulators, alternating priority), so the writes of x are spread instead of bursting. | 56,646,415 (596 ms) | 95 MHz | +0.093 ns fresh clone (WHS +0.010 ns) | 5/5 PASS, −1.2% vs round 35 (603 ms), −9.3% vs main. hw_sim 64/64 (STALL 0 and 1). Software unchanged. Small slack (worst paths: D-cache `idx_cpu_w1` → `dcache_data_vld_o`, NPU read data fanout; not changed logic). Not pushed (local experiment). |
+| 37 | 2026-12-12 | exp/brow-reuse (local only) | EWISE B row table: a row whose table entry equals the previous row's is not loaded again; it reads the buffer slot of that load (a 4-entry FIFO gives each row its load). Helps LayerNorm `x · rg` (rows of one r are often adjacent) and GATHER. | 56,166,338 (591 ms) | 95 MHz | +0.064 ns fresh clone (WHS +0.006 ns) | 5/5 PASS, −0.8% vs round 36 (596 ms), −10.0% vs main. hw_sim 69/69 (STALL 0 and 1). Software unchanged. Small slack (worst: CPU EX_MEM → EX compare, GEMM xv fanout; not changed logic). Not pushed (local experiment). |
 
 ## Notes
 
@@ -880,6 +881,28 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
     margin is small.
   - **Board.** 5/5 PASS, 56,646,415 cycles (11,295,391 / 11,228,211 /
     11,312,343 / 11,371,316 / 11,439,154), **596 ms**: −0.14 M per sample.
+- Round 37 (EWISE B row reuse, exp/brow-reuse, local only).
+  - **Why.** `x · rg` and `xs + t` read their B row through the row table
+    for every output row (128 KB read per pass). Host-sim count over the 5
+    samples (75 LayerNorms with R = 125): consecutive rows change their rg
+    row only 34.7 times on average (k1 = 9.8 distinct), their t row 103.6
+    times (k2 = 50.8).
+  - **RTL (`npu_ewise.v`).** The request generator compares each table
+    entry with the previous one; an equal entry issues no B request. A
+    4-entry FIFO (at most 2 rows ahead of the compute stage) holds, per
+    row, the index of the load it uses; the compute stage waits for that
+    load and reads its buffer slot (index bit 0). A slot is overwritten
+    only by the load two after it, whose row is at least two rows past the
+    last user.
+  - **Checks.** hw_sim: 5 new cases (runs of 40, pairs with row sums, one B
+    row for 256 rows, odd sizes with sums only, a cyclic table with no
+    repeats): 69/69 with STALL 1 and 0.
+  - **Build (fresh clone of the WIP commit).** WNS +0.064 ns, WHS +0.006
+    ns; LUT 51,889 (81.8%), BRAM 109.5 (`test-plan-before-code/bits/reuse95.bit`).
+    Worst paths: CPU `EX_MEM r_result` → `EX reg_cmp_op`, GEMM `xv` fanout.
+  - **Board.** 5/5 PASS, 56,166,338 cycles (11,190,964 / 11,118,047 /
+    11,213,894 / 11,279,973 / 11,363,460), **591 ms**: −96 K per sample
+    (less than the 0.2 M estimate: these passes are also bound by writes).
 - Findings 2026-12-09 night (not implemented):
   - **Padding skip is not exact for this model.** SUB(1, mask) has scale
     39.2 / zp 127, so mask 0 and mask 1 quantize to the same value (127). The
