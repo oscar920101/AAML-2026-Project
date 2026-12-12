@@ -49,6 +49,7 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
 | 37 | 2026-12-12 | exp/brow-reuse → main | EWISE B row table: a row whose table entry equals the previous row's is not loaded again; it reads the buffer slot of that load (a 4-entry FIFO gives each row its load). Helps LayerNorm `x · rg` (rows of one r are often adjacent) and GATHER. | 56,166,338 (591 ms) | 95 MHz | +0.064 ns fresh clone (WHS +0.006 ns) | 5/5 PASS, −0.8% vs round 36 (596 ms), −10.0% vs main. hw_sim 69/69 (STALL 0 and 1). Software unchanged. Small slack (worst: CPU EX_MEM → EX compare, GEMM xv fanout; not changed logic). |
 | 38 | 2026-12-12 | exp/ln-chain → main | EWISE chain mode (flags[9]): LayerNorm `xs = x · rg` and `y = xs + t` in one launch; xs stays in the on-chip x buffer, the t rows come through the row table (2R entries: rg rows, then t rows) on tag T into a 4-slot C buffer, and the ADD uses LA2/LB2 and the second requant set. | 54,188,560 (570 ms) | 95 MHz | **−0.008 ns** fresh clone (WHS +0.009 ns) | 5/5 PASS, −3.5% vs round 37 (591 ms), −13.2% vs main. hw_sim 79/79 (STALL 0 and 1); host sim identical on 100 inputs. **Fails timing** by 8 ps on one CPU D-cache path (`idx_alt` → `dcache_data_vld_o`, logic not changed; LUT 52,389 = 82.6%). Fixed in round 38b. |
 | 38b | 2026-12-12 | exp/ln-chain-t → main | Round 38 plus timing fixes. D-cache (`dcache_pro.v`): `data_vld` and the `ns == IDLE` term for `idx_cpu_w0/w1` are rewritten with the tag compare results entering last (same functions, checked by enumeration). EWISE: one adder for the Y segment address. | 54,184,551 (570 ms) | 95 MHz | +0.240 ns fresh clone (WHS +0.004 ns) | 5/5 PASS, −3.6% vs round 37 (591 ms), −13.2% vs main (657 ms). hw_sim 79/79 (STALL 0 and 1), STRESS_MATCH, RERUN_OK (4 runs 5/5). |
+| 39 | 2026-12-12 | exp/ln-qkv | GEMM `X_KEEP` (flag 4: X not read again when the previous GEMM read the same X, M and K and nothing wrote memory since) with model rewrite pass 10 (the V projection moved next to Q and K in the two non-uniform layers); EWISE chain `C_ONCE` (flag 10) and LayerNorm `t = β − m·rg` as one chained launch (ms on chip, β read once); LayerNorm dedup with one load less per row and static row tables. | 52,969,727 (557 ms) | 95 MHz | +0.151 ns fresh clone (WHS +0.007 ns) | 5/5 PASS, −2.2% vs main (570 ms). hw_sim 90/90 (STALL 0 and 1); host sim 5/5, `compare_models.sh 100` IDENTICAL (also with `-DNPU_DISABLE_LN_CHAIN_T`); RERUN_OK (4 runs, 557 ms). Local branch, not merged. |
 
 ## Notes
 
@@ -980,6 +981,69 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
   DEQUANTIZE 6 K. NPU busy 10.04 M (93%), cache 0.16 M, CPU-only ≈ 0.55 M;
   EWISE 170 calls, 0 fallbacks. The docs' 657 ms profile tables were
   replaced by this one.
+- Round 39 (LayerNorm middle steps chained, Q/K/V share X, exp/ln-qkv).
+  - **Why these targets.** Profile of main ddd3589 (entry above, sample 1,
+    10.74 M): FC 7.79 M, LayerNorm 1.96 M (CPU ≈ 0.38 M). LayerNorm steps
+    (separate `STEP_PROFILE` run of main, 15 R = 125 calls, per call): fused
+    ADD + SQD row sums 41.7 K, dedup 18.7 K (all CPU), rg 4.0 K, ms 12.0 K,
+    t 11.3 K, chained xs + y 42.4 K. ms and t are two write-bound passes over
+    k2 rows with ms written and read back. The Q, K and V projections of the
+    two non-uniform layers read the same input, but V's FC ran after Q·Kᵀ and
+    the score chain, and every GEMM reloads X (about 18 K cycles for
+    125×512). Estimates: ms + t ≈ 0.15 M, X reuse ≈ 0.07 M per sample.
+  - **Spec check.** NPU RTL and our kernels are ours to change; moving an
+    op in the execution order is an offline graph rewrite that is exact for
+    any input (TA 12/07: graph rewrites, deleting / reordering ops,
+    merging Q/K/V are allowed if they can be done); no CPU, AXI, memory map,
+    clock, `.xdc` or `build_SoC.tcl` change.
+  - **GEMM `X_KEEP` (`npu_gemm.v`, flag 4).** The request generator skips
+    the X requests and the loader starts with X complete (`lx_rows = M`); the
+    X banks are written only by GEMM X loads, so they hold the last X read.
+    Driver (`npu.cc`): a GEMM sets the flag when the last GEMM that read X
+    had the same X address, row stride, M and K, in the same clean epoch,
+    and no declared CPU store, EWISE / ROWOP launch, raw GEMM launch
+    (`npu_gemm_launch`, HEAD_BMM) or GEMM writing over its X came in
+    between. Model pass 10 (`pass_order.cc`) moves an FC whose data input an
+    earlier FC reads (other inputs constant) to right after that run of FCs:
+    2 FCs move (the V projections); `--no-fcorder` gives main's model byte
+    for byte. Host sim: 10 X_KEEP launches per sample (4 Q/K/V, 6 second
+    column blocks of the uniform-attention context GEMM, whose X row does
+    not change). The C model keeps its own copy of the X banks, so a wrong
+    reuse would change the outputs.
+  - **EWISE `C_ONCE` (`npu_ewise.v`, flag 10, chain mode).** Only row 0's C
+    row is requested; the compute stage reads C buffer slot 0 and waits for
+    one loaded C row. LayerNorm (`layer_norm.cc`): t = SUB(β, MUL(m, rg))
+    for the k2 distinct pairs in one chained launch: first step the MUL's
+    LUT and requant (ms stays on chip), second step LA2 = the SUB's LB
+    (negated input-2 table, indexed by ms) and LB2 = its LA (β table): the
+    EWISE SUB is an ADD of the two table values, so swapping the tables
+    gives the same integer sum, then the SUB's requant. β is the C row,
+    read once. `-DNPU_DISABLE_LN_CHAIN_T` keeps the two launches.
+  - **Dedup.** A temporary probe (dedup loop run twice, not committed): about
+    18.4 K cycles cold, 11.4 K warm per call, so about 7 K is D-cache misses
+    and about 90 cycles per row is instructions (memory instructions are not
+    issued back to back on this CPU). Now a pair entry holds stamp, key and
+    index in one word (one load per probe instead of two; 8-bit stamp,
+    indices fit in 8 bits since R ≤ 256), the hash uses shifts instead of a
+    multiply, and the row tables live in a static array (they tend to stay
+    cached from one LayerNorm to the next; `npu_note_cpu_write` drops their
+    known-clean records after each fill, so every launch cleans them).
+  - **Checks.** hw_sim: 6 X_KEEP cases (the keep case's X_ADDR points at
+    other data, so a reload is caught: Q/K/V-like chain of three, odd sizes
+    and alignment, transposed and plain mode after packed) and 5 C_ONCE
+    chain cases (other C entries point at other rows): 90/90 with STALL 0
+    and 1. `compare_models.sh 100`: IDENTICAL (after each step), and with
+    `-DNPU_DISABLE_LN_CHAIN_T` too. `rerun_test.sh`: RERUN_OK (4 runs, all
+    5/5, 557 ms; no CPU change, run because the X banks keep their contents
+    across programs and only the driver's record is reset).
+  - **Build (fresh clone of 463d539; the later commits change no RTL).**
+    WNS +0.151 ns, WHS +0.007 ns, LUT 54,492 (85.9%), BRAM 111.5, DSP 240
+    (`test-plan-before-code/bits/r39_95.bit`). Main: +0.240 ns, 52,355 LUT.
+  - **Board.** Chains and X_KEEP: 5/5 PASS, 53,207,519 cycles, 560 ms;
+    profile sample 1 10.57 M (LayerNorm 1.84 M, FC 7.74 M). With the dedup
+    change: 5/5 PASS, 52,969,727 cycles (10,560,218 / 10,506,664 /
+    10,570,201 / 10,633,175 / 10,699,469), **557 ms**. LayerNorm steps
+    after (step run, per R = 125 call): dedup 16.0 K, ms + t 14.8 K.
 - Findings 2026-12-09 night (not implemented):
   - **Padding skip is not exact for this model.** SUB(1, mask) has scale
     39.2 / zp 127, so mask 0 and mask 1 quantize to the same value (127). The
