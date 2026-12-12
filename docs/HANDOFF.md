@@ -162,7 +162,7 @@ AI 如果提議 `git push --force`、`git add -A`、改 `build_SoC.tcl` 或 `.xd
 「行為不變、只改時序」的修改，例如多加一級暫存器。README 逐檔列出每一項。
 另外修了一個課程原碼的 bug：D-cache 的 valid/dirty 沒有 reset，現在開機時會先清一遍（`INIT`）。
 
-**資源用量（95 MHz 版，post-route）：** LUT 80%、BRAM 80%、**DSP 240/240 = 100%**。
+**資源用量（95 MHz 版，post-route）：** LUT 83%、BRAM 83%、**DSP 240/240 = 100%**。
 DSP 已經用完，任何需要更多乘法器的新功能都要從現有的挪。
 
 ---
@@ -259,14 +259,14 @@ make run       # 編軟體、開 UART、上傳程式（約 4 分鐘），出現�
 Output[0]: Actual=0.076653, Golden=0.076653 [PASS]
 Output[1]: Actual=0.204408, Golden=0.204408 [PASS]
 [Status] public_test_0: ALL OUTPUTS PASS.
-Cycles: 12593453
-Time (95000000 Hz): 132 ms
+Cycles: 10794742
+Time (95000000 Hz): 113 ms
 ...
 ========== Summary ==========
 Total PASS: 5
 Total FAIL: 0
 Total for 5 samples:
-Cycles: 62417476
+Cycles: 54184551
 Time (95000000 Hz): 570 ms
 ```
 
@@ -295,7 +295,7 @@ grep -A3 'WNS(ns)' build/reports/post_route_timing_summary.rpt | head -4
 
 | 用途 | 指令 | 時間 |
 |---|---|---|
-| RTL testbench（44 個 case，有／沒有隨機 AXI stall 兩種模式） | `tools/hw_sim/run.sh 0` 和 `tools/hw_sim/run.sh 1`（要先 `make sw_build` 一次，Vivado 要在 PATH） | 每種約 5 分鐘 |
+| RTL testbench（79 個 case，有／沒有隨機 AXI stall 兩種模式） | `tools/hw_sim/run.sh 0` 和 `tools/hw_sim/run.sh 1`（要先 `make sw_build` 一次，Vivado 要在 PATH） | 每種約 5 分鐘 |
 | Host 模擬（NPU 的 C model 在 PC 上跑 5 筆） | `cd tools/host_sim && make -j16 && ./build/host_sim 5` | ~10 s |
 | 改寫模型 vs 原始模型，隨機輸入比對 | `tools/host_sim/compare_models.sh 100` → 要印 IDENTICAL | ~2 min |
 | 只建 bitstream 看 WNS（不燒錄） | `tools/hw_build_only.sh` | ~13–25 min |
@@ -559,18 +559,18 @@ GATHER 複製（EWISE 引擎）；SOFTMAX、MEAN（ROWOP 引擎）；LayerNorm�
 | └ ROWOP | 3,263 | 1,614 | 1 | 8 |
 | └ AXI 讀/寫 | 499 / 493 | 347 / 481 | 0 | 0 |
 
-**Profile（657 ms 版本、sample 1，12.3 M cycles；之後 LayerNorm 與 attention 前段已再縮短，最新分佈請重跑 OP_PROFILE）：**
+**Profile（570 ms 版本 = main ddd3589、sample 1，10.74 M cycles；`OP_PROFILE`，log `logs/runs/final_prof_main_ddd3589.log`）：**
 
 | Op | Cycles | 佔比 | 說明 |
 |---|---|---|---|
-| FULLY_CONNECTED（38 次） | 7.81 M | 63% | 主要卡在讀 W、X 的頻寬（約 3.9 B/cycle） |
-| AAML_LAYER_NORM（17 次，含 residual ADD） | 3.13 M | 25% | 每次約 184 K，以讀寫 DDR 為主 |
-| AAML_HEAD_BMM | 0.45 M | 4% | |
-| SOFTMAX | 0.30 M | 2% | |
-| AAML_UNIFORM_ATTN | 0.21 M | 2% | |
-| AAML_ATTN_PRE | 0.19 M | 2% | |
+| FULLY_CONNECTED（38 次） | 7.79 M | 73% | NPU 7.67 M；卡在 400 MAC/cycle 與 m = 1 層讀 W 的頻寬（約 3.9 B/cycle） |
+| AAML_LAYER_NORM（17 次，含 residual ADD） | 1.96 M | 18% | NPU 1.47 M、cache 0.11 M、CPU 約 0.38 M（dedup 等） |
+| AAML_HEAD_BMM（4 次） | 0.45 M | 4% | |
+| AAML_ATTN_PRE（2 次，含 softmax） | 0.30 M | 3% | SOFTMAX 已併進來（ROWOP 輸入 remap） |
+| AAML_UNIFORM_ATTN（6 次） | 0.17 M | 2% | |
+| 其他（GATHER、STRIDED_SLICE、TANH、DEQUANTIZE） | 0.07 M | 1% | |
 
-NPU 忙碌的時間佔 90%（11.1 M / 12.3 M），CPU 只剩少量工作。
+NPU 忙碌的時間佔 93%（10.04 M / 10.74 M），cache 維護 0.16 M，純 CPU 約 0.55 M。
 
 **Accuracy：** 5 筆 golden 全部和參考輸出一模一樣（bit-exact，不只是在 0.01% 內）。
 改寫後的模型和原始模型在 100–200 筆隨機輸入上逐 byte 相同（`compare_models.sh`）。

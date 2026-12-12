@@ -58,7 +58,7 @@ Per-round history, including failed attempts, is in [`NOTES.md`](../NOTES.md).
 The rules for which files may change are in [`CLAUDE.md`](../CLAUDE.md).
 
 The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
-(about 4,049 s), so this is about 6,000x faster in wall-clock time.
+(about 4,049 s), so this is about 7,100x faster in wall-clock time.
 
 ## 1. Overview
 
@@ -542,7 +542,7 @@ built during Invoke, and that number should be 0.
 
 | Flow | Command | Time |
 |---|---|---|
-| RTL testbench (44 cases, without / with random AXI stalls) | `tools/hw_sim/run.sh 0`, `tools/hw_sim/run.sh 1` (the argument is the STALL value, default 1) — needs Vivado on PATH and a prior `make sw_build` (for gemmlowp headers) | ~5 min each |
+| RTL testbench (79 cases, without / with random AXI stalls) | `tools/hw_sim/run.sh 0`, `tools/hw_sim/run.sh 1` (the argument is the STALL value, default 1) — needs Vivado on PATH and a prior `make sw_build` (for gemmlowp headers) | ~5 min each |
 | Host simulation (C model of the NPU, 5 samples) | `cd tools/host_sim && make -j16 && ./build/host_sim 5` | ~10 s |
 | Rewritten model vs stock model on random inputs (+ 5 golden) | `tools/host_sim/compare_models.sh [N]` → prints IDENTICAL / DIFFERENT | ~2 min |
 | Regenerate the rewritten model | `tools/model_rewrite/run.sh` (see `tools/model_rewrite/README.md`) | ~10 s |
@@ -557,22 +557,22 @@ When you change the RTL, add a case to `tools/hw_sim/gen_tests.cc`. When you
 change an op's semantics, update the C model in
 `tools/host_sim/npu_model.cc` and `npu.h` too.
 
-## 6. Where the time goes (profile at 31.5 M cycles, before rounds 7–8)
+## 6. Where the time goes (submission, main ddd3589)
 
-Since this profile, round 7 removed the LayerNorm re-cleans and round 8
-fused the attention MUL/ADD/ADD and cut the last layer to one row, and
-round 25 packed two channels per DSP (FULLY_CONNECTED about 2x faster,
-now mostly bound by reading W and X at about 3.9 B/cycle). See NOTES.md.
+`OP_PROFILE` on the board, 95 MHz, sample 1: 10.74 M cycles. Earlier
+profiles are in NOTES.md (one per round).
 
-| Op | Cycles | Notes / ideas |
-|---|---|---|
-| FULLY_CONNECTED (50) | 17.3 M | About 83% of the 200 MAC/cycle peak; compute-bound. More speed needs a higher clock or packing two int8 MACs per DSP. |
-| ADD (67) | 3.7 M | Memory-bound (about 4 bytes/cycle). The attention `ADD(x, ~0 constant)` may be an exact identity (check all 256 inputs, then drop it). |
-| MUL (60) | 3.4 M | The attention score scale `MUL(x, const)` is unary: it can be composed into the next ADD's LUT exactly. |
-| MEAN (34) | 2.2 M | ROWSUM on the NPU, then the CPU tail. |
-| AAML_HEAD_BMM (16) | 1.6 M | |
-| SOFTMAX (8) | 1.2 M | |
-| SQD, SUB | 1.0 M, 0.8 M | LayerNorm is MEAN, SQD, MEAN, ADD, RSQRT, MUL ×3, SUB, ADD: about 15 passes over a 64 KB tensor. A fused LayerNorm epilogue op would remove most of them. |
+| Op | Cycles | Share | Notes |
+|---|---|---|---|
+| FULLY_CONNECTED (38) | 7.79 M | 73% | NPU 7.67 M. Packed GEMM at 400 MACs/cycle; the m = 1 layers are bound by the W stream (about 3.9 B/cycle). More speed needs a higher clock or fewer bytes read (e.g. FFN fusion keeping X on chip). |
+| AAML_LAYER_NORM (17, with the residual ADD) | 1.96 M | 18% | NPU 1.47 M, cache 0.11 M, CPU about 0.38 M (row dedup, driver). Left: the small `r·γ`, `m·rg`, `β − m·rg` passes and the CPU dedup. |
+| AAML_HEAD_BMM (4) | 0.45 M | 4% | |
+| AAML_ATTN_PRE (2, softmax folded in) | 0.30 M | 3% | one ROWOP softmax with the input remap |
+| AAML_UNIFORM_ATTN (6) | 0.17 M | 2% | |
+| GATHER, STRIDED_SLICE, TANH, DEQUANTIZE | 0.07 M | 1% | |
+
+The NPU is busy for 10.04 M cycles (93%); cache maintenance takes 0.16 M
+and the CPU alone about 0.55 M.
 
 * **Clock:** allowed in 5 MHz steps via `PLATFORM_CLOCK_HZ` in
   `Platform/sw/app/platform_config.h`. Slack must stay ≥ 0. The submission

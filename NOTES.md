@@ -971,6 +971,15 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
   - **Board.** golden 5/5, 54,184,551 cycles, **570 ms**. `cpu_stress`
     STRESS_MATCH. `rerun_test.sh` RERUN_OK (4 runs, all 5/5, 570 ms).
     hw_sim 79/79 with STALL 0 and 1.
+- Profile of main ddd3589 (570 ms, 2026-12-12, `chaint95.bit`, `OP_PROFILE`,
+  sample 1; log `logs/runs/final_prof_main_ddd3589.log`). Docs only, no
+  design change. TOTAL 10.74 M; FULLY_CONNECTED 38 calls 7.79 M (73%, NPU
+  7.67 M), AAML_LAYER_NORM 17 calls 1.96 M (18%, NPU 1.47 M, cache 0.11 M,
+  CPU ≈ 0.38 M), HEAD_BMM 0.45 M, ATTN_PRE (with softmax) 0.30 M,
+  UNIFORM_ATTN 0.17 M, GATHER 39 K, STRIDED_SLICE 12 K, TANH 12 K,
+  DEQUANTIZE 6 K. NPU busy 10.04 M (93%), cache 0.16 M, CPU-only ≈ 0.55 M;
+  EWISE 170 calls, 0 fallbacks. The docs' 657 ms profile tables were
+  replaced by this one.
 - Findings 2026-12-09 night (not implemented):
   - **Padding skip is not exact for this model.** SUB(1, mask) has scale
     39.2 / zp 127, so mask 0 and mask 1 quantize to the same value (127). The
