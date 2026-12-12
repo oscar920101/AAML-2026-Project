@@ -45,6 +45,7 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
 | 33 | 2026-12-12 | exp/rowop-remap (local only) | ROWOP input remap (flag 5): a registered stage after the read data maps every row byte through a 256-byte table G (after E and S in the LUT read) before the row max and the buffer. `AAML_ATTN_PRE` version 2 (model rewrite pass 9) folds the SOFTMAX after it: one ROWOP softmax with the chain table as G, so the chain output is never stored. 73 → 71 ops. | 59,079,876 (621 ms) | 95 MHz | +0.153 ns fresh clone (WHS +0.008 ns) | 5/5 PASS, −1.7% vs round 32 (632 ms), −5.5% vs main (657 ms). hw_sim 49/49 (STALL 0 and 1), host sim identical on 100 random inputs, CPU fallback identical, RERUN_OK. Not pushed (local experiment). |
 | 34 | 2026-12-12 | exp/ewise-once (local only) | EWISE: an input with row stride 0 (A, or B without the row table) is requested once and kept in buffer slot 0 instead of being read again for every row. | 58,719,485 (618 ms) | 95 MHz | +0.155 ns fresh clone (WHS +0.007 ns) | 5/5 PASS, −0.6% vs round 33 (621 ms). hw_sim 55/55 (STALL 0 and 1). Software unchanged. Not pushed (local experiment). |
 | 35 | 2026-12-12 | exp/ln-fuse (local only) | EWISE fused LayerNorm mode (flags[8]): one launch computes x = ADD(a, b) (written, and kept on chip), m by a binary search over MEAN's step table, and the SQD row sums through the same lanes with a second requant set; each row writes {m, SQD row sum}. LayerNorm's x row sums, CPU MEAN tail and SQD pass are gone. | 57,355,621 (603 ms) | 95 MHz | +0.245 ns fresh clone (WHS +0.017 ns) | 5/5 PASS, −2.3% vs round 34 (618 ms), −8.2% vs main. hw_sim 64/64 (STALL 0 and 1), host sim identical on 100 inputs (fused, and with `-DNPU_DISABLE_LN_FUSE`). Not pushed (local experiment). |
+| 36 | 2026-12-12 | exp/ln-fuse2 (local only) | Fused LayerNorm mode: the SQD row r − 1 is issued quad by quad interleaved with ADD row r (two element counters, two row accumulators, alternating priority), so the writes of x are spread instead of bursting. | 56,646,415 (596 ms) | 95 MHz | +0.093 ns fresh clone (WHS +0.010 ns) | 5/5 PASS, −1.2% vs round 35 (603 ms), −9.3% vs main. hw_sim 64/64 (STALL 0 and 1). Software unchanged. Small slack (worst paths: D-cache `idx_cpu_w1` → `dcache_data_vld_o`, NPU read data fanout; not changed logic). Not pushed (local experiment). |
 
 ## Notes
 
@@ -859,6 +860,26 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
     the writer idles during the following SQD row (128 cycles): the fused op
     takes 46.8 K cycles in xsim against 33.0 K for ADD with row sums.
     Interleaving ADD and SQD quads would spread the writes.
+- Round 36 (fused LayerNorm, interleaved issue, exp/ln-fuse2, local only).
+  - **Why.** Round 35's xsim trace: an ADD row issued as a burst and waited
+    on the writer (about 234 cycles for 512 bytes) while the writer idled
+    during the SQD row.
+  - **RTL (`npu_ewise.v`).** ADD and SQD rows are two issue streams with
+    their own element counters. An ADD row can start once the SQD row two
+    before it has issued (its x buffer slot); an SQD row once its m is
+    known. When both can issue they alternate. The collector assembles
+    segments only from ADD quads, and ADD and SQD rows have separate row
+    accumulators.
+  - **Checks.** hw_sim 64/64 with STALL 0 and 1. xsim (no stalls), 125×512:
+    46.8 K → 35.1 K cycles (ADD with row sums: 33.0 K).
+  - **Build (fresh clone of 29ff306).** WNS +0.093 ns, WHS +0.010 ns; LUT
+    51,799 (81.7%), BRAM 109.5 (`test-plan-before-code/bits/fuse2_95.bit`).
+    The worst paths are the D-cache `idx_cpu_w1` → `dcache_data_vld_o` and
+    the NPU read data fanout (`u_rd/out_data` → EWISE `lw_d`, GEMM
+    `xb_wd`), which this round did not change: placement noise, but the
+    margin is small.
+  - **Board.** 5/5 PASS, 56,646,415 cycles (11,295,391 / 11,228,211 /
+    11,312,343 / 11,371,316 / 11,439,154), **596 ms**: −0.14 M per sample.
 - Findings 2026-12-09 night (not implemented):
   - **Padding skip is not exact for this model.** SUB(1, mask) has scale
     39.2 / zp 127, so mask 0 and mask 1 quantize to the same value (127). The
