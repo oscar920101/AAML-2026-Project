@@ -288,7 +288,7 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
 | AAML_HEAD_BMM (custom, from the model rewrite) | `head_bmm.cc`: one `npu_gemm_launch()` per head on column blocks of the FC outputs (row stride 512) |
 | AAML_ATTN_PRE (custom, model rewrite) | `attn_pre.cc`: one EWISE table-lookup pass (CPU fallback for a non-uniform mask) |
 | AAML_UNIFORM_ATTN (custom, model rewrite) | `uniform_attn.cc`: one softmax row (`fast_softmax_int8`), then p·V as an m = 1 GEMM per 256 output columns (CPU fallback) |
-| AAML_LAYER_NORM (custom, model rewrite) | `layer_norm.cc`: x = the folded residual ADD with its row sums (EWISE `ROW_SUMS`, pass 6), then SQD row sums; two MEAN-tail lookups, one table for RSQRT(ADD(v, eps)); seven EWISE passes in all (ADD with row sums, SQD row sums, `r·γ`, `m·r·γ`, `β − m·r·γ`, `x·rg`, `xs + t`), no ROWOP; their `NpuEwise` parameters are set up in Prepare and Eval fills in only pointers and sizes; `r·γ`, `m·r·γ` and `β − m·r·γ` only for distinct `r` / (`m`, `r`) rows, read back through the B row table (`npu_binary_rows_int8()`); parameters from Prepare |
+| AAML_LAYER_NORM (custom, model rewrite) | `layer_norm.cc`: x = the folded residual ADD with its row sums (EWISE `ROW_SUMS`, pass 6), then SQD row sums; two MEAN-tail lookups, one table for RSQRT(ADD(v, eps)); seven EWISE passes in all (ADD with row sums, SQD row sums, `r·γ`, `m·r·γ`, `β − m·r·γ`, `x·rg`, `xs + t`), no ROWOP; with row sharing, `r` comes straight from the SQD row sum through one Prepare-time table (MEAN tail composed with RSQRT, used only when every reachable `v` is valid) inside the dedup loop; their `NpuEwise` parameters are set up in Prepare and Eval fills in only pointers and sizes; `r·γ`, `m·r·γ` and `β − m·r·γ` only for distinct `r` / (`m`, `r`) rows, read back through the B row table (`npu_binary_rows_int8()`); parameters from Prepare |
 | TRANSPOSE | `npu_transpose_rows_int8()`: strided copies on EWISE (none left in the rewritten model) |
 | RESHAPE | `npu_copy_bytes()` for ≥ 8 KB; `memcpy` otherwise (one tiny one left) |
 | SOFTMAX | `fast_softmax_int8()` → ROWOP; table-driven CPU code as fallback |
@@ -335,8 +335,9 @@ The board runs `Platform/sw/models/bert_medium_int8_fold.tflite`
 pass to its source file. Every pass keeps the outputs byte-identical for
 any input. Passes 1–2 only change memory layout, pass 3 fuses attention,
 pass 4 limits the last layer to the [CLS] row, pass 5 fuses LayerNorms, and
-pass 6 folds the residual ADD in front of each LayerNorm into it, and pass 7
-replaces MULs whose output is the same for every input by constants.
+pass 6 folds the residual ADD in front of each LayerNorm into it, pass 7
+replaces MULs whose output is the same for every input by constants, and
+pass 8 drops a STRIDED_SLICE that copies its whole input in front of an FC.
 1. 32 RESHAPEs between FULLY_CONNECTED and TRANSPOSE are removed. TRANSPOSE
    reads the FC output, or writes the FC input, directly. The patched
    `transpose.cc` derives the 4-D shape from the side that has the
@@ -411,9 +412,14 @@ replaces MULs whose output is the same for every input by constants.
    RESHAPE, MUL) is gone and `AAML_UNIFORM_ATTN` / `AAML_ATTN_PRE` see a
    constant mask. `AAML_UNIFORM_ATTN` then computes its softmax row in
    Prepare. `--no-const` turns this off.
+8. **Identity STRIDED_SLICE** (`pass_slice.cc`). A STRIDED_SLICE with begin
+   0, stride 1 and no dropped element, read only by FULLY_CONNECTED data
+   inputs, is removed and the FCs read its input (FC ignores its input's
+   shape). Here: the classifier's `[:, 0, :]` on the already one-row last
+   layer output. `--no-slice` turns this off.
 
 Unused tensors and buffers are removed (`RemoveUnusedBuffers`). Result:
-358 → 74 ops (79 without pass 7, 96 without passes 6–7).
+358 → 73 ops (74 without pass 8, 79 without passes 7–8, 96 without passes 6–8).
 
 Check: `tools/host_sim/build/host_sim -r N` runs N random inputs (token ids
 uniform over the vocabulary; masks are a leading run of 1s, or random 0/1

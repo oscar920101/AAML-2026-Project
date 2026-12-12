@@ -20,7 +20,9 @@
 // Prepare here), and the two [R]-sized ops ADD / RSQRT, which become one
 // 256-entry table r = RSQRT(ADD(v, eps)) on the CPU. sq itself is never
 // stored: the NPU sums its int8 values per row as it computes them (EWISE
-// row sums), which is all MEAN(sq) needs.
+// row sums), which is all MEAN(sq) needs. When the MEAN tail of sq is a direct
+// table whose every output v is valid for RSQRT, Prepare composes the two
+// tables (row sum -> r), and the row-sharing loop below looks r up itself.
 //
 // Row sharing: row i of rg depends only on r[i], and row i of ms and t only on
 // (m[i], r[i]). These int8 values repeat a lot (for BERT, 4-22 distinct r
@@ -82,6 +84,10 @@ struct OpData {
   MeanTailTable* mean_sq;   // v from the row sums of sq
   int8_t r_of_v[256];       // RSQRT(ADD(v, eps)) for every v
   bool v_ok[256];           // false: ADD(v, eps) is below RSQRT's zero point
+  // r straight from the row sum of sq: r_direct[s - lo] = r_of_v[mean_sq->direct[s - lo]]
+  // (sums clamped to [lo, hi]); only when mean_sq has a direct table and every
+  // v in it is valid, so no row can hit the RSQRT error
+  const int8_t* r_direct;   // nullptr: use mean_sq, r_of_v and v_ok
   tflite::ArithmeticParams p[kNumSteps];
   bool share_rows;          // row sharing on the NPU (see the header comment)
   // NPU launches set up in Prepare (mode, LUT, requantization; the ADD also
@@ -204,6 +210,18 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
       d->r_of_v[(uint8_t)v] = rsqrt[(uint8_t)ve];
     }
   }
+  d->r_direct = nullptr;
+  if (d->mean_sq->direct_len > 0) {
+    const MeanTailTable& t = *d->mean_sq;
+    bool all_ok = true;
+    for (int j = 0; j < t.direct_len; ++j) all_ok &= d->v_ok[(uint8_t)t.direct[j]];
+    if (all_ok) {
+      int8_t* rd = static_cast<int8_t*>(mc->AllocatePersistentBuffer(t.direct_len));
+      TF_LITE_ENSURE(context, rd != nullptr);
+      for (int j = 0; j < t.direct_len; ++j) rd[j] = d->r_of_v[(uint8_t)t.direct[j]];
+      d->r_direct = rd;
+    }
+  }
 
   SquaredDifferenceOpParams(qx, q[kM], q[kSq], &d->p[kSqd]);
   TF_LITE_ENSURE_STATUS(MulOpParams(context, q[kR], QuantOf(gamma), q[kRg], &d->p[kMulRg]));
@@ -296,9 +314,11 @@ DedupTables g_dedup;
 
 // rg, xs, ms, t and y with row sharing (see the header comment). m, r: [R];
 // a, b, c: [R, C] buffers.
+// r: [R], or nullptr to compute it here from the row sums of sq (d.r_direct).
 TfLiteStatus SharedRowsTail(const OpData& d, uint8_t* scratch, const int8_t* x,
                             const int8_t* gamma, const int8_t* beta, const int8_t* m,
-                            const int8_t* r, int8_t* a, int8_t* b, int8_t* c, int8_t* y) {
+                            const int8_t* r, const int32_t* sums, int8_t* a, int8_t* b,
+                            int8_t* c, int8_t* y) {
   const int R = d.rows, C = d.cols;
   int8_t* ur = reinterpret_cast<int8_t*>(scratch + d.off_ur);  // distinct r
   int8_t* um = reinterpret_cast<int8_t*>(scratch + d.off_um);  // m of each distinct pair
@@ -313,14 +333,23 @@ TfLiteStatus SharedRowsTail(const OpData& d, uint8_t* scratch, const int8_t* x,
   }
   const uint32_t tag = (uint32_t)tab.stamp << 16;
   const int cs = d.c_shift;
+  const int8_t* rd = d.r_direct;
+  const int32_t lo = d.mean_sq->lo, hi = d.mean_sq->hi;
   int k1 = 0, k2 = 0;
   for (int i = 0; i < R; ++i) {
-    const uint8_t rv = (uint8_t)r[i];
+    uint8_t rv;
+    if (r) {
+      rv = (uint8_t)r[i];
+    } else {
+      int32_t s = sums[i];
+      s = s < lo ? lo : (s > hi ? hi : s);
+      rv = (uint8_t)rd[s - lo];
+    }
     uint32_t re = tab.r_slot[rv];
     if ((re & 0xffff0000u) != tag) {
       re = tag | (uint32_t)k1;
       tab.r_slot[rv] = re;
-      ur[k1++] = r[i];
+      ur[k1++] = (int8_t)rv;
     }
     const size_t ri = re & 0xffff;
     const uintptr_t rg_row = (uintptr_t)(a + (cs >= 0 ? ri << cs : ri * C));
@@ -437,20 +466,26 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
     fast_row_sums_int8(a, R, C, sums);
   }
   STEP_MARK(g_ln_steps);  // 3: SQD row sums
-  // r = RSQRT(ADD(MEAN(sq), eps)), via v in the same buffer
-  fast_mean_tail_lookup(sums, R, *d.mean_sq, r);
-  for (int i = 0; i < R; ++i) {
-    const uint8_t v = (uint8_t)r[i];
-    if (!d.v_ok[v]) {
-      MicroPrintf("AAML_LAYER_NORM: Rsqrt is only defined for positive values");
-      return kTfLiteError;
+  // r = RSQRT(ADD(MEAN(sq), eps)), via v in the same buffer; with row sharing
+  // and r_direct, the dedup loop computes r itself from the sums
+  const bool r_inline = d.share_rows && d.r_direct != nullptr;
+  if (!r_inline) {
+    fast_mean_tail_lookup(sums, R, *d.mean_sq, r);
+    for (int i = 0; i < R; ++i) {
+      const uint8_t v = (uint8_t)r[i];
+      if (!d.v_ok[v]) {
+        MicroPrintf("AAML_LAYER_NORM: Rsqrt is only defined for positive values");
+        return kTfLiteError;
+      }
+      r[i] = d.r_of_v[v];
     }
-    r[i] = d.r_of_v[v];
+    npu_note_cpu_write(r, R);
   }
-  npu_note_cpu_write(r, R);
-  STEP_MARK(g_ln_steps);  // 4: MEAN tail + RSQRT table -> r
+  STEP_MARK(g_ln_steps);  // 4: MEAN tail + RSQRT table -> r (0 when r_inline)
   STEP_INFO(g_ln_steps, "sh", d.share_rows ? 1 : 0);
-  if (d.share_rows) return SharedRowsTail(d, scratch, x, gamma, beta, m, r, a, b, c, y);
+  if (d.share_rows)
+    return SharedRowsTail(d, scratch, x, gamma, beta, m, r_inline ? nullptr : r, sums, a, b,
+                          c, y);
   // without row sharing, steps 5-9 are rg, xs, ms, t, y
   Step(d, kMulRg, col, r, vec, gamma, full, a);  // a = rg (sq is done)
   STEP_MARK(g_ln_steps);

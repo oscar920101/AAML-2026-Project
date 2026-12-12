@@ -78,7 +78,8 @@ Please specify any additional comment you want the TAs to know when grading your
     - When the mask tensor is uniform, the chain is a single 256-entry table
       lookup per score, tabulated with TFLM's MUL/ADD arithmetic. The mask is
       always uniform with this model's quantization: the mask's own
-      `MUL(·, −10000)` returns one value for every input.
+      `MUL(·, −10000)` returns one value for every input. Since pass 7 the
+      mask is a constant tensor, so Prepare builds this table.
     - Otherwise the CPU evaluates the chain per element.
   - **[CLS] row in the last layer.** The classifier reads only row 0 of the
     last encoder output. The 24 row-wise ops after the last attention
@@ -110,11 +111,14 @@ Please specify any additional comment you want the TAs to know when grading your
     removes the ops that only fed it (CAST, SUB, QUANTIZE, RESHAPE). The
     model's mask input is still there and still written by the runner, but
     no op reads it; the outputs are unchanged for any mask.
+  - **Identity slice (pass 8).** After the [CLS] pass the last encoder
+    output already has one row, so the classifier's STRIDED_SLICE copies it
+    unchanged; the pooler FC reads it directly and the slice is removed.
   - All fused ops get the parameters of the ops they replace from
     `op_params.{h,cc}`, which calls the same TFLM functions as the stock
     kernels (SQUARED_DIFFERENCE and RSQRT share that code with their stock
     kernels).
-  - The rewritten model has 74 ops instead of 358, and its tensor buffers
+  - The rewritten model has 73 ops instead of 358, and its tensor buffers
     are 16-byte aligned (the converter's were 4-byte aligned).
   - Check: `tools/host_sim` with `-r N` runs N random inputs (random token
     ids; masks with a leading run of 1s or random 0/1). The original and the

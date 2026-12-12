@@ -41,6 +41,7 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
 | 29 | 2026-12-11 | exp/safe95 → main | Clock 95 MHz (`platform_config.h`) for timing margin, user's decision: the basic score comes first. | 64,105,941 (674 ms) | 95 MHz | +0.267 ns clean clone (`out_v20_95.bit`) | Kept (user's decision, although slower than 666 ms): 5/5 PASS; repeated runs A, A, B, A all 5/5 PASS on one programming; CPU stress test matched; spec check clean. Rounds 27–29 merged together. |
 | 30 | 2026-12-12 | exp/add-ln | Model rewrite pass 6: the residual ADD in front of each of the 17 LayerNorms is folded into `AAML_LAYER_NORM` (version 2, inputs a, b, γ, β, eps). The ADD runs on EWISE with `NPU_EW_ROW_SUMS`, so it writes x and its row sums in one pass and the separate x row-sum pass is gone (`npu_binary_int8_row_sums()`). `layer_norm.o` added to the linker hot list. Step timing now behind its own `STEP_PROFILE` flag. 96 → 79 ops. | 62,417,476 (657 ms) | 95 MHz | +0.267 ns (same bitstream, no RTL change) | 5/5 PASS, −2.5% (main 674 ms; 675 ms re-measured the same day). Host sim identical on 100 random inputs, CPU fallback identical too. Kept: merged to main (8ec3031). |
 | 31 | 2026-12-12 | exp/sw-overhead (local only) | Software overhead: model rewrite pass 7 folds the attention mask's `MUL(·, −10000)` (int8 output 127 for all 256 inputs) into a constant and removes the mask chain (CAST, SUB, QUANTIZE, RESHAPE, MUL); `AAML_UNIFORM_ATTN` computes its softmax row in Prepare when the mask is constant; GATHER in one EWISE launch (B row table); LayerNorm's seven EWISE launches set up in Prepare (`npu_binary_plan()` / `npu_binary_setup()`), shift instead of multiply in the dedup. 79 → 74 ops. | 60,348,210 (635 ms) | 95 MHz | +0.267 ns (same bitstream, no RTL change) | 5/5 PASS, −3.3% (main 657 ms). Host sim identical on 100 random inputs. Not pushed (local experiment). |
+| 32 | 2026-12-12 | exp/sw-overhead (local only) | Model rewrite pass 8 removes the identity STRIDED_SLICE in front of the pooler FC (74 → 73 ops); `AAML_ATTN_PRE` builds its table in Prepare when the mask is constant (it was built in the first sample's Invoke); LayerNorm looks up r straight from the SQD row sum (MEAN tail composed with RSQRT in Prepare) inside the dedup loop. | 60,087,169 (632 ms) | 95 MHz | +0.267 ns (same bitstream, no RTL change) | 5/5 PASS, −0.4% vs round 31 (635 ms), −3.8% vs main (657 ms). Host sim identical on 100 random inputs. Not pushed (local experiment). |
 
 ## Notes
 
@@ -731,6 +732,36 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
     SOFTMAX 0.30 M, ATTN_PRE 0.19 M, UNIFORM_ATTN 0.17 M, GATHER 41 K
     (NPU 29 K), STRIDED_SLICE 20 K (2 calls), TANH 10 K, DEQUANTIZE 7 K.
     NPU busy 11.06 M; EWISE 238 calls, 0 fallbacks.
+- Round 32 (small software items, exp/sw-overhead, local only).
+  - **Profile before (round 31, sample 1).** See round 31; LayerNorm steps
+    (separate STEP_PROFILE run, 15 R = 125 calls, cycles per call): add with
+    row sums 40.6 K (CPU 2.2 K), MEAN tail → m 4.4 K, SQD row sums 23.8 K
+    (CPU 1.3 K), MEAN tail + RSQRT → r 6.6 K, dedup 14.9 K, rg 4.1 K, ms
+    12.7 K, t 13.2 K, xs 38.6 K, y 38.9 K (each launch now ≈ 1 K of CPU).
+    Ops run once per sample still cost 6–10 K each (DEQUANTIZE of 2 values
+    6.7 K, TANH 10 K, each STRIDED_SLICE 10 K), mostly cold code.
+  - **Pass 8 (`pass_slice.cc`).** A STRIDED_SLICE with begin 0 and stride 1
+    on every axis and as many output as input elements copies its input.
+    When only FULLY_CONNECTED data inputs read it, they read its input and
+    the slice is removed (TFLM's FC never uses the input shape). Here: the
+    classifier's `[:, 0, :]` of the one-row last layer. `--no-slice` gives
+    the round-31 model byte for byte.
+  - **ATTN_PRE.** The table G_m was built in Eval on the first call (2 × 256
+    chain evaluations in sample 0). With a constant, single-valued mask
+    Prepare builds it and Eval skips the per-call uniformity check.
+  - **LayerNorm r.** When the MEAN tail of sq has a direct table and every v
+    in it passes the RSQRT check, Prepare composes the tables (row sum → r);
+    the dedup loop then reads r from the SQD row sums itself, and the
+    separate r pass is gone. Otherwise the old path (and its error check)
+    runs.
+  - **Board** (main's bitstream): 5/5 PASS, 60,087,169 cycles (11,977,202 /
+    11,902,193 / 11,994,009 / 12,061,042 / 12,152,723), **632 ms**. Against
+    round 31: sample 0 −205 K (the ATTN_PRE tables), samples 1–4 −11 to
+    −17 K each, less than the ≈ 80 K estimated for the r merge plus the
+    slice (code placement moves totals by about ±1%, so the steady-state
+    part is within noise).
+  - Checked and dropped: on-chip B rows for `x·rg` / `xs + t` is round 24
+    (block load not overlapped; writes at ≈ 2.6 B/cycle bound the passes).
 - Findings 2026-12-09 night (not implemented):
   - **Padding skip is not exact for this model.** SUB(1, mask) has scale
     39.2 / zp 127, so mask 0 and mask 1 quantize to the same value (127). The

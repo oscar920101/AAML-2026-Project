@@ -34,6 +34,10 @@ int FoldResidualAdds(Graph& G);
 // value becomes a constant tensor; ops left without readers are removed.
 int FoldConstantMuls(Graph& G);
 
+// pass_slice.cc, pass 8: a STRIDED_SLICE that copies its whole input is
+// removed when only FULLY_CONNECTED data inputs read it.
+int RemoveIdentitySlices(Graph& G);
+
 // cleanup.cc
 size_t RemoveUnusedTensors(ModelT& m);
 size_t RemoveUnusedBuffers(ModelT& m);

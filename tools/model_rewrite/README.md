@@ -20,6 +20,7 @@ rewritten one on random inputs in the host simulation.
 | `pass_cls_row.cc` | pass 4 |
 | `pass_layernorm.cc` | passes 5–6 |
 | `pass_const.cc` | pass 7 (uses TFLM's `QuantizeMultiplier` and reference MUL, built from the TFLM tree) |
+| `pass_slice.cc` | pass 8 |
 | `cleanup.cc` | removes unused tensors and buffers, remaps indices |
 | `list_ops.py` | prints a model's ops and tensors (`pip install tflite`) |
 
@@ -72,6 +73,14 @@ rewritten one on random inputs in the host simulation.
    which also removes the CAST, SUB, QUANTIZE and RESHAPE in front of it.
    The model's mask input stays (unused). `--no-const` turns this off (the
    output is then the round-30 model byte for byte).
+8. **Identity STRIDED_SLICEs.** A STRIDED_SLICE with begin 0 and stride 1 on
+   every axis and as many output as input elements copies its input byte for
+   byte. When only FULLY_CONNECTED data inputs read it (TFLM's FC takes the
+   batch count from its output shape and the depth from the filter, never
+   the input shape), they read the slice's input instead and the slice is
+   removed. Here: the classifier's `[:, 0, :]` on the one-row output of the
+   last layer (after pass 4). `--no-slice` turns this off (the output is then
+   the round-31 model byte for byte).
 
 Only single-consumer intermediates are folded. Unused tensors and buffers are
 removed at the end.

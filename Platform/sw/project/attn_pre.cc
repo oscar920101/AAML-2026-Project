@@ -11,7 +11,8 @@
 // constant for any input), C is one table lookup per element: a single NPU
 // elementwise pass with LA = G_m, LB = 0 and an identity requantization
 // (MBQM(x, 2^30, 1) = x), instead of three passes. Otherwise the CPU evaluates
-// the chain per element.
+// the chain per element. When the mask is a constant tensor (model rewrite
+// pass 7), Prepare builds the table, so Eval does not check or build it.
 //
 // inputs: S [.., T], mask (T elements), c1, c2 (scalars); output C (shape of S)
 // custom_options (little endian): u8 version (1), u8 0, u16 0,
@@ -39,6 +40,7 @@ struct OpData {
   tflite::ArithmeticParams p1, p2; // the two ADDs
   int32_t* lut;                    // 512 int32: G_m, then 256 zeros
   int lut_mask;                    // m the table holds, -1 = none
+  bool mask_fixed;                 // mask is a constant tensor with one value
 };
 
 void* Init(TfLiteContext* context, const char* buffer, size_t length) {
@@ -105,6 +107,19 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
   d->lut = reinterpret_cast<int32_t*>(((uintptr_t)raw + 31) & ~(uintptr_t)31);
   memset(d->lut, 0, 512 * 4);
   d->lut_mask = -1;
+  // a constant mask with one value (model rewrite pass 7): build the table now
+  d->mask_fixed = false;
+  if (tflite::IsConstantTensor(mask)) {
+    bool same = true;
+    for (int j = 1; j < d->T; ++j) same &= mask->data.int8[j] == mask->data.int8[0];
+    if (same) {
+      const int8_t m0 = mask->data.int8[0];
+      for (int v = 0; v < 256; ++v) d->lut[v] = Chain(*d, (int8_t)v, m0);
+      npu_cache_clean(d->lut, 512 * 4);
+      d->lut_mask = (uint8_t)m0;
+      d->mask_fixed = true;
+    }
+  }
 
   mc->DeallocateTempTfLiteTensor(scores);
   mc->DeallocateTempTfLiteTensor(mask);
@@ -121,8 +136,11 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
   int8_t* C = tflite::micro::GetTensorData<int8_t>(tflite::micro::GetEvalOutput(context, node, 0));
   const int T = d.T, rows = d.n / T;
 
-  bool uniform = true;
-  for (int j = 1; j < T; ++j) uniform &= mask[j] == mask[0];
+  bool uniform = d.mask_fixed;
+  if (!uniform) {
+    uniform = true;
+    for (int j = 1; j < T; ++j) uniform &= mask[j] == mask[0];
+  }
 
   if (uniform && T <= NPU_EW_MAX_COLS && rows <= NPU_EW_MAX_ROWS) {
     const int m0 = (uint8_t)mask[0];
