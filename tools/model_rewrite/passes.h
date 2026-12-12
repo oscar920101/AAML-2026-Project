@@ -38,6 +38,10 @@ int FoldConstantMuls(Graph& G);
 // removed when only FULLY_CONNECTED data inputs read it.
 int RemoveIdentitySlices(Graph& G);
 
+// pass_attnsm.cc, pass 9: AAML_ATTN_PRE -> SOFTMAX becomes AAML_ATTN_PRE
+// version 2 (output = the softmax).
+int FoldAttnSoftmax(Graph& G);
+
 // cleanup.cc
 size_t RemoveUnusedTensors(ModelT& m);
 size_t RemoveUnusedBuffers(ModelT& m);

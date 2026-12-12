@@ -89,6 +89,7 @@
 // registers: X_ADDR, X_STRIDE, Y_ADDR, Y_STRIDE, B_ADDR=lut, FLAGS, M, N
 #define NPU_RO_SOFTMAX 0u
 #define NPU_RO_ROWSUM 1u
+#define NPU_RO_REMAP 32u  // flag: input bytes through G (256 bytes after the 512 table words)
 #define NPU_RO_MAX_ROWS 4095
 #define NPU_RO_MAX_COLS 2048
 #define NPU_RO_SOFTMAX_MAX_COLS 511  // keeps sum < 2^28 when S <= 2^19
@@ -146,8 +147,8 @@ struct NpuRowop {
   const int8_t* x; uint32_t x_stride; bool x_const;
   void* y; uint32_t y_stride;
   int rows, cols;
-  uint32_t mode;           // NPU_RO_SOFTMAX / NPU_RO_ROWSUM
-  const int32_t* lut;      // 512 entries, already written back to memory
+  uint32_t mode;           // NPU_RO_SOFTMAX / NPU_RO_ROWSUM, | NPU_RO_REMAP
+  const int32_t* lut;      // 512 entries (576 with NPU_RO_REMAP), already written back
 };
 // Launch a row operation and wait for it (handles D-cache maintenance).
 void npu_rowop(const NpuRowop& r);

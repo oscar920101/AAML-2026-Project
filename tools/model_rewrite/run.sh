@@ -12,6 +12,6 @@ mkdir -p build
 g++ -O2 -std=c++17 -I"$SRC" -I"$SRC/third_party/flatbuffers/include" \
     -I"$SRC/third_party/gemmlowp" -I"$SRC/third_party/ruy" \
     -o build/rewrite_model main.cc pass_layout.cc pass_attention.cc pass_cls_row.cc \
-    pass_layernorm.cc pass_const.cc pass_slice.cc cleanup.cc \
+    pass_layernorm.cc pass_const.cc pass_slice.cc pass_attnsm.cc cleanup.cc \
     "$SRC/tensorflow/lite/kernels/internal/quantization_util.cc"
 ./build/rewrite_model "$@" "$M/bert_medium_int8.tflite" "$OUT"

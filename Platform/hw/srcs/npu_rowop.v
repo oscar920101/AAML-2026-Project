@@ -13,6 +13,10 @@
 //   Y[r*ys + c] = min(RDBPOT(SRDHM(scale, E[d_c]), sh) - 128, 127)
 // mode 1 ROWSUM:
 //   sum = sum_c S[(uint8)X[r][c]];  int32 sum stored at Y + r*ys
+// Input remap (flags[5]): every input byte x is replaced by G[(uint8)x]
+//   before the row max and the buffer, for both modes. G (256 bytes) follows
+//   the tables: LUT_ADDR + 2048 .. +2303, G[v] = byte (v & 3) of word v >> 2.
+//   So SOFTMAX(G[X]) is computed in one pass (G: a fused elementwise chain).
 //
 // Per row: load (overlapped with the previous rows), SUM 4 elements/cycle,
 // RECIP ~45 cycles, OUT 2 elements/cycle. The reader tag 7 is used for all
@@ -28,7 +32,7 @@ module npu_rowop (
     input      [31:0] cfg_y_addr,
     input      [31:0] cfg_y_stride,
     input      [31:0] cfg_lut_addr,
-    input      [31:0] cfg_flags,     // [0] 1 = ROWSUM, 0 = SOFTMAX; [4] keep LUT
+    input      [31:0] cfg_flags,     // [0] 1 = ROWSUM, 0 = SOFTMAX; [4] keep LUT; [5] remap
     input      [31:0] cfg_m,
     input      [31:0] cfg_n,
     // read engine
@@ -53,6 +57,7 @@ module npu_rowop (
 
     reg        busy;
     reg        rowsum;
+    reg        remap;      // input bytes go through G
     reg [11:0] M;          // rows
     reg [11:0] N;          // cols (1..2048)
     reg [ 9:0] NW;         // words per row  = ceil(N/4)
@@ -86,7 +91,8 @@ module npu_rowop (
                 rq_tag <= TAG_R;
                 if (!cfg_flags[4]) begin
                     rqs <= RQ_LUT;
-                    rq_valid <= 1'b1; rq_addr <= cfg_lut_addr; rq_len <= 20'd2048;
+                    rq_valid <= 1'b1; rq_addr <= cfg_lut_addr;
+                    rq_len <= cfg_flags[5] ? 20'd2304 : 20'd2048;
                 end else begin
                     rqs <= RQ_ROWS;
                 end
@@ -114,7 +120,7 @@ module npu_rowop (
     // ------------------------------------------------------------------
     // loader: LUT words, then row words into a 2-slot buffer; row max
     // ------------------------------------------------------------------
-    reg [ 8:0] ll_i;
+    reg [ 9:0] ll_i;             // LUT word: E 0..255, S 256..511, G 512..575
     reg        lut_ready;
     reg [ 9:0] ld_i;
     reg [11:0] ld_row;
@@ -129,8 +135,19 @@ module npu_rowop (
     (* ram_style = "distributed" *) reg [31:0] lut_s2 [0:255];
     (* ram_style = "distributed" *) reg [31:0] lut_s3 [0:255];
     wire lut_we = rd_valid && rd_tag == TAG_R && !lut_ready && busy;
+    // G: one 64-word copy per byte lane of the remap stage
+    (* ram_style = "distributed" *) reg [31:0] lut_g0 [0:63];
+    (* ram_style = "distributed" *) reg [31:0] lut_g1 [0:63];
+    (* ram_style = "distributed" *) reg [31:0] lut_g2 [0:63];
+    (* ram_style = "distributed" *) reg [31:0] lut_g3 [0:63];
     always @(posedge clk) begin
-        if (lut_we) begin
+        if (lut_we && ll_i[9]) begin
+            lut_g0[ll_i[5:0]] <= rd_data; lut_g1[ll_i[5:0]] <= rd_data;
+            lut_g2[ll_i[5:0]] <= rd_data; lut_g3[ll_i[5:0]] <= rd_data;
+        end
+    end
+    always @(posedge clk) begin
+        if (lut_we && !ll_i[9]) begin
             if (!ll_i[8]) begin
                 lut_e0[ll_i[7:0]] <= rd_data; lut_e1[ll_i[7:0]] <= rd_data;
             end else begin
@@ -158,11 +175,30 @@ module npu_rowop (
     // last word) are both computed, and ld_last only picks one at the end
     // (timing, 100 MHz: the ld_i == NWm1 compare used to mask the bytes in
     // front of the compare tree).
+    // Remap stage: row words are registered once (through G when remap is
+    // set) before the loader and the row max see them. LUT words do not pass
+    // through it, and G is complete before the first row word arrives (the
+    // tables come first in the same stream).
+    function [7:0] g_byte; input [31:0] w; input [1:0] s;
+        g_byte = w >> {s, 3'b000};
+    endfunction
+    wire [31:0] g_map = {g_byte(lut_g3[rd_data[31:26]], rd_data[25:24]),
+                         g_byte(lut_g2[rd_data[23:18]], rd_data[17:16]),
+                         g_byte(lut_g1[rd_data[15:10]], rd_data[ 9: 8]),
+                         g_byte(lut_g0[rd_data[ 7: 2]], rd_data[ 1: 0])};
+    reg        rv_v;     // rv_d holds a row word
+    reg [31:0] rv_d;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) rv_v <= 1'b0;
+        else        rv_v <= rd_valid && rd_tag == TAG_R && busy && lut_ready && !start;
+    end
+    always @(posedge clk) rv_d <= remap ? g_map : rd_data;
+
     wire        ld_last = (ld_i == NWm1);   // NWm1 = NW - 1, registered (timing)
-    wire signed [7:0] lb0 = rd_data[ 7: 0];
-    wire signed [7:0] lb1 = rd_data[15: 8];
-    wire signed [7:0] lb2 = rd_data[23:16];
-    wire signed [7:0] lb3 = rd_data[31:24];
+    wire signed [7:0] lb0 = rv_d[ 7: 0];
+    wire signed [7:0] lb1 = rv_d[15: 8];
+    wire signed [7:0] lb2 = rv_d[23:16];
+    wire signed [7:0] lb3 = rv_d[31:24];
     wire signed [7:0] tb1 = tmask[1] ? lb1 : 8'sh80;
     wire signed [7:0] tb2 = tmask[2] ? lb2 : 8'sh80;
     wire signed [7:0] tb3 = tmask[3] ? lb3 : 8'sh80;
@@ -180,7 +216,7 @@ module npu_rowop (
     reg               lw_slot;    // ...of buffer slot ld_row[0]
     reg  signed [7:0] lw_max;     // max of its valid bytes
     wire signed [7:0] lcur = (lw_first || lw_max > lmax) ? lw_max : lmax;
-    wire              ld_word = rd_valid && rd_tag == TAG_R && busy && lut_ready && !start;
+    wire              ld_word = rv_v && !start;
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -208,14 +244,15 @@ module npu_rowop (
             if (start) begin
                 ll_i <= 0; ld_i <= 0; ld_row <= 0;
                 lut_ready <= cfg_flags[4];
-            end else if (rd_valid && rd_tag == TAG_R && busy) begin
-                if (!lut_ready) begin
-                    ll_i <= ll_i + 9'd1;
-                    if (ll_i == 9'd511) lut_ready <= 1'b1;
-                end else begin
+            end else begin
+                if (lut_we) begin
+                    ll_i <= ll_i + 10'd1;
+                    if (ll_i == (remap ? 10'd575 : 10'd511)) lut_ready <= 1'b1;
+                end
+                if (ld_word) begin
                     buf_we <= 1'b1;
                     buf_wa <= {ld_row[0], ld_i[8:0]};
-                    buf_wd <= rd_data;
+                    buf_wd <= rv_d;
                     if (ld_last) begin
                         ld_i <= 0;
                         ld_row <= ld_row + 12'd1;
@@ -545,12 +582,13 @@ module npu_rowop (
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             busy <= 1'b0; done <= 1'b0; fin_cnt <= 0;
-            rowsum <= 0; M <= 0; N <= 0; NW <= 0; NWm1 <= 0; NP <= 0; tmask <= 0;
+            rowsum <= 0; remap <= 0; M <= 0; N <= 0; NW <= 0; NWm1 <= 0; NP <= 0; tmask <= 0;
         end else begin
             done <= 1'b0;
             if (start) begin
                 busy <= 1'b1; fin_cnt <= 0;
                 rowsum <= cfg_flags[0];
+                remap  <= cfg_flags[5];
                 M  <= cfg_m[11:0];
                 N  <= cfg_n[11:0];
                 NW <= (cfg_n[11:0] + 12'd3) >> 2;

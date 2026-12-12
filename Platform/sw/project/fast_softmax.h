@@ -19,6 +19,10 @@
 // of the first Invoke (optional; fast_softmax_int8 builds missing ones).
 void fast_softmax_prewarm(const tflite::SoftmaxParams& params);
 
+// The NPU ROWOP table for these parameters (E = dst[0..255], S = dst[256..511]),
+// the same values fast_softmax_int8 uses; for kernels that extend the table.
+void fast_softmax_copy_tables(const tflite::SoftmaxParams& params, int32_t* dst);
+
 // outer rows of 'depth' elements each, int8 in and out
 void fast_softmax_int8(const tflite::SoftmaxParams& params, int outer, int depth,
                        const int8_t* in, int8_t* out);

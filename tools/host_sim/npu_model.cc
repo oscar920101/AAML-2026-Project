@@ -3,6 +3,7 @@
 // Replaces the CUSTOM-0 instruction (software_cfu_raw) on non-RISC-V builds.
 // Addresses are host pointers here; on the board they are DDR addresses.
 // =============================================================================
+#include <vector>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -130,8 +131,16 @@ void run_rowop() {
   }
   const int32_t* E = lut;
   const int32_t* S = lut + 256;
+  // NPU_RO_REMAP: every input byte v becomes G[(uint8)v], G = the 256 bytes
+  // after the 512 table words (npu_rowop.v)
+  const uint8_t* G = (const uint8_t*)(lut + 512);
+  std::vector<int8_t> mapped((flags & NPU_RO_REMAP) ? cols : 0);
   for (int r = 0; r < rows; ++r) {
     const int8_t* in = x + (size_t)r * xs;
+    if (flags & NPU_RO_REMAP) {
+      for (int c = 0; c < cols; ++c) mapped[c] = (int8_t)G[(uint8_t)in[c]];
+      in = mapped.data();
+    }
     if (flags & NPU_RO_ROWSUM) {
       uint32_t s = 0;
       for (int c = 0; c < cols; ++c) s += (uint32_t)S[(uint8_t)in[c]];

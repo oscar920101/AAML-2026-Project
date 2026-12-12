@@ -176,6 +176,8 @@ struct RCase {
   uint32_t xmis, ymis;
   int lshift;        // softmax input_left_shift
   bool flat_row;     // make row 0 constant (largest possible sum)
+  int remap = 0;     // 1: input bytes through a random table G (flags[5]);
+                     // 2: G = a monotone chain-like table (ATTN_PRE + SOFTMAX)
 };
 
 static int32_t get_reciprocal(int32_t x, int x_integer_digits, int* num_bits_over_unit) {
@@ -198,6 +200,12 @@ static int gen_rowop(FILE* fc, FILE* fe, std::uniform_int_distribution<int>& b8)
       {true,   125, 512, 0, 0, 0, 0, 0, false},   // MEAN row sums
       {true,     9, 2048, 7, 4, 1, 0, 0, false},  // max cols, padded
       {true,     5,   3, 2, 8, 3, 2, 0, false},
+      // input remap
+      {false,  250, 125, 0, 0, 0, 0, 20, false, 2},  // BERT ATTN_PRE + softmax
+      {false,    7,  13, 4, 6, 3, 1, 23, false, 1},  // odd sizes / alignment
+      {false,    3,   1, 0, 0, 0, 2, 18, false, 1},  // single column
+      {false,    4, 511, 0, 0, 1, 0, 22, true, 2},   // largest row
+      {true,     9, 300, 7, 4, 1, 0, 0, false, 1},   // rowsum through G
   };
   using FixedPointScaledDiff = gemmlowp::FixedPoint<int32_t, 5>;
   for (size_t ci = 0; ci < cs.size(); ++ci) {
@@ -208,7 +216,7 @@ static int gen_rowop(FILE* fc, FILE* fe, std::uniform_int_distribution<int>& b8)
     const uint32_t x = alloc(xlen, c.xmis);
     const uint32_t ylen = (c.rows - 1) * ys + (c.rowsum ? 4 : c.cols);
     const uint32_t yg = alloc(ylen + 16, c.ymis), y = yg + 8;
-    const uint32_t lut = alloc(2048, 0);
+    const uint32_t lut = alloc(2304, 0);
     // softmax inputs cluster near the max (like attention scores)
     std::uniform_int_distribution<int> near(60, 127);
     for (uint32_t i = 0; i < xlen; ++i)
@@ -237,10 +245,22 @@ static int gen_rowop(FILE* fc, FILE* fe, std::uniform_int_distribution<int>& b8)
         mem[lut + 4 * i + j] = (uint8_t)(E[i] >> (8 * j));
         mem[lut + 1024 + 4 * i + j] = (uint8_t)(S[i] >> (8 * j));
       }
+    // G[v] at lut + 2048 + v (word v/4, byte v%4); identity when not remapping
+    uint8_t G[256];
+    for (int v = 0; v < 256; ++v) {
+      if (c.remap == 1) G[v] = (uint8_t)b8(rng);
+      else if (c.remap == 2) {  // non-decreasing in the int8 value, like G_m
+        const int sv = (int8_t)v;
+        G[v] = (uint8_t)(int8_t)(sv / 3 + 40 > 127 ? 127 : sv / 3 + 40);
+      } else G[v] = (uint8_t)v;
+      mem[lut + 2048 + v] = c.remap ? G[v] : (uint8_t)b8(rng);  // junk when unused
+    }
 
     std::vector<uint8_t> yr(mem.begin() + yg, mem.begin() + yg + ylen + 16);
+    std::vector<uint8_t> row(c.cols);
     for (int r = 0; r < c.rows; ++r) {
-      const uint8_t* in = &mem[x + r * xs];
+      for (int k = 0; k < c.cols; ++k) row[k] = G[mem[x + r * xs + k]];
+      const uint8_t* in = row.data();
       if (c.rowsum) {
         uint32_t s = 0;
         for (int k = 0; k < c.cols; ++k) s += (uint32_t)S[in[k]];
@@ -264,15 +284,15 @@ static int gen_rowop(FILE* fc, FILE* fe, std::uniform_int_distribution<int>& b8)
         yr[8 + r * ys + k] = (uint8_t)(v > 127 ? 127 : v);
       }
     }
-    const uint32_t flags = c.rowsum ? 1u : 0u;
+    const uint32_t flags = (c.rowsum ? 1u : 0u) | (c.remap ? 32u : 0u);
     uint32_t regs[18] = {MEM_BASE + x, (uint32_t)xs, 0, 0, MEM_BASE + y, (uint32_t)ys,
                          MEM_BASE + lut, flags, (uint32_t)c.rows, 0, (uint32_t)c.cols,
                          0, 0, 0, 0, 0, 0, 0};
     for (int i = 0; i < 18; ++i) fprintf(fc, "%08x\n", regs[i]);
     fprintf(fc, "%08x\n%08x\n%08x\n", yg, ylen + 16, 3u);
     for (uint8_t v : yr) fprintf(fe, "%02x\n", v);
-    printf("rowop case %zu: %s rows=%d cols=%d\n", ci, c.rowsum ? "rowsum" : "softmax", c.rows,
-           c.cols);
+    printf("rowop case %zu: %s%s rows=%d cols=%d\n", ci, c.rowsum ? "rowsum" : "softmax",
+           c.remap ? " remap" : "", c.rows, c.cols);
   }
   return (int)cs.size();
 }

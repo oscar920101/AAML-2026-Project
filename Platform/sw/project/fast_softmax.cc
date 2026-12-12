@@ -73,6 +73,14 @@ inline int32_t rdbpot_pos(int32_t x, int e) {
 
 void fast_softmax_prewarm(const tflite::SoftmaxParams& params) { get_tables(params); }
 
+void fast_softmax_copy_tables(const tflite::SoftmaxParams& params, int32_t* dst) {
+  const SoftmaxTables* t = get_tables(params);
+  for (int d = 0; d < 256; ++d) {
+    dst[d] = t->e[d];
+    dst[256 + d] = t->s[d];
+  }
+}
+
 void fast_softmax_int8(const tflite::SoftmaxParams& params, int outer, int depth,
                        const int8_t* in, int8_t* out) {
   const SoftmaxTables* t = get_tables(params);
