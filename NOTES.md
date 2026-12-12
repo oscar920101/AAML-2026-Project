@@ -48,6 +48,7 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
 | 36 | 2026-12-12 | exp/ln-fuse2 (local only) | Fused LayerNorm mode: the SQD row r − 1 is issued quad by quad interleaved with ADD row r (two element counters, two row accumulators, alternating priority), so the writes of x are spread instead of bursting. | 56,646,415 (596 ms) | 95 MHz | +0.093 ns fresh clone (WHS +0.010 ns) | 5/5 PASS, −1.2% vs round 35 (603 ms), −9.3% vs main. hw_sim 64/64 (STALL 0 and 1). Software unchanged. Small slack (worst paths: D-cache `idx_cpu_w1` → `dcache_data_vld_o`, NPU read data fanout; not changed logic). Not pushed (local experiment). |
 | 37 | 2026-12-12 | exp/brow-reuse (local only) | EWISE B row table: a row whose table entry equals the previous row's is not loaded again; it reads the buffer slot of that load (a 4-entry FIFO gives each row its load). Helps LayerNorm `x · rg` (rows of one r are often adjacent) and GATHER. | 56,166,338 (591 ms) | 95 MHz | +0.064 ns fresh clone (WHS +0.006 ns) | 5/5 PASS, −0.8% vs round 36 (596 ms), −10.0% vs main. hw_sim 69/69 (STALL 0 and 1). Software unchanged. Small slack (worst: CPU EX_MEM → EX compare, GEMM xv fanout; not changed logic). Not pushed (local experiment). |
 | 38 | 2026-12-12 | exp/ln-chain (local only) | EWISE chain mode (flags[9]): LayerNorm `xs = x · rg` and `y = xs + t` in one launch; xs stays in the on-chip x buffer, the t rows come through the row table (2R entries: rg rows, then t rows) on tag T into a 4-slot C buffer, and the ADD uses LA2/LB2 and the second requant set. | 54,188,560 (570 ms) | 95 MHz | **−0.008 ns** fresh clone (WHS +0.009 ns) | 5/5 PASS, −3.5% vs round 37 (591 ms), −13.2% vs main. hw_sim 79/79 (STALL 0 and 1); host sim identical on 100 inputs. **Fails timing** by 8 ps on one CPU D-cache path (`idx_alt` → `dcache_data_vld_o`, logic not changed; LUT 52,389 = 82.6%). Not usable as a submission yet. Not pushed. |
+| 38b | 2026-12-12 | exp/ln-chain-t (local only) | Round 38 plus timing fixes. D-cache (`dcache_pro.v`): `data_vld` and the `ns == IDLE` term for `idx_cpu_w0/w1` are rewritten with the tag compare results entering last (same functions, checked by enumeration). EWISE: one adder for the Y segment address. | 54,184,551 (570 ms) | 95 MHz | +0.240 ns fresh clone (WHS +0.004 ns) | 5/5 PASS, −3.6% vs round 37 (591 ms), −13.2% vs main (657 ms). hw_sim 79/79 (STALL 0 and 1), STRESS_MATCH, RERUN_OK (4 runs 5/5). Not pushed. |
 
 ## Notes
 
@@ -948,6 +949,28 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
     2. Shorten the D-cache `dcache_data_vld_o` path (CPU microarchitecture,
        allowed).
     3. Accept that it is 8 ps short and keep round 37.
+- Round 38b (timing fixes for round 38, exp/ln-chain-t, local only).
+  - **Rules.** The spec only requires "Your slacks must be non-negative".
+    The TA answer of 12/03 (`docs/TA_QA.md`) allows CPU microarchitecture
+    changes, including pipeline and cache. Neither change touches mcycle,
+    AXI, the memory map, `.xdc` or `build_SoC.tcl`. Added to README.
+  - **Step 1 (`64a289c`).**
+    - `dcache_data_vld_o` is now fed from `data_vld_f`. Its early terms are
+      `dv_x` (IDLE, flush/writeback, no walk), `dv_z` (IDLE, read/write
+      request) and `dv_y` (the rest). Only `match0/1` and `dty_0/1` come
+      late.
+    - EWISE `mq_addr` uses one adder.
+    - Fresh clone: WNS −0.199 ns. The worst path moved to tag compare →
+      `ns == IDLE` → `idx_cpu_w0/w1`, plus a CPU EX branch → redirect path
+      at −0.036 ns (placement noise).
+  - **Step 2.**
+    - `idx_cpu_w0/w1` take `ns_idle_f`, written the same way. The check
+      enumerated 8,126,464 combinations of state and inputs.
+    - Fresh clone: **WNS +0.240 ns**, WHS +0.004 ns, LUT 52,355
+      (`bits/chaint95.bit`).
+  - **Board.** golden 5/5, 54,184,551 cycles, **570 ms**. `cpu_stress`
+    STRESS_MATCH. `rerun_test.sh` RERUN_OK (4 runs, all 5/5, 570 ms).
+    hw_sim 79/79 with STALL 0 and 1.
 - Findings 2026-12-09 night (not implemented):
   - **Padding skip is not exact for this model.** SUB(1, mask) has scale
     39.2 / zp 127, so mask 0 and mask 1 quantize to the same value (127). The

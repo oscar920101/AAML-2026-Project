@@ -232,6 +232,12 @@ Please specify any additional comment you want the TAs to know when grading your
   - `PipelineCtrl.v`: the instruction-request signal no longer waits for
     the redirect flush; the queues already drop anything fetched in that
     cycle (flush wins over pop).
+  - `dcache_pro.v` (added with the EWISE chain mode, a larger NPU):
+    `data_vld` (the registered `dcache_data_vld_o`) and the `ns == IDLE`
+    term that sets `idx_cpu_w0/w1` are written as state and request terms
+    combined with the tag compare results at the end, instead of going
+    through the next-state logic. Both are the same Boolean functions as
+    before (checked by enumerating every state and input combination).
 - **CPU changes for 90 MHz (timing only, same instruction behavior):**
   - `SDPBRAMD.v` (D-cache data RAM): the read-during-write bypass registers
     the address match and the write enable separately and ANDs them after
