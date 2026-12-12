@@ -43,6 +43,8 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
 | 31 | 2026-12-12 | exp/sw-overhead (local only) | Software overhead: model rewrite pass 7 folds the attention mask's `MUL(·, −10000)` (int8 output 127 for all 256 inputs) into a constant and removes the mask chain (CAST, SUB, QUANTIZE, RESHAPE, MUL); `AAML_UNIFORM_ATTN` computes its softmax row in Prepare when the mask is constant; GATHER in one EWISE launch (B row table); LayerNorm's seven EWISE launches set up in Prepare (`npu_binary_plan()` / `npu_binary_setup()`), shift instead of multiply in the dedup. 79 → 74 ops. | 60,348,210 (635 ms) | 95 MHz | +0.267 ns (same bitstream, no RTL change) | 5/5 PASS, −3.3% (main 657 ms). Host sim identical on 100 random inputs. Not pushed (local experiment). |
 | 32 | 2026-12-12 | exp/sw-overhead (local only) | Model rewrite pass 8 removes the identity STRIDED_SLICE in front of the pooler FC (74 → 73 ops); `AAML_ATTN_PRE` builds its table in Prepare when the mask is constant (it was built in the first sample's Invoke); LayerNorm looks up r straight from the SQD row sum (MEAN tail composed with RSQRT in Prepare) inside the dedup loop. | 60,087,169 (632 ms) | 95 MHz | +0.267 ns (same bitstream, no RTL change) | 5/5 PASS, −0.4% vs round 31 (635 ms), −3.8% vs main (657 ms). Host sim identical on 100 random inputs. Not pushed (local experiment). |
 | 33 | 2026-12-12 | exp/rowop-remap (local only) | ROWOP input remap (flag 5): a registered stage after the read data maps every row byte through a 256-byte table G (after E and S in the LUT read) before the row max and the buffer. `AAML_ATTN_PRE` version 2 (model rewrite pass 9) folds the SOFTMAX after it: one ROWOP softmax with the chain table as G, so the chain output is never stored. 73 → 71 ops. | 59,079,876 (621 ms) | 95 MHz | +0.153 ns fresh clone (WHS +0.008 ns) | 5/5 PASS, −1.7% vs round 32 (632 ms), −5.5% vs main (657 ms). hw_sim 49/49 (STALL 0 and 1), host sim identical on 100 random inputs, CPU fallback identical, RERUN_OK. Not pushed (local experiment). |
+| 34 | 2026-12-12 | exp/ewise-once (local only) | EWISE: an input with row stride 0 (A, or B without the row table) is requested once and kept in buffer slot 0 instead of being read again for every row. | 58,719,485 (618 ms) | 95 MHz | +0.155 ns fresh clone (WHS +0.007 ns) | 5/5 PASS, −0.6% vs round 33 (621 ms). hw_sim 55/55 (STALL 0 and 1). Software unchanged. Not pushed (local experiment). |
+| 35 | 2026-12-12 | exp/ln-fuse (local only) | EWISE fused LayerNorm mode (flags[8]): one launch computes x = ADD(a, b) (written, and kept on chip), m by a binary search over MEAN's step table, and the SQD row sums through the same lanes with a second requant set; each row writes {m, SQD row sum}. LayerNorm's x row sums, CPU MEAN tail and SQD pass are gone. | 57,355,621 (603 ms) | 95 MHz | +0.245 ns fresh clone (WHS +0.017 ns) | 5/5 PASS, −2.3% vs round 34 (618 ms), −8.2% vs main. hw_sim 64/64 (STALL 0 and 1), host sim identical on 100 inputs (fused, and with `-DNPU_DISABLE_LN_FUSE`). Not pushed (local experiment). |
 
 ## Notes
 
@@ -801,6 +803,62 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
     11,790,284 / 11,863,598 / 11,949,650), **621 ms**: −0.20 M per sample,
     as estimated. `rerun_test.sh`: runs 0–3 each 5/5 PASS, 621 ms,
     `RERUN_OK`.
+- Round 34 (EWISE stride-0 input loaded once, exp/ewise-once, local only).
+  - **Why.** Several EWISE passes broadcast one row to all rows through a
+    row stride of 0: the residual ADD of the uniform-attention layers (the
+    projected context is one row), `β − ms` (β for every pair row) and
+    `r · γ`. The engine still read that row once per output row.
+  - **RTL (`npu_ewise.v`).** `a_once` / `b_once` are latched at start
+    (stride 0; for B only without the row table). Only row 0's request is
+    issued for such an input, its rows-loaded check becomes "row 0 loaded",
+    and the compute stage reads buffer slot 0 for every row.
+  - **Checks.** hw_sim: 6 new cases: 55/55 with STALL 1 and 0.
+  - **Build (fresh clone of dcd805c).** WNS +0.155 ns, WHS +0.007 ns; LUT
+    51,209 (80.8%), BRAM 108.5, DSP 240 (`test-plan-before-code/bits/once95.bit`).
+  - **Board.** 5/5 PASS, 58,719,485 cycles (11,705,151 / 11,643,319 /
+    11,719,976 / 11,786,025 / 11,865,014), **618 ms**: −72 K per sample.
+- Round 35 (EWISE fused LayerNorm mode, exp/ln-fuse, local only).
+  - **Why this target.** Profile of round 33 (sample 1, 11.71 M):
+    FULLY_CONNECTED 7.79 M (at its compute / weight-bandwidth limits),
+    AAML_LAYER_NORM 2.94 M (NPU 2.32 M, CPU ≈ 0.48 M). Per LayerNorm with
+    R = 125: ADD with row sums 40.6 K, CPU MEAN tail 4.5 K, SQD row sums
+    23.9 K (a second read of x), dedup ≈ 15 K, rg + ms + t ≈ 25 K, xs 38.6 K,
+    y 38.9 K. The SQD pass and the MEAN tail need only x and its row sum,
+    which the ADD pass has on chip: estimate up to 0.4 M per sample.
+  - **RTL (`npu_ewise.v`, `npu_requant.v`).** Flag 8. The LUT read is 5120
+    bytes: LA, LB (ADD), LA2, LB2 (SQD; lane RAMs now 1024 words) and the 256
+    MEAN thresholds T (LUTRAM; T[k] = `MeanTailTable.steps[k + 1]`, T[255] =
+    INT32_MAX). Rows are issued ADD(0), ADD(1), SQD(0), ADD(2), SQD(1), ...:
+    an ADD row writes x and also stores it in a 2-slot x buffer; its row sum
+    goes to a binary search over T (two cycles per step) that gives m; the
+    SQD row reads x from the buffer, uses m as the B index into LB2, and goes
+    through `npu_requant2` (a requant with two parameter sets chosen per
+    value; regs 18–22 hold the second set). The SQD row sum is written as
+    `(m << 24) | (sum & 0xFFFFFF)`.
+  - **Software.** `layer_norm.cc` Prepare builds the 1280-word table when the
+    ADD and SQD run on the NPU, rows are shared and r comes from r_direct
+    (all 17 LayerNorms here); Eval makes one launch and the dedup loop takes
+    m and the SQD sum from the words. `-DNPU_DISABLE_LN_FUSE` keeps the old
+    path. The C model (`npu_model.cc`) implements the mode.
+  - **Checks.** hw_sim: 9 fused cases (LayerNorm shape, A stride 0, odd
+    sizes and alignment, one row, the shortest rows, 300 rows of 8 so the
+    searches run back to back, 2048 columns, every m = 127, every m = −128;
+    different clamp bounds per set): 64/64 with STALL 1 and 0.
+    `compare_models.sh 100`: IDENTICAL. Host sim with
+    `-DNPU_DISABLE_LN_FUSE`: identical to the stock model on the same 100
+    inputs. (The steps table is checked against TFLM's MEAN for every
+    possible row sum in host-sim builds of `fast_mean_tail_build`.)
+  - **Build (fresh clone of f0c6df5).** WNS +0.245 ns, WHS +0.017 ns; LUT
+    51,932 (81.9%), BRAM 109.5, DSP 240 (`test-plan-before-code/bits/fuse95.bit`).
+    A first build was killed in synthesis (out of memory while a host-sim
+    `make -j16` ran): do not run both at once on this machine.
+  - **Board.** 5/5 PASS, 57,355,621 cycles (11,435,397 / 11,369,308 /
+    11,453,923 / 11,514,281 / 11,582,712), **603 ms**: −0.27 M per sample.
+  - **Limit found (xsim trace, no stalls).** An ADD row now issues in a
+    burst and is bound by the writer (512 bytes in about 234 cycles), while
+    the writer idles during the following SQD row (128 cycles): the fused op
+    takes 46.8 K cycles in xsim against 33.0 K for ADD with row sums.
+    Interleaving ADD and SQD quads would spread the writes.
 - Findings 2026-12-09 night (not implemented):
   - **Padding skip is not exact for this model.** SUB(1, mask) has scale
     39.2 / zp 127, so mask 0 and mask 1 quantize to the same value (127). The
