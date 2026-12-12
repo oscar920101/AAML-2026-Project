@@ -43,17 +43,18 @@ bit-exact with the golden outputs.
 | + fused LayerNorm first steps (EWISE `LN_FUSE`), B row reuse | 11.2 M | ADD, m and the SQD row sums in one launch; a repeated B row is not reloaded (rounds 35–37) |
 | + chained LayerNorm last steps (EWISE `CHAIN`), D-cache timing rewrite | 10.8 M | `x·rg` and `xs + t` in one launch, xs on chip (round 38) |
 | + GEMM `X_KEEP` (Q/K/V FCs adjacent, model pass 10), `β − m·rg` as one chain (`C_ONCE`), faster dedup | 10.6 M | X loaded once for the three projections; ms on chip (round 39) |
+| + LayerNorm output also written into the GEMM X banks (EWISE `X_BANK`) | 10.4 M | the FC after each LayerNorm (Q, V, FFN 1) skips reading X (round 41) |
 
 Full board run of the submission (8,000,000-byte arena, unmodified
-`build_SoC.tcl`, **95 MHz**, WNS +0.335 ns / WHS +0.007 ns, built from a
+`build_SoC.tcl`, **95 MHz**, WNS +0.188 ns / WHS +0.007 ns, built from a
 fresh clone with `make prog`). An earlier version (round 27) met 100 MHz
 with +0.031 ns (64.3 M cycles, 0.643 s); 95 MHz was chosen for timing
 margin.
 
 | Samples | Result | Cycles |
 |---|---|---|
-| 0–4 | all PASS | 10.56 M, 10.51 M, 10.57 M, 10.63 M, 10.70 M |
-| Total | 5 / 5 PASS | **53.0 M** (0.557 s at 95 MHz) |
+| 0–4 | all PASS | 10.33 M, 10.28 M, 10.34 M, 10.41 M, 10.47 M |
+| Total | 5 / 5 PASS | **51.8 M** (0.545 s at 95 MHz) |
 
 Per-round history, including failed attempts, is in [`NOTES.md`](../NOTES.md).
 The rules for which files may change are in [`CLAUDE.md`](../CLAUDE.md).
@@ -124,8 +125,8 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
 * Normal W is double-buffered per group (16 banks); transposed W is loaded
   once.
 * X_KEEP (flag 4): X is not read; the X banks still hold the X of the last
-  GEMM that read it (only GEMM writes them), which must have had the same M
-  and K. The driver sets it when that GEMM had the same X address, row
+  GEMM that read it, or the y of the last EWISE launch with `X_BANK` (see
+  below), which must have had the same M and K. The driver sets it when that GEMM had the same X address, row
   stride, M and K and nothing that may have written memory ran since (a CPU
   kernel, a declared CPU store, an EWISE / ROWOP launch, a raw GEMM launch,
   or a GEMM whose output overlaps its X). Used by the Q / K / V projections
@@ -164,6 +165,17 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
   runs `x·rg` and `xs + t` this way, and `m·rg` and `β − ms` with C once.
 * C once (`C_ONCE`, flag 10, chain mode): every row uses row 0's C row
   (table entry M), which is requested once and kept in C buffer slot 0.
+* X bank write (`X_BANK`, flag 11, chain mode): each output word of y
+  (second step, in row order) also goes to the GEMM X banks in the GEMM's
+  own layout: row r in bank r % 25 at (r / 25)·NW + word. The write port
+  of the X banks takes these words while the GEMM is idle (one register
+  stage in EWISE, then the GEMM's own write registers). Y is written to
+  memory as usual. The driver sets it only for rows ≤ 125 and a column
+  count that is a multiple of 8 in the GEMM's K range, and then records y
+  as the GEMM's X (address, stride, M = rows, K = cols), so the next GEMM
+  on that X uses `X_KEEP`. LayerNorm sets it on its last launch
+  (`y = xs + t`), so the FC after it (Q, V, FFN 1: 15 per inference) does
+  not read X; `-DNPU_DISABLE_LN_XBANK` turns it off.
 * Optional row sums (`ROW_SUMS`, address in `X_OFF`): the int32 sum of
   each output row's int8 values, one 4-byte write per row; with `NO_Y` the
   values themselves are not written. LayerNorm uses it for
@@ -197,15 +209,17 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
   input C is never written (model rewrite pass 9).
 
 ### Resources and timing (post-route, 95 MHz submission)
-* The NPU uses 23.9 K LUT, 20.5 K FF, 80 RAMB36, 25 RAMB18 and 236 DSPs
-  (GEMM 14.5 K LUT / 208 DSP, EWISE 4.4 K / 20, ROWOP 3.3 K / 8); with the
+* The NPU uses 25.8 K LUT, 20.6 K FF, 80 RAMB36, 25 RAMB18 and 236 DSPs
+  (GEMM 16.2 K LUT / 208 DSP, EWISE 4.5 K / 20, ROWOP 3.3 K / 8); with the
   CPU's 4 that is all 240 DSPs of the device (111.5 of 135 BRAM tiles;
-  52.5 K of 63.4 K LUTs in the whole design). Packed GEMM added about 8 K
+  54.4 K of 63.4 K LUTs in the whole design). Packed GEMM added about 8 K
   LUTs (wrap counters, wider row capture and drain FIFO) and 8 RAMB36
   (16 W banks).
-* The submission runs at 95 MHz: WNS +0.335 ns with the course's unmodified
+* The submission runs at 95 MHz: WNS +0.188 ns with the course's unmodified
   `build_SoC.tcl` (which must not be changed), built from a fresh clone;
-  the worst path is in the CPU again. Round 39 gave +0.151 ns (worst: GEMM
+  the worst path is in the GEMM drain (`NG` → `d_gaddr` enable, 10 logic
+  levels; not touched by round 41's X bank write). Round 40 gave
+  +0.335 ns (worst path in the CPU). Round 39 gave +0.151 ns (worst: GEMM
   `xv` → DSP B input, 9.4 ns of route and no logic; second `xo` → `xv`),
   round 38b +0.240 ns. The fix (round 40) gives each GEMM row its own copy
   of `xo` and two copies of `xv` (DSPs 0–3 and 4–7), kept apart with
@@ -601,7 +615,7 @@ and the CPU alone about 0.55 M.
 
 * **Clock:** allowed in 5 MHz steps via `PLATFORM_CLOCK_HZ` in
   `Platform/sw/app/platform_config.h`. Slack must stay ≥ 0. The submission
-  runs at 95 MHz (+0.335 ns from a fresh clone); an earlier version met
+  runs at 95 MHz (+0.188 ns from a fresh clone); an earlier version met
   100 MHz (+0.031 ns) but with little margin, and builds vary by about ±0.3 ns
   (section 2). Any negative slack zeroes the basic score, so check a fresh
   clone (`tools/hw_build_only.sh`) before raising the clock.

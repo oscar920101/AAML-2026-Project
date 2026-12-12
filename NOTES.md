@@ -51,6 +51,7 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
 | 38b | 2026-12-12 | exp/ln-chain-t → main | Round 38 plus timing fixes. D-cache (`dcache_pro.v`): `data_vld` and the `ns == IDLE` term for `idx_cpu_w0/w1` are rewritten with the tag compare results entering last (same functions, checked by enumeration). EWISE: one adder for the Y segment address. | 54,184,551 (570 ms) | 95 MHz | +0.240 ns fresh clone (WHS +0.004 ns) | 5/5 PASS, −3.6% vs round 37 (591 ms), −13.2% vs main (657 ms). hw_sim 79/79 (STALL 0 and 1), STRESS_MATCH, RERUN_OK (4 runs 5/5). |
 | 39 | 2026-12-12 | exp/ln-qkv | GEMM `X_KEEP` (flag 4: X not read again when the previous GEMM read the same X, M and K and nothing wrote memory since) with model rewrite pass 10 (the V projection moved next to Q and K in the two non-uniform layers); EWISE chain `C_ONCE` (flag 10) and LayerNorm `t = β − m·rg` as one chained launch (ms on chip, β read once); LayerNorm dedup with one load less per row and static row tables. | 52,969,727 (557 ms) | 95 MHz | +0.151 ns fresh clone (WHS +0.007 ns) | 5/5 PASS, −2.2% vs main (570 ms). hw_sim 90/90 (STALL 0 and 1); host sim 5/5, `compare_models.sh 100` IDENTICAL (also with `-DNPU_DISABLE_LN_CHAIN_T`); RERUN_OK (4 runs, 557 ms). Merged into main 2026-12-12 (user's request). |
 | 40 | 2026-12-13 | exp/xv-fanout | Timing only: each GEMM row gets its own copy of `xo` and two copies of the X value `xv` (DSPs 0–3 and 4–7), with `keep` so synthesis does not merge them. Cycle behavior unchanged. | 52,970,317 (557 ms) | 95 MHz | +0.335 ns fresh clone (WHS +0.007 ns) | 5/5 PASS, same cycles as round 39 (+590, 0.001%). hw_sim 90/90 (STALL 0 and 1); RERUN_OK. Worst path back in the CPU. Merged into main 2026-12-13 (user's request; latency unchanged, more timing margin). |
+| 41 | 2026-12-13 | exp/ln-xbank | EWISE chain flag `X_BANK` (flags[11]): LayerNorm's last launch (`y = xs + t`) also writes y into the GEMM X banks in the GEMM's layout (y still goes to memory); the driver records y as the GEMM's X, so the FC after each LayerNorm (Q, V, FFN 1: 15 per inference) uses `X_KEEP`. | 51,837,369 (545 ms) | 95 MHz | +0.188 ns fresh clone (WHS +0.007 ns) | 5/5 PASS, −2.1% vs main (557 ms). hw_sim 106/106 (STALL 0 and 1); host sim 5/5, X_KEEP 10 → 25 per inference; `compare_models.sh 100` IDENTICAL (also with `-DNPU_DISABLE_LN_XBANK`); RERUN_OK (4 runs, 545 ms). Worst path in the GEMM drain, not the new path. Local experiment, not merged. |
 
 ## Notes
 
@@ -1078,6 +1079,44 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
     10–35 K cycles per sample (0.1–0.3%), below the ±1% code-placement
     noise; the user chose not to do it. Log:
     `logs/runs/final_ewdbg2_9d88.log`.
+- Round 41 (LayerNorm output into the GEMM X banks, exp/ln-xbank).
+  - **Why (profile of main fd7f430, sample 1).** 10,527,314 cycles, FC
+    7,736,021 (73%), LN 1,805,167 (17%). A throwaway build that logged every
+    GEMM (`logs/runs/final_gdbg_fd7f.log`): 82 GEMMs take 8,183,718 NPU
+    cycles against 5,906,152 at the DSPs' peak (400 MAC/cycle packed, 200
+    plain), 72% DSP use. The idle time: waiting for X from DDR before the
+    first group (about 0.85 M; 0.30 M of it in the 15 FCs whose X is the
+    LayerNorm output just computed), m = 1 FCs limited by reading W (about
+    1.0 M, AXI width is fixed), HEAD_BMM (0.43 M; 2 requants per cycle and
+    per-head latency). The FFN 2 FC reads its X (the FFN 1 output, 0.51 M)
+    too, but keeping it on chip needs about 25 more BRAM tiles (23.5 free).
+  - **Change.** EWISE: flag 11 in chain mode sends each second-step output
+    word (row order) to the GEMM X banks, bank r % 25 at (r / 25)·NW + word,
+    through one register stage; the GEMM's X bank write port takes these
+    words while it is idle (a mux in front of its existing write
+    registers). Driver: `NpuEwise::x_bank`, used when rows ≤ 125, cols % 8
+    == 0 and 25 ≤ cols ≤ 2048 (`npu_ewise_x_bank_ok`); after the launch
+    `g_gemm_x` = {y, y_stride, epoch, rows, cols}, dropped by the same rules
+    as a GEMM's record. LayerNorm sets it on its last launch except for the
+    [CLS] layer's single row; `-DNPU_DISABLE_LN_XBANK` turns it off. C model
+    and 16 new hw_sim cases (chain with the flag, then a GEMM with X_KEEP
+    whose X_ADDR holds other data: 125×512, 125×2048 (last bank word 2559),
+    37 rows with padded Y, C once + plain mode, transposed W; a GEMM without
+    X_KEEP after it; a chain without the flag in between).
+  - **Checks.** hw_sim 106/106 with STALL 0 and 1. Host sim 5/5;
+    `NPU_MODEL_STATS`: 410 GEMMs, 125 X_KEEP (was 50), 75 X bank launches;
+    with `-DNPU_DISABLE_LN_XBANK` 50 X_KEEP, 0 X bank. `compare_models.sh
+    100` IDENTICAL, also with the flag off. Fresh clone (`fc_xb`, commit
+    b024368): WNS +0.188 ns, WHS +0.007 ns; worst path GEMM `NG` →
+    `d_gaddr` CE (drain, 10 logic levels). GEMM 16.2 K LUT (round 40: 14.5
+    K; synthesis moved as a whole again, as in round 39), whole design
+    54,399 LUT (85.8%). Board (`bits/xb95.bit`): 5/5 PASS, 51,837,369
+    cycles (10,333,186 / 10,278,766 / 10,343,281 / 10,407,157 /
+    10,474,979), 545 ms (main 557 ms, −2.1%). `rerun_test.sh`: RERUN_OK (4
+    runs, 545 ms). OP_PROFILE sample 1: 10,292,093 (−235 K), FC 7,492,337
+    (−244 K), LN 1,814,449 (+9 K). The saving per inference (about 0.23 M)
+    is below the 0.30 M estimate (the estimate came from the X load time;
+    probably part of it overlapped the first W group's load, not measured).
 - Findings 2026-12-09 night (not implemented):
   - **Padding skip is not exact for this model.** SUB(1, mask) has scale
     39.2 / zp 127, so mask 0 and mask 1 quantize to the same value (127). The
