@@ -122,6 +122,15 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
   cycle, as before. Channel c of a group sits in W bank 2c.
 * Normal W is double-buffered per group (16 banks); transposed W is loaded
   once.
+* X_KEEP (flag 4): X is not read; the X banks still hold the X of the last
+  GEMM that read it (only GEMM writes them), which must have had the same M
+  and K. The driver sets it when that GEMM had the same X address, row
+  stride, M and K and nothing that may have written memory ran since (a CPU
+  kernel, a declared CPU store, an EWISE / ROWOP launch, a raw GEMM launch,
+  or a GEMM whose output overlaps its X). Used by the Q / K / V projections
+  of the two non-uniform layers (model rewrite pass 10) and the second
+  column block of the uniform-attention context GEMM. Saves the X load
+  (about 18 K cycles for 125×512).
 * Board (100 MHz, cycles): 125×512×512 181.9 K → 101.1 K, 125×2048×512
   724 K → 401 K, 125×512×2048 675 K → 348 K. M = 1 is bound by the W
   stream (3.9 B/cycle) and unchanged.
@@ -151,7 +160,9 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
   `y = requant2(LA2[xs] + LB2[c])` is written, with c the row's C row. The
   row table holds 2M addresses (B rows, then C rows); C rows are read on tag
   T into a 4-slot buffer. LUT = 4096 bytes (LA, LB, LA2, LB2). LayerNorm
-  runs `x·rg` and `xs + t` this way.
+  runs `x·rg` and `xs + t` this way, and `m·rg` and `β − ms` with C once.
+* C once (`C_ONCE`, flag 10, chain mode): every row uses row 0's C row
+  (table entry M), which is requested once and kept in C buffer slot 0.
 * Optional row sums (`ROW_SUMS`, address in `X_OFF`): the int32 sum of
   each output row's int8 values, one 4-byte write per row; with `NO_Y` the
   values themselves are not written. LayerNorm uses it for
@@ -320,7 +331,7 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
 | AAML_HEAD_BMM (custom, from the model rewrite) | `head_bmm.cc`: one `npu_gemm_launch()` per head on column blocks of the FC outputs (row stride 512) |
 | AAML_ATTN_PRE (custom, model rewrite) | `attn_pre.cc`: version 2 (pass 9, the softmax folded in): one ROWOP SOFTMAX with the chain table as input remap; version 1: one EWISE table-lookup pass; CPU chain + `fast_softmax_int8()` fallback for a non-uniform mask |
 | AAML_UNIFORM_ATTN (custom, model rewrite) | `uniform_attn.cc`: one softmax row (`fast_softmax_int8`), then p·V as an m = 1 GEMM per 256 output columns (CPU fallback) |
-| AAML_LAYER_NORM (custom, model rewrite) | `layer_norm.cc`: x = the folded residual ADD with its row sums (EWISE `ROW_SUMS`, pass 6), then SQD row sums; two MEAN-tail lookups, one table for RSQRT(ADD(v, eps)); seven EWISE passes in all (ADD with row sums, SQD row sums, `r·γ`, `m·r·γ`, `β − m·r·γ`, `x·rg`, `xs + t`), no ROWOP; with row sharing, `r` comes straight from the SQD row sum through one Prepare-time table (MEAN tail composed with RSQRT, used only when every reachable `v` is valid) inside the dedup loop; their `NpuEwise` parameters are set up in Prepare and Eval fills in only pointers and sizes; `r·γ`, `m·r·γ` and `β − m·r·γ` only for distinct `r` / (`m`, `r`) rows, read back through the B row table (`npu_binary_rows_int8()`); parameters from Prepare |
+| AAML_LAYER_NORM (custom, model rewrite) | `layer_norm.cc`: x = the folded residual ADD with its row sums (EWISE `ROW_SUMS`, pass 6), then SQD row sums; two MEAN-tail lookups, one table for RSQRT(ADD(v, eps)); seven EWISE passes in all (ADD with row sums, SQD row sums, `r·γ`, `m·r·γ`, `β − m·r·γ`, `x·rg`, `xs + t`), no ROWOP, run as four launches (`LN_FUSE`: ADD + SQD row sums; `r·γ`; `CHAIN` + `C_ONCE`: `m·r·γ` + `β − m·r·γ`; `CHAIN`: `x·rg` + `xs + t`); with row sharing, `r` comes straight from the SQD row sum through one Prepare-time table (MEAN tail composed with RSQRT, used only when every reachable `v` is valid) inside the dedup loop; their `NpuEwise` parameters are set up in Prepare and Eval fills in only pointers and sizes; `r·γ`, `m·r·γ` and `β − m·r·γ` only for distinct `r` / (`m`, `r`) rows, read back through the B row table (`npu_binary_rows_int8()`); parameters from Prepare |
 | TRANSPOSE | `npu_transpose_rows_int8()`: strided copies on EWISE (none left in the rewritten model) |
 | RESHAPE | `npu_copy_bytes()` for ≥ 8 KB; `memcpy` otherwise (one tiny one left) |
 | SOFTMAX | `fast_softmax_int8()` → ROWOP; table-driven CPU code as fallback |
@@ -370,7 +381,8 @@ pass 4 limits the last layer to the [CLS] row, pass 5 fuses LayerNorms, and
 pass 6 folds the residual ADD in front of each LayerNorm into it, pass 7
 replaces MULs whose output is the same for every input by constants, and
 pass 8 drops a STRIDED_SLICE that copies its whole input in front of an FC,
-and pass 9 folds each SOFTMAX into the `AAML_ATTN_PRE` in front of it.
+pass 9 folds each SOFTMAX into the `AAML_ATTN_PRE` in front of it, and
+pass 10 moves an FC next to the earlier FCs on the same input.
 1. 32 RESHAPEs between FULLY_CONNECTED and TRANSPOSE are removed. TRANSPOSE
    reads the FC output, or writes the FC input, directly. The patched
    `transpose.cc` derives the 4-D shape from the side that has the
@@ -456,6 +468,11 @@ and pass 9 folds each SOFTMAX into the `AAML_ATTN_PRE` in front of it.
    beta, and the kernel gets the softmax parameters from TFLM's
    `CalculateSoftmaxParams`. On the NPU it is one ROWOP softmax with the
    chain table as input remap (ROWOP flag 5). `--no-attnsm` turns this off.
+10. **FCs on one input back to back** (`pass_order.cc`). An FC whose data
+    input an earlier FC also reads (other inputs constant) moves to right
+    after the run of FCs on that input; only the execution order changes.
+    Here: the V projections of the two non-uniform layers, which then reuse
+    the GEMM's X (`X_KEEP`). `--no-fcorder` turns this off.
 
 Unused tensors and buffers are removed (`RemoveUnusedBuffers`). Result:
 358 → 71 ops (73 without pass 9, 74 without passes 8–9, 79 without passes 7–9, 96 without

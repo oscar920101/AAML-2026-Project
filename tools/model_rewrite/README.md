@@ -22,6 +22,7 @@ rewritten one on random inputs in the host simulation.
 | `pass_const.cc` | pass 7 (uses TFLM's `QuantizeMultiplier` and reference MUL, built from the TFLM tree) |
 | `pass_slice.cc` | pass 8 |
 | `pass_attnsm.cc` | pass 9 |
+| `pass_order.cc` | pass 10 |
 | `cleanup.cc` | removes unused tensors and buffers, remaps indices |
 | `list_ops.py` | prints a model's ops and tensors (`pip install tflite`) |
 
@@ -90,6 +91,13 @@ rewritten one on random inputs in the host simulation.
    `CalculateSoftmaxParams`. Needs the ROWOP input remap (NPU flag 5) for
    its NPU path. `--no-attnsm` turns this off (the output is then the
    round-32 model byte for byte).
+10. **FULLY_CONNECTEDs on one input back to back.** An FC whose data input is
+    also the data input of an earlier FC, and whose other inputs are
+    constants, is moved to right after the run of FCs on that input. Only
+    the execution order changes. Here: the V projection of the two
+    non-uniform attention layers moves next to Q and K, so the GEMM keeps X
+    in its buffers (`X_KEEP`). `--no-fcorder` turns this off (the output is
+    then the round-38 model byte for byte).
 
 Only single-consumer intermediates are folded. Unused tensors and buffers are
 removed at the end.

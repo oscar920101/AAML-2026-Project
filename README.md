@@ -13,11 +13,13 @@
 - **NPU** (`Platform/hw/srcs/NPU.v`, `npu_*.v`), driven by the patched
   `batch_matmul.h` and `fully_connected.h` (`Platform/sw/tflm_patches/`):
   - GEMM engine for FULLY_CONNECTED and BATCH_MATMUL (200 DSPs; two output
-    channels per DSP for FULLY_CONNECTED).
+    channels per DSP for FULLY_CONNECTED). A GEMM on the same input as the
+    previous GEMM reuses the input still in its buffers (flag `X_KEEP`,
+    details below).
   - Elementwise engine for ADD, SUB, MUL, SQUARED_DIFFERENCE and row copies,
     4 elements per cycle, with optional per-row sums, a per-row B address
-    table (a repeated B row is loaded once), and two LayerNorm modes that
-    keep an intermediate row on chip (details below).
+    table (a repeated B row is loaded once), and LayerNorm modes that keep
+    an intermediate row on chip (details below).
   - Row engine for SOFTMAX and MEAN, with an optional 256-byte input table
     (the attention score chain in front of the softmax).
   - It reads and writes DDR directly over its AXI master; extra non-AXI wires
@@ -112,17 +114,23 @@ Please specify any additional comment you want the TAs to know when grading your
     ADD's stock parameters; the NPU writes the row sums of x while it writes
     x (EWISE flag `ROW_SUMS`), so `MEAN(x)` needs no separate pass over x.
     The NPU parameters of the seven EWISE passes are set up once in Prepare.
-    Two pairs of those passes run as one NPU launch each, with the
+    Three pairs of those passes run as one NPU launch each, with the
     intermediate row kept on chip:
     - Fused first steps (EWISE flag `LN_FUSE`): x = ADD(a, b) is written,
       m is found from x's row sum by a binary search over a Prepare-time
       table of MEAN-tail thresholds (the exact steps of TFLM's MEAN tail),
       and the row sum of SQUARED_DIFFERENCE(x, m) is computed from x held on
       chip, with the SQD's own LUTs and requantization.
+    - Chained middle steps (EWISE flags `CHAIN` and `C_ONCE`), one row per
+      distinct (m, r) pair: ms = MUL(m, rg row) stays on chip and
+      t = SUB(β, ms) is written, with each op's own LUTs and requantization
+      (the NPU's SUB is an ADD with the second table negated, so the chain's
+      ADD takes the SUB's two tables in swapped order: the same integer sum);
+      β is read once for all rows (`C_ONCE`).
     - Chained last steps (EWISE flag `CHAIN`): xs = MUL(x, rg row) stays on
       chip and y = ADD(xs, t row) is written, with each op's own LUTs and
       requantization; the row table holds the rg and the t row of each row.
-    The LUTs of both modes are built in Prepare from the stock parameters.
+    The LUTs of these modes are built in Prepare from the stock parameters.
   - **Constant attention mask (pass 7).** The mask chain ends in
     `MUL(·, −10000)`, whose int8 output is the same (127) for all 256
     possible inputs (TFLM's MUL arithmetic, checked offline for every input
@@ -133,6 +141,18 @@ Please specify any additional comment you want the TAs to know when grading your
   - **Identity slice (pass 8).** After the [CLS] pass the last encoder
     output already has one row, so the classifier's STRIDED_SLICE copies it
     unchanged; the pooler FC reads it directly and the slice is removed.
+  - **FULLY_CONNECTEDs on one input back to back (pass 10).** In the two
+    non-uniform attention layers the Q, K and V projections read the same
+    LayerNorm output, but V's FC ran after Q·Kᵀ and the score chain. The
+    tool moves it right after the K projection. Only the execution order
+    (and so the arena's tensor placement) changes: the moved FC's inputs
+    (that LayerNorm output and its constant weights and bias) exist before
+    its new position, and its output is read only after its old one. The
+    GEMM driver (`npu.cc`) then skips reading X again (`X_KEEP`) when a GEMM
+    has the same X address, row stride, M and K as the last GEMM that read
+    X, and nothing that may have written memory ran in between (a CPU
+    kernel, a declared CPU store, any other NPU op, or a GEMM whose output
+    overlaps its X).
   - All fused ops get the parameters of the ops they replace from
     `op_params.{h,cc}`, which calls the same TFLM functions as the stock
     kernels (SQUARED_DIFFERENCE and RSQRT share that code with their stock

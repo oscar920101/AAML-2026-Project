@@ -328,16 +328,14 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
   }
 #endif
 
-  // scratch: row sums, m, r, distinct r, distinct-pair m ([R] each), row
-  // tables (row -> rg, row -> t, and pair -> rg with room for the C entries
-  // of the chained t launch: 4R addresses), three [R, C] buffers, and x
-  // (version 2)
+  // scratch: row sums, m, r, distinct r, distinct-pair m ([R] each), three
+  // [R, C] buffers, and x (version 2); the row tables are g_ln_tabs
   d->off_m = AlignUp(4 * (size_t)R);
   d->off_r = d->off_m + AlignUp(R);
   d->off_ur = d->off_r + AlignUp(R);
   d->off_um = d->off_ur + AlignUp(R);
   d->off_tabs = d->off_um + AlignUp(R);
-  d->off_a = d->off_tabs + AlignUp(4 * sizeof(uintptr_t) * R);
+  d->off_a = d->off_tabs;
   d->off_b = d->off_a + AlignUp((size_t)R * C);
   d->off_c = d->off_b + AlignUp((size_t)R * C);
   d->off_x = d->off_c + AlignUp((size_t)R * C);
@@ -390,15 +388,23 @@ void Launch(const OpData& d, int s, const int8_t* a, uint32_t as, bool abc, cons
 
 // Lookup tables for finding the distinct r values and (m, r) pairs. They are
 // shared by all LayerNorm calls and kept between them, so no per-call clear is
-// needed and they stay in the D-cache: an entry counts only if its upper 16
-// bits equal the current call's stamp.
+// needed and they stay in the D-cache: an entry counts only if its top byte
+// equals the current call's stamp. A pair entry also holds its key, so one
+// load per probe decides hit / empty / collision. (Indices fit in 8 bits:
+// R <= NPU_EW_MAX_TABLE_ROWS = 256.)
 struct DedupTables {
-  uint32_t r_slot[256];     // r value -> (stamp << 16) | index into ur
-  uint32_t pair_slot[512];  // open-addressing hash of (m, r) -> (stamp << 16) | pair
-  uint16_t pair_key[NPU_EW_MAX_TABLE_ROWS];
-  uint16_t stamp;
+  uint32_t r_slot[256];     // r value -> (stamp << 24) | index into ur
+  uint32_t pair_slot[512];  // open-addressing hash of key = (m, r):
+                            //   (stamp << 24) | (key << 8) | pair
+  uint8_t stamp;
 };
 DedupTables g_dedup;
+static_assert(NPU_EW_MAX_TABLE_ROWS <= 256, "dedup indices are 8 bits");
+// The NPU row tables of the shared-row launches, at a fixed address so they
+// tend to stay in the D-cache from one LayerNorm to the next: row -> rg row,
+// row -> t row (one table for the chained y launch), and pair -> rg row
+// followed by the chained t launch's C entries.
+alignas(32) uintptr_t g_ln_tabs[4 * NPU_EW_MAX_TABLE_ROWS];
 
 // rg, xs, ms, t and y with row sharing (see the header comment). m, r: [R];
 // a, b, c: [R, C] buffers.
@@ -413,16 +419,16 @@ TfLiteStatus SharedRowsTail(const OpData& d, uint8_t* scratch, const int8_t* x,
   int8_t* ur = reinterpret_cast<int8_t*>(scratch + d.off_ur);  // distinct r
   int8_t* um = reinterpret_cast<int8_t*>(scratch + d.off_um);  // m of each distinct pair
   // row_t right after row_rg: the chained launch reads both as one table
-  uintptr_t* row_rg = reinterpret_cast<uintptr_t*>(scratch + d.off_tabs);  // row -> rg row
-  uintptr_t* row_t = row_rg + R;                                           // row -> t row
-  uintptr_t* pair_rg = row_t + R;  // pair -> rg row (2R entries: the chained t launch's C rows follow)
+  uintptr_t* row_rg = g_ln_tabs;      // row -> rg row
+  uintptr_t* row_t = row_rg + R;      // row -> t row
+  uintptr_t* pair_rg = row_t + R;     // pair -> rg row (2R entries: the chained t launch's C rows follow)
 
   DedupTables& tab = g_dedup;
   if (++tab.stamp == 0) {  // stamp wrapped: forget every old entry
     memset(&tab, 0, sizeof(tab));
     tab.stamp = 1;
   }
-  const uint32_t tag = (uint32_t)tab.stamp << 16;
+  const uint32_t tag = (uint32_t)tab.stamp << 24;
   const int cs = d.c_shift;
   const int8_t* rd = d.r_direct;
   const int32_t lo = d.mean_sq->lo, hi = d.mean_sq->hi;
@@ -446,35 +452,38 @@ TfLiteStatus SharedRowsTail(const OpData& d, uint8_t* scratch, const int8_t* x,
       rv = (uint8_t)rd[s - lo];
     }
     uint32_t re = tab.r_slot[rv];
-    if ((re & 0xffff0000u) != tag) {
+    if ((re & 0xff000000u) != tag) {
       re = tag | (uint32_t)k1;
       tab.r_slot[rv] = re;
       ur[k1++] = (int8_t)rv;
     }
-    const size_t ri = re & 0xffff;
+    const size_t ri = re & 0xff;
     const uintptr_t rg_row = (uintptr_t)(a + (cs >= 0 ? ri << cs : ri * C));
-    const uint16_t key = (uint16_t)(((uint8_t)mi << 8) | rv);
-    unsigned h = ((key * 40503u) >> 7) & 511;
+    const uint32_t key = ((uint32_t)(uint8_t)mi << 8) | rv;
+    const uint32_t want = tag | (key << 8);
+    unsigned h = (key ^ (key >> 7)) & 511;  // any hash works; this one needs no multiply
     uint32_t pe;
     for (;;) {
       pe = tab.pair_slot[h];
-      if ((pe & 0xffff0000u) != tag) {  // empty: a new pair
-        pe = tag | (uint32_t)k2;
+      if ((pe & 0xffffff00u) == want) break;  // this pair
+      if ((pe & 0xff000000u) != tag) {        // empty: a new pair
+        pe = want | (uint32_t)k2;
         tab.pair_slot[h] = pe;
-        tab.pair_key[k2] = key;
         um[k2] = mi;
         pair_rg[k2++] = rg_row;
         break;
       }
-      if (tab.pair_key[pe & 0xffff] == key) break;
       h = (h + 1) & 511;
     }
     row_rg[i] = rg_row;
-    const size_t pi = pe & 0xffff;
+    const size_t pi = pe & 0xff;
     row_t[i] = (uintptr_t)(b + (cs >= 0 ? pi << cs : pi * C));
   }
   if (d.chain_t) pair_rg[k2] = (uintptr_t)beta;  // C row of the chained t launch (C once)
-  npu_note_cpu_write(ur, d.off_a - d.off_ur);  // ur, um and the tables
+  // ur, um and the row tables: drops their known-clean records, so each
+  // launch cleans them again
+  npu_note_cpu_write(ur, d.off_tabs - d.off_ur);
+  npu_note_cpu_write(g_ln_tabs, (size_t)(d.chain_t ? 2 * R + 2 * k2 : 3 * R) * sizeof(uintptr_t));
   STEP_INFO(g_ln_steps, "k1", k1);
   STEP_INFO(g_ln_steps, "k2", k2);
 
