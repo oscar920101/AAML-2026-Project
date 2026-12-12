@@ -19,6 +19,8 @@
 // No Y (flags[7]): the output values are not written (row sums only).
 // Row stride 0 (A, or B without the row table): every output row reads the
 //   same input row, so it is requested once and kept in buffer slot 0.
+// B row table: a row whose table entry equals the previous row's is not
+//   requested again; it uses the buffer slot of that load.
 // Fused LayerNorm mode (flags[8]; mode ADD, no B row table, N >= 5): per row
 //   x = ADD(a, b) as above, written to Y and kept on chip; s = sum of the row
 //   of x; m = T-count(s) - 128 with T = 256 int32 thresholds (LUT words
@@ -111,16 +113,30 @@ module npu_ewise (
     reg [31:0] rq_pa, rq_pb;
     reg [11:0] rows_done;    // rows fully consumed by the compute stage
     wire       rq_fire = rq_valid && rq_ready;
+    // B row table: loads issued so far, the previous entry, and per row (in
+    // order, at most 2 rows ahead of the compute stage) the load it uses
+    reg [11:0] bl_cnt;
+    reg [31:0] b_prev;
+    reg [11:0] bq [0:3];
+    reg [ 1:0] bq_wp, bq_rp;
+    reg [ 2:0] bq_n;
+    wire [31:0] b_entry = btab_ram[rq_row[7:0]];
+    wire        b_reuse = btab && (rq_row != 12'd0) && (b_entry == b_prev);
+    wire        bq_push = !start && (rqs == RQ_ROWS) && (!rq_valid || rq_fire) && (rq_row != M) &&
+                          (rq_row < rows_done + 12'd2) && rq_half && btab;
+    wire        bq_pop;            // compute stage: a table-mode row is done
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             rqs <= RQ_IDLE; rq_valid <= 1'b0; rq_addr <= 0; rq_len <= 0; rq_tag <= 0;
             rq_row <= 0; rq_half <= 0; rq_pa <= 0; rq_pb <= 0;
+            bl_cnt <= 0; b_prev <= 0;
         end else begin
             if (rq_fire) rq_valid <= 1'b0;
             if (start) begin
                 rq_row <= 0; rq_half <= 0;
                 rq_pa <= cfg_a_addr; rq_pb <= cfg_b_addr;
+                bl_cnt <= 0;
                 if (!cfg_flags[4]) begin
                     rqs <= RQ_LUT;
                     rq_valid <= 1'b1; rq_addr <= cfg_lut_addr; rq_len <= cfg_flags[8] ? 20'd5120 : 20'd2048; rq_tag <= TAG_L;
@@ -153,8 +169,12 @@ module npu_ewise (
                                 rq_pa   <= rq_pa + cfg_a_stride;
                                 rq_half <= 1'b1;
                             end else begin
-                                rq_valid <= !(b_once && rq_row != 12'd0);
-                                rq_addr <= btab ? btab_ram[rq_row[7:0]] : rq_pb;
+                                rq_valid <= !(b_once && rq_row != 12'd0) && !b_reuse;
+                                rq_addr <= btab ? b_entry : rq_pb;
+                                if (btab) begin
+                                    b_prev <= b_entry;
+                                    if (!b_reuse) bl_cnt <= bl_cnt + 12'd1;
+                                end
                                 rq_len  <= bcb ? 20'd1 : {8'd0, N};
                                 rq_tag  <= TAG_B;
                                 rq_pb   <= rq_pb + cfg_b_stride;
@@ -169,6 +189,20 @@ module npu_ewise (
             end
         end
     end
+
+    always @(posedge clk) if (bq_push) bq[bq_wp] <= b_reuse ? bl_cnt - 12'd1 : bl_cnt;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            bq_wp <= 0; bq_rp <= 0; bq_n <= 0;
+        end else if (start) begin
+            bq_wp <= 0; bq_rp <= 0; bq_n <= 0;
+        end else begin
+            if (bq_push) bq_wp <= bq_wp + 2'd1;
+            if (bq_pop)  bq_rp <= bq_rp + 2'd1;
+            bq_n <= bq_n + (bq_push ? 3'd1 : 3'd0) - (bq_pop ? 3'd1 : 3'd0);
+        end
+    end
+    wire [11:0] bq_head = bq[bq_rp];
 
     // ------------------------------------------------------------------
     // loader
@@ -284,7 +318,8 @@ module npu_ewise (
         lut_ready_d <= start ? 1'b0 : lut_ready;
     end
     wire a_ok = a_once ? (la_row_d != 12'd0) : (la_row_d > cs_row);
-    wire b_ok = b_once ? (lb_row_d != 12'd0) : (lb_row_d > cs_row);
+    wire b_ok = btab   ? (bq_n != 3'd0 && lb_row_d > bq_head) :
+                b_once ? (lb_row_d != 12'd0) : (lb_row_d > cs_row);
     // ADD row (the only kind without the fused mode). Fused: ADD row r
     // overwrites the x buffer slot of SQD row r - 2, which must be issued.
     wire add_rdy    = (cs_row != M) && a_ok && b_ok && lut_ready_d &&
@@ -308,6 +343,7 @@ module npu_ewise (
     wire sel_sq     = sq_can && (!add_can || prio_sq);
     wire can_issue  = busy && !cs_fin && (add_can || sq_can);
     wire data_seg_issue = can_issue && !sel_sq && seg_start && !noy;
+    assign bq_pop = can_issue && !sel_sq && last_quad && btab;
     wire sum_seg_issue  = can_issue && (sel_sq ? sq_last : add_sum);
 
     // stage 1 metadata (aligned with RAM output); pos = which half of the
@@ -360,7 +396,7 @@ module npu_ewise (
     end
     always @(*) begin
         buf_ra_a = {a_once ? 1'b0 : cs_row[0], bca ? 9'd0 : cs_e[10:2]};
-        buf_ra_b = {b_once ? 1'b0 : cs_row[0], bcb ? 9'd0 : cs_e[10:2]};
+        buf_ra_b = {btab ? bq_head[0] : (b_once ? 1'b0 : cs_row[0]), bcb ? 9'd0 : cs_e[10:2]};
         xb_ra    = {sq_row[0], sq_e[10:2]};
     end
     wire [7:0] m_s1 = s1_par ? m_buf1 : m_buf0;   // m of the SQD row in stage 1

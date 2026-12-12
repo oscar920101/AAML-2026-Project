@@ -60,6 +60,8 @@ struct ECase {
   uint32_t amis, bmis, ymis;
   int btab_k;         // > 0: B row table over this many distinct B rows
   int sums;           // 1: also write the int32 row sums, 2: row sums only (no Y)
+  int runs;           // > 0 (with btab_k): B row of output row r = (r / runs) % btab_k,
+                      // so consecutive rows repeat a B row (reused, not reloaded)
 };
 
 static int gen_ewise(FILE* fc, FILE* fe, std::uniform_int_distribution<int>& b8) {
@@ -94,6 +96,12 @@ static int gen_ewise(FILE* fc, FILE* fe, std::uniform_int_distribution<int>& b8)
       {0, 256,  64, false, false,  0, -1, 0, 0, 0, 0, 5},     // A once, B row table
       {0, 300,   5, false, false,  0, -1, 0, 0, 0, 0, 0, 1},  // shortest rows, Y and sums
       {2,   7, 300, false, true,   0,  0, 0, 2, 1, 0, 0, 2},  // A once, B scalar, sums only
+      // B row table with repeated consecutive entries (loaded once per run)
+      {1, 125, 512, false, false, -1, -1, 0, 0, 0, 0, 3, 0, 40},  // x * rg, long runs
+      {0, 125, 512, false, false, -1, -1, 0, 0, 0, 0, 50, 1, 2},  // pairs of rows, sums
+      {1, 256,  64, true,  false,  1, -1, 0, 0, 0, 0, 1, 0, 1},   // one B row for all
+      {2,  37,  13, false, false, 17, 15, 3, 1, 2, 3, 4, 2, 3},   // odd sizes, sums only
+      {0, 200,   5, false, false, -1, -1, 0, 0, 1, 0, 7, 1, 1},   // shortest rows, cyclic (no repeats)
   };
   for (size_t ci = 0; ci < cs.size(); ++ci) {
     const ECase& c = cs[ci];
@@ -106,7 +114,9 @@ static int gen_ewise(FILE* fc, FILE* fe, std::uniform_int_distribution<int>& b8)
     // B row of output row r: r without a table, else a random stored row
     std::vector<int> brow(c.rows);
     for (int r = 0; r < c.rows; ++r)
-      brow[r] = c.btab_k > 0 ? std::uniform_int_distribution<int>(0, c.btab_k - 1)(rng) : r;
+      brow[r] = c.btab_k == 0 ? r
+                : c.runs > 0 ? (r / c.runs) % c.btab_k
+                             : std::uniform_int_distribution<int>(0, c.btab_k - 1)(rng);
     uint32_t tab = 0;
     if (c.btab_k > 0) {
       tab = alloc(4 * c.rows, 0);
