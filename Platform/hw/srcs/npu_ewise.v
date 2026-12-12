@@ -17,6 +17,8 @@
 //   written to S + 4r (S = cfg_sum_addr), one cycle after the row's last data
 //   segment. With Y also written, rows need N >= 5 so that cycle is free.
 // No Y (flags[7]): the output values are not written (row sums only).
+// Row stride 0 (A, or B without the row table): every output row reads the
+//   same input row, so it is requested once and kept in buffer slot 0.
 // Throughput: 4 elements / cycle (one buffer word of A and B, four LUT and
 //   requant lanes) when the memory keeps up.
 // =============================================================================
@@ -67,6 +69,7 @@ module npu_ewise (
     reg        busy;
     reg        bca, bcb, keep_lut, btab;
     reg        rsum, noy;  // row sums, no Y
+    reg        a_once, b_once;  // stride-0 input: one row, loaded once
     reg [ 1:0] mode;
     reg [11:0] M;          // rows (up to 4095)
     reg [11:0] N;          // cols (1..2048)
@@ -124,14 +127,16 @@ module npu_ewise (
                         if (rq_row == M) begin
                             rqs <= RQ_DONE;
                         end else if (rq_row < rows_done + 12'd2) begin
-                            rq_valid <= 1'b1;
                             if (!rq_half) begin
+                                // a stride-0 A row is only requested for row 0
+                                rq_valid <= !(a_once && rq_row != 12'd0);
                                 rq_addr <= rq_pa;
                                 rq_len  <= bca ? 20'd1 : {8'd0, N};
                                 rq_tag  <= TAG_A;
                                 rq_pa   <= rq_pa + cfg_a_stride;
                                 rq_half <= 1'b1;
                             end else begin
+                                rq_valid <= !(b_once && rq_row != 12'd0);
                                 rq_addr <= btab ? btab_ram[rq_row[7:0]] : rq_pb;
                                 rq_len  <= bcb ? 20'd1 : {8'd0, N};
                                 rq_tag  <= TAG_B;
@@ -241,7 +246,9 @@ module npu_ewise (
         lb_row_d <= start ? 12'd0 : lb_row;
         lut_ready_d <= start ? 1'b0 : lut_ready;
     end
-    wire row_ready  = (la_row_d > cs_row) && (lb_row_d > cs_row) && lut_ready_d;
+    wire a_ok = a_once ? (la_row_d != 12'd0) : (la_row_d > cs_row);
+    wire b_ok = b_once ? (lb_row_d != 12'd0) : (lb_row_d > cs_row);
+    wire row_ready  = a_ok && b_ok && lut_ready_d;
     wire seg_start  = (cs_e[2:0] == 3'd0);
     wire [11:0] left = N - cs_e;              // elements left in the row (>= 1)
     wire last_quad  = (left <= 12'd4);
@@ -287,8 +294,8 @@ module npu_ewise (
         end
     end
     always @(*) begin
-        buf_ra_a = {cs_row[0], bca ? 9'd0 : cs_e[10:2]};
-        buf_ra_b = {cs_row[0], bcb ? 9'd0 : cs_e[10:2]};
+        buf_ra_a = {a_once ? 1'b0 : cs_row[0], bca ? 9'd0 : cs_e[10:2]};
+        buf_ra_b = {b_once ? 1'b0 : cs_row[0], bcb ? 9'd0 : cs_e[10:2]};
     end
 
     // segment metadata queue: pushed at segment start
@@ -443,7 +450,7 @@ module npu_ewise (
         if (!rst_n) begin
             busy <= 1'b0; done <= 1'b0; fin_cnt <= 0;
             bca <= 0; bcb <= 0; keep_lut <= 0; btab <= 0; mode <= 0; M <= 0; N <= 0; NW <= 0; ls <= 0; rs <= 0;
-            rsum <= 0; noy <= 0;
+            rsum <= 0; noy <= 0; a_once <= 0; b_once <= 0;
         end else begin
             done <= 1'b0;
             if (start) begin
@@ -451,6 +458,8 @@ module npu_ewise (
                 bca <= cfg_flags[0]; bcb <= cfg_flags[1]; mode <= cfg_flags[3:2];
                 keep_lut <= cfg_flags[4]; btab <= cfg_flags[5];
                 rsum <= cfg_flags[6]; noy <= cfg_flags[7];
+                a_once <= (cfg_a_stride == 32'd0);
+                b_once <= (cfg_b_stride == 32'd0) && !cfg_flags[5];
                 M <= cfg_m[11:0]; N <= cfg_n[11:0];
                 NW <= (cfg_n[11:0] + 12'd3) >> 2;
                 ls <= $signed(cfg_shift) > 0 ? cfg_shift[5:0] : 6'd0;

@@ -85,6 +85,13 @@ static int gen_ewise(FILE* fc, FILE* fe, std::uniform_int_distribution<int>& b8)
       {0, 300,   8, false, true,  -1,  1, 0, 1, 0, 0, 0, 1},  // one segment per row
       {2,  30,   3, false, false, -1, -1, 0, 0, 0, 0, 0, 2},  // short rows, sums only
       {1,  40, 512, true,  false,  1, -1, 0, 0, 0, 0, 9, 2},  // with a B row table
+      // row stride 0: the input row is loaded once
+      {0, 125, 512, false, false,  0, -1, 0, 0, 0, 0, 0, 1},  // row + [125,512], sums
+      {0,  50, 512, false, false,  0, -1, 0, 0, 0, 0, 0},     // beta - ms rows
+      {1,   9,  13, false, false,  0,  0, 3, 1, 2, 3, 0},     // both, odd sizes
+      {0, 256,  64, false, false,  0, -1, 0, 0, 0, 0, 5},     // A once, B row table
+      {0, 300,   5, false, false,  0, -1, 0, 0, 0, 0, 0, 1},  // shortest rows, Y and sums
+      {2,   7, 300, false, true,   0,  0, 0, 2, 1, 0, 0, 2},  // A once, B scalar, sums only
   };
   for (size_t ci = 0; ci < cs.size(); ++ci) {
     const ECase& c = cs[ci];
