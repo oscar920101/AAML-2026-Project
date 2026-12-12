@@ -86,6 +86,7 @@
 #define NPU_EW_ROW_SUMS 64u
 #define NPU_EW_NO_Y 128u
 #define NPU_EW_LN_FUSE 256u
+#define NPU_EW_CHAIN 512u
 #define NPU_EW_MIN_COLS_SUMS_AND_Y 5
 #define NPU_EW_MAX_ROWS 4095
 #define NPU_EW_MAX_COLS 2048
@@ -156,6 +157,15 @@ struct NpuEwise {
   // row_sums receives the {m, SQD row sum} words; *2 = the SQD requant.
   bool ln_fuse = false;
   int32_t mult2 = 0, shift2 = 0, zp2 = 0, act_min2 = 0, act_max2 = 0;
+  // Optional chain (NPU_EW_CHAIN, needs b_rows, rows <= 256): per row, the op
+  // of mode with the first requant (kept on chip), then ADD of that and the
+  // row's C row with LA2/LB2 (lut has 1024 entries) and the *2 requant, to y.
+  // b_rows has 2 * rows entries: B rows, then C rows; c and c_len give the
+  // memory the C rows lie in.
+  bool chain = false;
+  const int8_t* c = nullptr;
+  size_t c_len = 0;
+  bool c_const = false;
 };
 // Launch an elementwise op and wait for it (handles D-cache maintenance,
 // including the B row table).

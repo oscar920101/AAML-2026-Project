@@ -69,8 +69,10 @@ void run_ewise() {
   const uint32_t ys = (uint32_t)regs[NPU_R_Y_STRIDE];
   const uint32_t flags = (uint32_t)regs[NPU_R_FLAGS];
   const bool lnf = flags & NPU_EW_LN_FUSE;
+  const bool lnc = flags & NPU_EW_CHAIN;
   if (!(flags & NPU_EW_KEEP_LUT))
-    memcpy(g_ew_lut, (const int32_t*)regs[NPU_R_B_ADDR], (lnf ? 1280 : 512) * sizeof(int32_t));
+    memcpy(g_ew_lut, (const int32_t*)regs[NPU_R_B_ADDR],
+           (lnf ? 1280 : (lnc ? 1024 : 512)) * sizeof(int32_t));
   const int32_t* lut = g_ew_lut;
   const int rows = R32(NPU_R_M), cols = R32(NPU_R_N);
   const int32_t mult = R32(NPU_R_MULT), shift = R32(NPU_R_SHIFT);
@@ -84,7 +86,8 @@ void run_ewise() {
   if (rows < 1 || rows > NPU_EW_MAX_ROWS || cols < 1 || cols > NPU_EW_MAX_COLS ||
       (b_rows && rows > NPU_EW_MAX_TABLE_ROWS) ||
       (sums && !no_y && cols < NPU_EW_MIN_COLS_SUMS_AND_Y) ||
-      (lnf && (mode != NPU_EW_MODE_ADD || b_rows || no_y || (flags & NPU_EW_ROW_SUMS)))) {
+      (lnf && (mode != NPU_EW_MODE_ADD || b_rows || no_y || (flags & NPU_EW_ROW_SUMS))) ||
+      (lnc && (lnf || !b_rows || bcb || no_y || (flags & (NPU_EW_ROW_SUMS | NPU_EW_KEEP_LUT))))) {
     fprintf(stderr, "NPU model: unsupported EWISE rows=%d cols=%d flags=%u\n", rows, cols, flags);
     abort();
   }
@@ -112,6 +115,15 @@ void run_ewise() {
       }
       int32_t o = npu_mbqm(v, mult, shift) + zp;
       o = o < lo ? lo : (o > hi ? hi : o);
+      if (lnc) {  // chain mode: y = ADD(o, C row) with LA2, LB2 and the second requant
+        const int8_t* cr = (const int8_t*)b_rows[rows + r];
+        const int32_t s = (int32_t)((uint32_t)lut[512 + (uint8_t)o] + (uint32_t)lut[768 + (uint8_t)cr[c]]);
+        int32_t o2 = npu_mbqm(s, R32(NPU_R_MULT2), R32(NPU_R_SHIFT2)) + R32(NPU_R_ZP2);
+        const int32_t lo2 = R32(NPU_R_ACT_MIN2), hi2 = R32(NPU_R_ACT_MAX2);
+        o2 = o2 < lo2 ? lo2 : (o2 > hi2 ? hi2 : o2);
+        y[(size_t)r * ys + c] = (int8_t)o2;
+        continue;
+      }
       if (!no_y) y[(size_t)r * ys + c] = (int8_t)o;
       row_sum += o;
     }

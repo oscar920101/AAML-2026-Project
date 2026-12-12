@@ -21,7 +21,7 @@
 #include "fixedpoint/fixedpoint.h"  // gemmlowp (from the TFLM tree, see run.sh)
 
 static const uint32_t MEM_BASE = 0x60000000u;
-static const uint32_t MEM_SIZE = 1u << 22;  // 4 MB
+static const uint32_t MEM_SIZE = 1u << 23;  // 8 MB
 
 struct Case {
   int m, k, n;
@@ -292,6 +292,114 @@ static int gen_lnf(FILE* fc, FILE* fe, std::uniform_int_distribution<int>& b8) {
 }
 
 // ---------------------------------------------------------------------------
+// chain cases (op 2, flags[9], B row table): xs = op(A, B row) with set 1,
+// kept on chip; Y = ADD(xs, C row) with LA2, LB2 and set 2. The table holds
+// 2 * rows addresses: B rows, then C rows.
+// ---------------------------------------------------------------------------
+struct CCase {
+  int mode;           // first step: 0 add, 1 mul, 2 sqd
+  int rows, cols;
+  bool bca;           // A column broadcast
+  int ars;            // A row stride (-1 = cols, 0 = one row for all)
+  int ys_pad;
+  uint32_t amis, bmis, cmis, ymis;
+  int bk, bruns;      // B: distinct rows; > 0 runs: row r -> (r / runs) % bk, else random
+  int ck, cruns;      // C rows, the same way
+};
+
+static int gen_chain(FILE* fc, FILE* fe, std::uniform_int_distribution<int>& b8) {
+  std::vector<CCase> cs = {
+      {1, 125, 512, false, -1, 0, 0, 0, 0, 0, 3, 40, 10, 0},   // LayerNorm xs + t
+      {1, 125, 512, false, -1, 0, 0, 0, 0, 0, 1, 1, 125, 1},   // one rg row, distinct t rows
+      {1, 125, 512, false,  0, 0, 0, 0, 0, 0, 2, 0, 3, 0},     // A row stride 0
+      {0,   7,  13, false, 17, 3, 1, 2, 3, 1, 3, 0, 4, 0},     // odd sizes and alignment
+      {2,  37,  13, true,   1, 1, 2, 1, 0, 3, 4, 3, 5, 2},     // A broadcast, sqd
+      {1,   1, 512, false, -1, 0, 0, 0, 0, 0, 1, 0, 1, 0},     // one row
+      {0, 256,  64, false, -1, 0, 0, 0, 1, 0, 5, 0, 256, 1},   // max rows
+      {1, 256,   5, false, -1, 0, 0, 0, 0, 0, 7, 1, 9, 0},   // shortest rows
+      {1,   3, 2048, false, -1, 0, 0, 1, 2, 0, 2, 0, 3, 1},    // longest rows
+      {1,  40,   1, false, -1, 0, 0, 0, 0, 0, 2, 0, 2, 0},     // one column
+  };
+  for (size_t ci = 0; ci < cs.size(); ++ci) {
+    const CCase& c = cs[ci];
+    const int ars = c.ars < 0 ? c.cols : c.ars;
+    const int ys = c.cols + c.ys_pad;
+    const uint32_t alen = (c.rows - 1) * ars + (c.bca ? 1 : c.cols);
+    const uint32_t a = alloc(alen, c.amis);
+    const uint32_t b = alloc((uint32_t)c.bk * c.cols, c.bmis);
+    const uint32_t cc = alloc((uint32_t)c.ck * c.cols, c.cmis);
+    auto pick = [&](int r, int k, int runs) {
+      return runs > 0 ? (r / runs) % k : std::uniform_int_distribution<int>(0, k - 1)(rng);
+    };
+    std::vector<int> brow(c.rows), crow(c.rows);
+    for (int r = 0; r < c.rows; ++r) { brow[r] = pick(r, c.bk, c.bruns); crow[r] = pick(r, c.ck, c.cruns); }
+    const uint32_t tab = alloc(8 * c.rows, 0);
+    for (int r = 0; r < c.rows; ++r) {
+      const uint32_t vb = MEM_BASE + b + (uint32_t)(brow[r] * c.cols);
+      const uint32_t vc = MEM_BASE + cc + (uint32_t)(crow[r] * c.cols);
+      for (int j = 0; j < 4; ++j) {
+        mem[tab + 4 * r + j] = (uint8_t)(vb >> (8 * j));
+        mem[tab + 4 * (c.rows + r) + j] = (uint8_t)(vc >> (8 * j));
+      }
+    }
+    const uint32_t ylen = (c.rows - 1) * ys + c.cols;
+    const uint32_t rlen = ylen + 16;
+    const uint32_t yg = alloc(rlen, c.ymis), y = yg + 8;
+    const uint32_t lut = alloc(4096, 0);
+    for (uint32_t i = 0; i < alen; ++i) mem[a + i] = (uint8_t)b8(rng);
+    for (uint32_t i = 0; i < (uint32_t)c.bk * c.cols; ++i) mem[b + i] = (uint8_t)b8(rng);
+    for (uint32_t i = 0; i < (uint32_t)c.ck * c.cols; ++i) mem[cc + i] = (uint8_t)b8(rng);
+    for (uint32_t i = 0; i < rlen; ++i) mem[yg + i] = 0x5A;
+    int32_t L[1024];
+    const int32_t range = c.mode == 1 ? 255 : (c.mode == 2 ? 60000 : (1 << 22));
+    std::uniform_int_distribution<int32_t> l1(-range, range), l2(-(1 << 22), 1 << 22);
+    for (int i = 0; i < 512; ++i) L[i] = l1(rng);
+    for (int i = 512; i < 1024; ++i) L[i] = l2(rng);
+    for (int i = 0; i < 1024; ++i)
+      for (int j = 0; j < 4; ++j) mem[lut + 4 * i + j] = (uint8_t)(L[i] >> (8 * j));
+    const int32_t mult = std::uniform_int_distribution<int32_t>(1 << 30, 0x7FFFFFFF)(rng);
+    const int32_t shift = c.mode == 1 ? std::uniform_int_distribution<int>(-10, 0)(rng)
+                                      : std::uniform_int_distribution<int>(-28, -16)(rng);
+    const int32_t zp = std::uniform_int_distribution<int>(-128, 127)(rng);
+    const int32_t mult2 = std::uniform_int_distribution<int32_t>(1 << 30, 0x7FFFFFFF)(rng);
+    const int32_t shift2 = std::uniform_int_distribution<int>(-28, -16)(rng);
+    const int32_t zp2 = std::uniform_int_distribution<int>(-128, 127)(rng);
+    const int32_t lo = -128 + (int)(ci % 2) * 5, hi = 127 - (int)(ci % 3) * 3;
+    const int32_t lo2 = -128 + (int)(ci % 3), hi2 = 127 - (int)(ci % 2);
+    std::vector<uint8_t> yr(mem.begin() + yg, mem.begin() + yg + rlen);
+    for (int r = 0; r < c.rows; ++r)
+      for (int k = 0; k < c.cols; ++k) {
+        const uint8_t av = mem[a + r * ars + (c.bca ? 0 : k)];
+        const uint8_t bv = mem[b + brow[r] * c.cols + k];
+        const uint8_t cv = mem[cc + crow[r] * c.cols + k];
+        int32_t v;
+        if (c.mode == 0) v = (int32_t)((uint32_t)L[av] + (uint32_t)L[256 + bv]);
+        else if (c.mode == 1) v = L[av] * L[256 + bv];
+        else { int32_t d = L[av] + L[256 + bv]; v = (int32_t)((uint32_t)d * (uint32_t)d); }
+        int32_t o = npu_mbqm(v, mult, shift) + zp;
+        o = o < lo ? lo : (o > hi ? hi : o);
+        const int32_t s2 = (int32_t)((uint32_t)L[512 + (uint8_t)o] + (uint32_t)L[768 + cv]);
+        int32_t o2 = npu_mbqm(s2, mult2, shift2) + zp2;
+        o2 = o2 < lo2 ? lo2 : (o2 > hi2 ? hi2 : o2);
+        yr[8 + r * ys + k] = (uint8_t)o2;
+      }
+    const uint32_t flags = (c.bca ? 1u : 0u) | ((uint32_t)c.mode << 2) | 32u | 512u;
+    uint32_t regs[24] = {MEM_BASE + a, (uint32_t)ars, MEM_BASE + b, 0u,
+                         MEM_BASE + y, (uint32_t)ys, MEM_BASE + lut, flags,
+                         (uint32_t)c.rows, MEM_BASE + tab, (uint32_t)c.cols, 0u, 0,
+                         (uint32_t)mult, (uint32_t)shift, (uint32_t)zp, (uint32_t)lo, (uint32_t)hi,
+                         (uint32_t)mult2, (uint32_t)shift2, (uint32_t)zp2, (uint32_t)lo2,
+                         (uint32_t)hi2, 0u};
+    for (int i = 0; i < 24; ++i) fprintf(fc, "%08x\n", regs[i]);
+    fprintf(fc, "%08x\n%08x\n%08x\n", yg, rlen, 2u);
+    for (uint8_t v : yr) fprintf(fe, "%02x\n", v);
+    printf("chain case %zu: mode=%d rows=%d cols=%d bk=%d ck=%d\n", ci, c.mode, c.rows, c.cols,
+           c.bk, c.ck);
+  }
+  return (int)cs.size();
+}
+
+// ---------------------------------------------------------------------------
 // row-op cases (op 3): SOFTMAX (reference = fast_softmax.cc algorithm, which
 // is bit-exact with TFLM) and ROWSUM
 // ---------------------------------------------------------------------------
@@ -518,6 +626,7 @@ int main() {
   int nc = (int)cases.size();
   nc += gen_ewise(fc, fe, b8);
   nc += gen_lnf(fc, fe, b8);
+  nc += gen_chain(fc, fe, b8);
   nc += gen_rowop(fc, fe, b8);
   fclose(fc);
   fclose(fe);

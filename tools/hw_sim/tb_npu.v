@@ -5,8 +5,8 @@
 // =============================================================================
 module tb_npu;
     parameter NCASES   = 24;     // set by run.sh from gen_tests' ncases.txt
-    parameter MEM_SIZE = 1 << 22;
-    parameter EXP_SIZE = 1 << 22;
+    parameter MEM_SIZE = 1 << 23;
+    parameter EXP_SIZE = 1 << 23;
     parameter STALL    = 1;      // randomize ready/valid
 
     reg clk = 0, rst_n = 0;
@@ -98,7 +98,7 @@ module tb_npu;
     always @(posedge clk) begin
         coh_ack <= coh_req && !coh_ack && (STALL ? (($random & 3) == 0) : 1);
         if (coh_req && coh_ack) begin
-            inv_done[coh_line[16:0]] = 1'b1;   // NLINES = 2^17
+            inv_done[coh_line[17:0]] = 1'b1;   // NLINES = 2^18
             coh_reqs = coh_reqs + 1;
         end
     end

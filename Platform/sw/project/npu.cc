@@ -252,7 +252,7 @@ void ewise_write_regs(const NpuEwise& e) {
                          (e.b_bcast ? NPU_EW_BCAST_B : 0u) |
                          (e.b_rows ? NPU_EW_B_ROWS : 0u) |
                          (e.ln_fuse ? NPU_EW_LN_FUSE : (e.row_sums ? NPU_EW_ROW_SUMS : 0u)) |
-                         (e.no_y ? NPU_EW_NO_Y : 0u) | e.mode;
+                         (e.no_y ? NPU_EW_NO_Y : 0u) | (e.chain ? NPU_EW_CHAIN : 0u) | e.mode;
   NPU_REGW(0, e.a, e.a_stride);
   NPU_REGW(2, e.b, e.b_stride);
   NPU_REGW(4, e.y, e.y_stride);
@@ -262,7 +262,7 @@ void ewise_write_regs(const NpuEwise& e) {
   NPU_REGW(13, e.mult, e.shift);
   NPU_REGW(15, e.zp, e.act_min);
   NPU_REGW(17, e.act_max, 0);
-  if (e.ln_fuse) {
+  if (e.ln_fuse || e.chain) {
     NPU_REGW(NPU_R_MULT2, e.mult2, e.shift2);
     NPU_REGW(NPU_R_ZP2, e.zp2, e.act_min2);
     NPU_REGW(NPU_R_ACT_MAX2, e.act_max2, 0);
@@ -287,7 +287,8 @@ void npu_ewise(const NpuEwise& e) {
   const size_t s_len = e.row_sums ? sizeof(int32_t) * e.rows : 0;
   if (!e.a_const) npu_prepare_input(e.a, a_len);
   if (!e.b_const) npu_prepare_input(e.b, b_len);
-  if (e.b_rows) npu_prepare_input(e.b_rows, sizeof(uintptr_t) * e.rows);
+  if (e.b_rows) npu_prepare_input(e.b_rows, sizeof(uintptr_t) * e.rows * (e.chain ? 2 : 1));
+  if (e.chain && !e.c_const) npu_prepare_input(e.c, e.c_len);
   const bool inval_after =
       y_len ? npu_prepare_output(e.y, y_len, e.y_stride == (uint32_t)e.cols) : false;
   const bool s_inval_after = s_len ? npu_prepare_output(e.row_sums, s_len, true) : false;

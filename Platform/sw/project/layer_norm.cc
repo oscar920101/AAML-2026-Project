@@ -101,6 +101,10 @@ struct OpData {
   // ADD and SQD on the NPU, row sharing and r_direct.
   bool fuse;
   NpuEwise ew_fuse;
+  // Chained last steps (NPU_EW_CHAIN): y = ADD(MUL(x, rg), t) in one launch,
+  // xs stays on chip. LUT: LA, LB of the MUL; LA2, LB2 of the ADD.
+  bool chain;
+  NpuEwise ew_chain;
   int c_shift;              // log2(C) if C is a power of two, else -1
   int scratch_idx;
   // scratch layout (after the sums): m, r, distinct values, row tables, buffers
@@ -274,6 +278,27 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
   }
 #endif
 
+  d->chain = false;
+#ifndef NPU_DISABLE_LN_CHAIN
+  if (d->share_rows && d->ew_ok[kMulXs] && d->ew_ok[kAddY] &&
+      d->ew[kAddY].mode == NPU_EW_MODE_ADD && R <= NPU_EW_MAX_TABLE_ROWS &&
+      C <= NPU_EW_MAX_COLS) {
+    uint8_t* raw = static_cast<uint8_t*>(mc->AllocatePersistentBuffer(1024 * 4 + 32));
+    TF_LITE_ENSURE(context, raw != nullptr);
+    int32_t* lut = reinterpret_cast<int32_t*>(((uintptr_t)raw + 31) & ~(uintptr_t)31);
+    memcpy(lut, d->ew[kMulXs].lut, 512 * sizeof(int32_t));
+    memcpy(lut + 512, d->ew[kAddY].lut, 512 * sizeof(int32_t));
+    npu_cache_clean(lut, 1024 * sizeof(int32_t));
+    NpuEwise& e = d->ew_chain;
+    e = d->ew[kMulXs];
+    e.lut = lut;
+    e.chain = true;
+    e.mult2 = d->ew[kAddY].mult; e.shift2 = d->ew[kAddY].shift; e.zp2 = d->ew[kAddY].zp;
+    e.act_min2 = d->ew[kAddY].act_min; e.act_max2 = d->ew[kAddY].act_max;
+    d->chain = true;
+  }
+#endif
+
   // scratch: row sums, m, r, distinct r, distinct-pair m ([R] each), three
   // row tables ([R] addresses each), three [R, C] buffers, and x (version 2)
   d->off_m = AlignUp(4 * (size_t)R);
@@ -356,9 +381,10 @@ TfLiteStatus SharedRowsTail(const OpData& d, uint8_t* scratch, const int8_t* x,
   const int R = d.rows, C = d.cols;
   int8_t* ur = reinterpret_cast<int8_t*>(scratch + d.off_ur);  // distinct r
   int8_t* um = reinterpret_cast<int8_t*>(scratch + d.off_um);  // m of each distinct pair
+  // row_t right after row_rg: the chained launch reads both as one table
   uintptr_t* row_rg = reinterpret_cast<uintptr_t*>(scratch + d.off_tabs);  // row -> rg row
-  uintptr_t* pair_rg = row_rg + R;                                         // pair -> rg row
-  uintptr_t* row_t = pair_rg + R;                                          // row -> t row
+  uintptr_t* row_t = row_rg + R;                                           // row -> t row
+  uintptr_t* pair_rg = row_t + R;                                          // pair -> rg row
 
   DedupTables& tab = g_dedup;
   if (++tab.stamp == 0) {  // stamp wrapped: forget every old entry
@@ -436,6 +462,21 @@ TfLiteStatus SharedRowsTail(const OpData& d, uint8_t* scratch, const int8_t* x,
   if (d.ew_ok[kSubT]) Launch(d, kSubT, beta, 0, false, c, C, false, b, k2, C);
   else Step(d, kSubT, vec, beta, t_shape, c, t_shape, b);
   STEP_MARK(g_ln_steps);  // 8: t
+  if (d.chain) {  // y = xs + t in one launch, xs on chip
+    NpuEwise e = d.ew_chain;
+    e.a = x; e.a_stride = C; e.a_bcast = false; e.a_const = npu_is_model_const(x);
+    e.b = a; e.b_stride = 0; e.b_bcast = false; e.b_const = false;
+    e.b_rows = row_rg; e.b_len = (size_t)k1 * C;
+    e.c = b; e.c_len = (size_t)k2 * C; e.c_const = false;
+    e.y = y; e.y_stride = (uint32_t)C; e.no_y = false;
+    e.rows = R; e.cols = C;
+    e.row_sums = nullptr;
+    npu_ewise_counted(e);
+    STEP_MARK(g_ln_steps);  // 9: xs and y
+    STEP_MARK(g_ln_steps);  // 10
+    STEP_END(g_ln_steps, "LN");
+    return kTfLiteOk;
+  }
   Launch(d, kMulXs, x, C, false, a, 0, false, c, R, C, row_rg, (size_t)k1 * C);  // c = xs
   STEP_MARK(g_ln_steps);  // 9: xs
   Launch(d, kAddY, c, C, false, b, 0, false, y, R, C, row_t, (size_t)k2 * C);  // y = xs + t
