@@ -17,7 +17,8 @@
 //   plain: one channel per DSP (hi = 0), GW=8 channels, as before.
 // X_KEEP (flags[2]): X is not read; the X banks still hold the previous
 //   GEMM's X, which the driver guarantees has the same M, K and contents
-//   (consecutive FULLY_CONNECTEDs on one input, e.g. Q / K / V).
+//   (consecutive FULLY_CONNECTEDs on one input, e.g. Q / K / V), or that
+//   EWISE wrote there (ext_xb_*, chain mode flags[11]: the LayerNorm output).
 // One "tile" = 25 rows x GW channels, K cycles (one k per cycle).
 // Order: for group g (GW channels) { for pass p (25 rows) { tile } }.
 //
@@ -75,7 +76,12 @@ module npu_gemm (
     output reg [ 3:0] seg_nbytes,
     output reg [63:0] seg_data,
     input      [ 3:0] seg_space,
-    input             wr_idle
+    input             wr_idle,
+    // X bank writes from EWISE (only while the GEMM is idle)
+    input             ext_xb_v,
+    input      [ 4:0] ext_xb_bank,
+    input      [11:0] ext_xb_wa,
+    input      [31:0] ext_xb_wd
 );
     localparam R = 25;
     localparam C = 8;             // DSP columns
@@ -317,6 +323,13 @@ module npu_gemm (
                     end
                     default: ;
                 endcase
+            end
+            // EWISE writes (chain mode, flags[11]) while the GEMM is idle:
+            // never at the same time as an X load
+            if (ext_xb_v) begin
+                xb_we[ext_xb_bank] <= 4'hF;
+                xb_wa <= ext_xb_wa;
+                xb_wd <= ext_xb_wd;
             end
         end
     end

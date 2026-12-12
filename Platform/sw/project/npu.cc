@@ -47,7 +47,9 @@ void add_clean(const void* p, size_t len) {
 
 // ---------------------------------------------------------------------------
 // GEMM X reuse (X_KEEP). The GEMM's X banks keep the X of the last GEMM that
-// read it; only a GEMM writes them. A GEMM may skip reading X when it has the
+// read it; a GEMM writes them, and so does an EWISE chain launch with
+// NpuEwise::x_bank (its y, as X of M = rows, K = cols, stride y_stride; see
+// npu_ewise()). A GEMM may skip reading X when it has the
 // same X address, row stride, M and K as that GEMM and the memory is
 // unchanged since. The record is dropped by anything that may have written
 // memory in between: a CPU kernel (epoch bump), a declared CPU store, any
@@ -284,7 +286,8 @@ void ewise_write_regs(const NpuEwise& e) {
                          (e.b_rows ? NPU_EW_B_ROWS : 0u) |
                          (e.ln_fuse ? NPU_EW_LN_FUSE : (e.row_sums ? NPU_EW_ROW_SUMS : 0u)) |
                          (e.no_y ? NPU_EW_NO_Y : 0u) | (e.chain ? NPU_EW_CHAIN : 0u) |
-                         (e.chain && e.c_once ? NPU_EW_C_ONCE : 0u) | e.mode;
+                         (e.chain && e.c_once ? NPU_EW_C_ONCE : 0u) |
+                         (npu_ewise_x_bank_ok(e) ? NPU_EW_X_BANK : 0u) | e.mode;
   NPU_REGW(0, e.a, e.a_stride);
   NPU_REGW(2, e.b, e.b_stride);
   NPU_REGW(4, e.y, e.y_stride);
@@ -332,6 +335,11 @@ void npu_ewise(const NpuEwise& e) {
   NPU_WAIT();
   uint64_t t2 = perf_get_mcycle64();
 
+  // x_bank: the X banks now hold y as a GEMM's X (ewise_write_regs dropped
+  // the old record). y is in memory too, unchanged until the record is
+  // dropped by the same rules as a GEMM's.
+  if (npu_ewise_x_bank_ok(e))
+    g_gemm_x = {e.y, e.y_stride, g_npu_cpu_epoch, e.rows, e.cols, true};
   if (y_len) {
     if (inval_after) npu_cache_inval(e.y, y_len);
     else add_clean(e.y, y_len);

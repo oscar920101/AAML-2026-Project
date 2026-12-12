@@ -92,6 +92,7 @@
 #define NPU_EW_LN_FUSE 256u
 #define NPU_EW_CHAIN 512u
 #define NPU_EW_C_ONCE 1024u  // chain: row 0's C row for every row, read once
+#define NPU_EW_X_BANK 2048u  // chain: y also into the GEMM X banks (see NpuEwise::x_bank)
 #define NPU_EW_MIN_COLS_SUMS_AND_Y 5
 #define NPU_EW_MAX_ROWS 4095
 #define NPU_EW_MAX_COLS 2048
@@ -174,7 +175,17 @@ struct NpuEwise {
   // chain with NPU_EW_C_ONCE: b_rows[rows] (row 0's C row) is used for every
   // row and read once; the other C entries are not used
   bool c_once = false;
+  // chain: y is also written into the GEMM X banks, in the layout a GEMM
+  // with M = rows, K = cols loads, so a following GEMM on X = y (same row
+  // stride) skips reading X (X_KEEP). Used only when npu_ewise_x_bank_ok().
+  bool x_bank = false;
 };
+// The conditions for NpuEwise::x_bank (chain, Y written, rows <= the GEMM's
+// M, cols a multiple of 8 within the GEMM's K range).
+inline bool npu_ewise_x_bank_ok(const NpuEwise& e) {
+  return e.x_bank && e.chain && !e.no_y && e.rows >= 1 && e.rows <= NPU_GEMM_MAX_M &&
+         e.cols % 8 == 0 && e.cols >= NPU_GEMM_MIN_K && e.cols <= NPU_GEMM_MAX_K;
+}
 // Launch an elementwise op and wait for it (handles D-cache maintenance,
 // including the B row table).
 void npu_ewise(const NpuEwise& e);

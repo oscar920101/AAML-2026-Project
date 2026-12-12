@@ -19,20 +19,23 @@ namespace {
 CfuWord regs[NPU_NUM_REGS + 1];
 uint64_t g_ops = 0;
 // launch counts, printed at exit when NPU_MODEL_STATS is set
-uint64_t g_gemms = 0, g_gemm_keeps = 0, g_chains = 0, g_chain_c_once = 0;
+uint64_t g_gemms = 0, g_gemm_keeps = 0, g_chains = 0, g_chain_c_once = 0, g_chain_xbank = 0;
 struct StatsAtExit {
   ~StatsAtExit() {
     if (getenv("NPU_MODEL_STATS"))
-      fprintf(stderr, "NPU model: %llu GEMMs (%llu X_KEEP), %llu chains (%llu C once)\n",
+      fprintf(stderr,
+              "NPU model: %llu GEMMs (%llu X_KEEP), %llu chains (%llu C once, %llu X bank)\n",
               (unsigned long long)g_gemms, (unsigned long long)g_gemm_keeps,
-              (unsigned long long)g_chains, (unsigned long long)g_chain_c_once);
+              (unsigned long long)g_chains, (unsigned long long)g_chain_c_once,
+              (unsigned long long)g_chain_xbank);
   }
 } g_stats_at_exit;
 
 int32_t R32(int i) { return (int32_t)(uint32_t)regs[i]; }
 
-// The GEMM X banks: the X of the last GEMM that loaded it. X_KEEP reuses it,
-// as the hardware does, so a stale reuse shows up as a wrong result.
+// The GEMM X banks: the X of the last GEMM that loaded it, or the y of an
+// EWISE chain launch with NPU_EW_X_BANK. X_KEEP reuses it, as the hardware
+// does, so a stale reuse shows up as a wrong result.
 std::vector<int8_t> g_gemm_x;
 int g_gemm_xm = 0, g_gemm_xk = 0;
 
@@ -117,13 +120,16 @@ void run_ewise() {
       (sums && !no_y && cols < NPU_EW_MIN_COLS_SUMS_AND_Y) ||
       (lnf && (mode != NPU_EW_MODE_ADD || b_rows || no_y || (flags & NPU_EW_ROW_SUMS))) ||
       (lnc && (lnf || !b_rows || bcb || no_y || (flags & (NPU_EW_ROW_SUMS | NPU_EW_KEEP_LUT)))) ||
-      ((flags & NPU_EW_C_ONCE) && !lnc)) {
+      ((flags & NPU_EW_C_ONCE) && !lnc) ||
+      ((flags & NPU_EW_X_BANK) && (!lnc || rows > NPU_GEMM_MAX_M || cols % 8 != 0 ||
+                                   cols < NPU_GEMM_MIN_K))) {
     fprintf(stderr, "NPU model: unsupported EWISE rows=%d cols=%d flags=%u\n", rows, cols, flags);
     abort();
   }
   if (lnc) {
     ++g_chains;
     if (flags & NPU_EW_C_ONCE) ++g_chain_c_once;
+    if (flags & NPU_EW_X_BANK) ++g_chain_xbank;
   }
   auto s18 = [](int32_t v) {  // the hardware multiplier sees 18-bit operands
     if (v >= (1 << 17) || v < -(1 << 17)) {
@@ -181,6 +187,12 @@ void run_ewise() {
     } else if (sums) {
       sums[r] = row_sum;
     }
+  }
+  if (flags & NPU_EW_X_BANK) {  // y also into the GEMM X banks (M = rows, K = cols)
+    g_gemm_x.resize((size_t)rows * cols);
+    for (int r = 0; r < rows; ++r) memcpy(&g_gemm_x[(size_t)r * cols], y + (size_t)r * ys, cols);
+    g_gemm_xm = rows;
+    g_gemm_xk = cols;
   }
   ++g_ops;
 }

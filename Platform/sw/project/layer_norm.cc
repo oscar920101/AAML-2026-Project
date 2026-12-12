@@ -527,6 +527,11 @@ TfLiteStatus SharedRowsTail(const OpData& d, uint8_t* scratch, const int8_t* x,
     e.y = y; e.y_stride = (uint32_t)C; e.no_y = false;
     e.rows = R; e.cols = C;
     e.row_sums = nullptr;
+#ifndef NPU_DISABLE_LN_XBANK
+    // y also into the GEMM X banks: the FULLY_CONNECTED that follows (Q, V,
+    // FFN 1) skips reading its X. Not for the [CLS] layer's single row.
+    e.x_bank = R > 1;
+#endif
     npu_ewise_counted(e);
     STEP_MARK(g_ln_steps);  // 9: xs and y
     STEP_MARK(g_ln_steps);  // 10

@@ -314,27 +314,11 @@ struct CCase {
   int conce;
 };
 
-static int gen_chain(FILE* fc, FILE* fe, std::uniform_int_distribution<int>& b8) {
-  std::vector<CCase> cs = {
-      {1, 125, 512, false, -1, 0, 0, 0, 0, 0, 3, 40, 10, 0},   // LayerNorm xs + t
-      {1, 125, 512, false, -1, 0, 0, 0, 0, 0, 1, 1, 125, 1},   // one rg row, distinct t rows
-      {1, 125, 512, false,  0, 0, 0, 0, 0, 0, 2, 0, 3, 0},     // A row stride 0
-      {0,   7,  13, false, 17, 3, 1, 2, 3, 1, 3, 0, 4, 0},     // odd sizes and alignment
-      {2,  37,  13, true,   1, 1, 2, 1, 0, 3, 4, 3, 5, 2},     // A broadcast, sqd
-      {1,   1, 512, false, -1, 0, 0, 0, 0, 0, 1, 0, 1, 0},     // one row
-      {0, 256,  64, false, -1, 0, 0, 0, 1, 0, 5, 0, 256, 1},   // max rows
-      {1, 256,   5, false, -1, 0, 0, 0, 0, 0, 7, 1, 9, 0},   // shortest rows
-      {1,   3, 2048, false, -1, 0, 0, 1, 2, 0, 2, 0, 3, 1},    // longest rows
-      {1,  40,   1, false, -1, 0, 0, 0, 0, 0, 2, 0, 2, 0},     // one column
-      // C once: LayerNorm t = beta - m * rg (A = m per row, broadcast)
-      {1,  50, 512, true,   1, 0, 0, 0, 0, 0, 10, 0, 3, 0, 1},
-      {0,   7,  13, false, 17, 3, 1, 2, 3, 1, 3, 0, 4, 0, 1},  // odd sizes and alignment
-      {1, 256,   5, false, -1, 0, 0, 0, 1, 0, 7, 1, 9, 0, 1},  // shortest rows, most rows
-      {2,   1, 512, true,   1, 0, 0, 0, 0, 0, 1, 0, 2, 0, 1},  // one row, sqd
-      {1,  30, 2048, true,  1, 0, 0, 0, 2, 0, 4, 2, 2, 1, 1},  // longest rows
-  };
-  for (size_t ci = 0; ci < cs.size(); ++ci) {
-    const CCase& c = cs[ci];
+// one chain case; xb: also write y into the GEMM X banks (flags[11]), and
+// return y (rows x cols, packed) in *yout
+static void emit_chain(const CCase& c, size_t ci, FILE* fc, FILE* fe,
+                       std::uniform_int_distribution<int>& b8, bool xb,
+                       std::vector<uint8_t>* yout) {
     const int ars = c.ars < 0 ? c.cols : c.ars;
     const int ys = c.cols + c.ys_pad;
     const uint32_t alen = (c.rows - 1) * ars + (c.bca ? 1 : c.cols);
@@ -380,6 +364,7 @@ static int gen_chain(FILE* fc, FILE* fe, std::uniform_int_distribution<int>& b8)
     const int32_t lo = -128 + (int)(ci % 2) * 5, hi = 127 - (int)(ci % 3) * 3;
     const int32_t lo2 = -128 + (int)(ci % 3), hi2 = 127 - (int)(ci % 2);
     std::vector<uint8_t> yr(mem.begin() + yg, mem.begin() + yg + rlen);
+    if (yout) yout->assign((size_t)c.rows * c.cols, 0);
     for (int r = 0; r < c.rows; ++r)
       for (int k = 0; k < c.cols; ++k) {
         const uint8_t av = mem[a + r * ars + (c.bca ? 0 : k)];
@@ -395,9 +380,10 @@ static int gen_chain(FILE* fc, FILE* fe, std::uniform_int_distribution<int>& b8)
         int32_t o2 = npu_mbqm(s2, mult2, shift2) + zp2;
         o2 = o2 < lo2 ? lo2 : (o2 > hi2 ? hi2 : o2);
         yr[8 + r * ys + k] = (uint8_t)o2;
+        if (yout) (*yout)[(size_t)r * c.cols + k] = (uint8_t)o2;
       }
-    const uint32_t flags =
-        (c.bca ? 1u : 0u) | ((uint32_t)c.mode << 2) | 32u | 512u | (c.conce ? 1024u : 0u);
+    const uint32_t flags = (c.bca ? 1u : 0u) | ((uint32_t)c.mode << 2) | 32u | 512u |
+                           (c.conce ? 1024u : 0u) | (xb ? 2048u : 0u);
     uint32_t regs[24] = {MEM_BASE + a, (uint32_t)ars, MEM_BASE + b, 0u,
                          MEM_BASE + y, (uint32_t)ys, MEM_BASE + lut, flags,
                          (uint32_t)c.rows, MEM_BASE + tab, (uint32_t)c.cols, 0u, 0,
@@ -407,9 +393,30 @@ static int gen_chain(FILE* fc, FILE* fe, std::uniform_int_distribution<int>& b8)
     for (int i = 0; i < 24; ++i) fprintf(fc, "%08x\n", regs[i]);
     fprintf(fc, "%08x\n%08x\n%08x\n", yg, rlen, 2u);
     for (uint8_t v : yr) fprintf(fe, "%02x\n", v);
-    printf("chain case %zu: mode=%d rows=%d cols=%d bk=%d ck=%d conce=%d\n", ci, c.mode, c.rows,
-           c.cols, c.bk, c.ck, c.conce);
-  }
+    printf("chain case %zu: mode=%d rows=%d cols=%d bk=%d ck=%d conce=%d xb=%d\n", ci, c.mode,
+           c.rows, c.cols, c.bk, c.ck, c.conce, xb ? 1 : 0);
+}
+
+static int gen_chain(FILE* fc, FILE* fe, std::uniform_int_distribution<int>& b8) {
+  std::vector<CCase> cs = {
+      {1, 125, 512, false, -1, 0, 0, 0, 0, 0, 3, 40, 10, 0},   // LayerNorm xs + t
+      {1, 125, 512, false, -1, 0, 0, 0, 0, 0, 1, 1, 125, 1},   // one rg row, distinct t rows
+      {1, 125, 512, false,  0, 0, 0, 0, 0, 0, 2, 0, 3, 0},     // A row stride 0
+      {0,   7,  13, false, 17, 3, 1, 2, 3, 1, 3, 0, 4, 0},     // odd sizes and alignment
+      {2,  37,  13, true,   1, 1, 2, 1, 0, 3, 4, 3, 5, 2},     // A broadcast, sqd
+      {1,   1, 512, false, -1, 0, 0, 0, 0, 0, 1, 0, 1, 0},     // one row
+      {0, 256,  64, false, -1, 0, 0, 0, 1, 0, 5, 0, 256, 1},   // max rows
+      {1, 256,   5, false, -1, 0, 0, 0, 0, 0, 7, 1, 9, 0},   // shortest rows
+      {1,   3, 2048, false, -1, 0, 0, 1, 2, 0, 2, 0, 3, 1},    // longest rows
+      {1,  40,   1, false, -1, 0, 0, 0, 0, 0, 2, 0, 2, 0},     // one column
+      // C once: LayerNorm t = beta - m * rg (A = m per row, broadcast)
+      {1,  50, 512, true,   1, 0, 0, 0, 0, 0, 10, 0, 3, 0, 1},
+      {0,   7,  13, false, 17, 3, 1, 2, 3, 1, 3, 0, 4, 0, 1},  // odd sizes and alignment
+      {1, 256,   5, false, -1, 0, 0, 0, 1, 0, 7, 1, 9, 0, 1},  // shortest rows, most rows
+      {2,   1, 512, true,   1, 0, 0, 0, 0, 0, 1, 0, 2, 0, 1},  // one row, sqd
+      {1,  30, 2048, true,  1, 0, 0, 0, 2, 0, 4, 2, 2, 1, 1},  // longest rows
+  };
+  for (size_t ci = 0; ci < cs.size(); ++ci) emit_chain(cs[ci], ci, fc, fe, b8, false, nullptr);
   return (int)cs.size();
 }
 
@@ -544,45 +551,12 @@ static int gen_rowop(FILE* fc, FILE* fe, std::uniform_int_distribution<int>& b8)
   return (int)cs.size();
 }
 
-int main() {
-  std::vector<Case> cases = {
-      // m    k     n   trans  bias  xmis wmis ymis xpad wpad ypad
-      {125, 512,  64, false, true,  0, 0, 0, 0, 0, 0},   // FC-like
-      { 37,  50,  13, false, false, 1, 3, 2, 3, 1, 5},   // odd everything
-      {125, 125,  64, true,  false, 0, 0, 0, 0, 0, 0},   // attn x V (trans)
-      {125,  64, 125, false, false, 0, 0, 0, 0, 0, 0},   // Q x K^T
-      {  1, 512,   2, false, true,  0, 0, 0, 0, 0, 0},   // classifier
-      { 30, 100,  40, false, true,  2, 1, 3, 2, 3, 1},   // several groups
-      { 60,  33,  21, true,  true,  3, 2, 1, 1, 2, 3},   // trans, odd
-      {125, 2048, 16, false, true,  0, 0, 0, 0, 0, 0},   // K = 2048 (full W region)
-      // packed mode (w_off = 0, not transposed): group = 16 channels
-      { 50,  64,  25, false, true,  1, 2, 3, 1, 3, 2},   // last group 9 channels
-      { 26,  40,  40, false, false, 0, 1, 0, 0, 2, 0},   // last group 8 channels
-      {125, 128, 129, false, true,  0, 0, 1, 0, 0, 3},   // last group 1 channel
-      {  1, 512,  48, false, true,  0, 0, 0, 0, 0, 0},   // one token
-      {125, 2048, 32, false, true,  0, 0, 0, 0, 0, 0, 1},  // largest sums
-      { 77, 2048, 24, false, false, 0, 0, 0, 0, 0, 0, 2},  // full-size products, both signs
-      { 25, 300,  17, false, true,  0, 0, 0, 0, 0, 0, 2},
-      // X_KEEP: Q / K / V-like chain on one X, then odd sizes and a
-      // transposed W after a packed one
-      {125, 512, 512, false, true,  0, 0, 0, 0, 0, 0},
-      {125, 512, 512, false, true,  2, 0, 0, 3, 0, 0, 0, 1},
-      {125, 512,  96, false, false, 0, 1, 3, 0, 2, 5, 0, 1},
-      { 37,  50,  13, false, true,  1, 3, 2, 3, 1, 5},
-      { 37,  50,  30, true,  true,  3, 2, 1, 1, 2, 3, 0, 1},
-      { 37,  50,  21, false, false, 0, 0, 0, 0, 0, 0, 2, 1},
-  };
-  FILE* fc = fopen("cfg.hex", "w");
-  FILE* fe = fopen("exp.hex", "w");
-  std::uniform_int_distribution<int> b8(-128, 127);
-  uint32_t exp_total = 0;
-  uint32_t px = 0, pxs = 0;  // previous case's X (for keep cases)
-  for (size_t ci = 0; ci < cases.size(); ++ci) {
-    const Case& c = cases[ci];
-    if (c.keep && (ci == 0 || cases[ci - 1].m != c.m || cases[ci - 1].k != c.k)) {
-      fprintf(stderr, "case %zu: keep needs the previous case's m, k\n", ci);
-      return 1;
-    }
+// one GEMM case. keep: X_KEEP, the result uses the previous X (px, pxs), or
+// xext (m x k, packed) when given: X that EWISE wrote into the X banks.
+// force_plain: -1 = w_off != 0 by the case index (as before), 0 / 1 = forced.
+static void emit_gemm(const Case& c, size_t ci, FILE* fc, FILE* fe,
+                      std::uniform_int_distribution<int>& b8, uint32_t& px, uint32_t& pxs,
+                      const std::vector<uint8_t>* xext, int force_plain) {
     const uint32_t xs = c.k + c.x_pad;
     const uint32_t ws = (c.trans ? c.n : c.k) + c.w_pad;
     const uint32_t ys = c.n + c.y_pad;
@@ -616,7 +590,8 @@ int main() {
     // cases from 8 on
     const int32_t xo = c.ext ? -127 : std::uniform_int_distribution<int>(-127, 128)(rng);
     // case 20: X_KEEP in plain mode (w_off != 0, not transposed)
-    const int32_t wo = ((ci % 2 && ci < 8) || ci == 20) ? std::uniform_int_distribution<int>(-127, 128)(rng) : 0;
+    const bool plain = force_plain >= 0 ? force_plain != 0 : ((ci % 2 && ci < 8) || ci == 20);
+    const int32_t wo = plain ? std::uniform_int_distribution<int>(-127, 128)(rng) : 0;
     const int32_t mult = std::uniform_int_distribution<int32_t>(1 << 30, 0x7FFFFFFF)(rng);
     // ext 1 sums are ~6.7e7: scale them into the int8 range
     const int32_t shift = c.ext == 1 ? -19 : std::uniform_int_distribution<int>(-14, 1)(rng);
@@ -629,7 +604,7 @@ int main() {
       for (int n = 0; n < c.n; ++n) {
         int32_t acc = 0;
         for (int k = 0; k < c.k; ++k) {
-          int32_t xv = (int8_t)mem[xr + t * xrs + k];
+          int32_t xv = xext ? (int8_t)(*xext)[(size_t)t * c.k + k] : (int8_t)mem[xr + t * xrs + k];
           int32_t wv = c.trans ? (int8_t)mem[w + k * ws + n] : (int8_t)mem[w + n * ws + k];
           acc += (xv + xo) * (wv + wo);
         }
@@ -651,15 +626,99 @@ int main() {
     for (int i = 0; i < 24; ++i) fprintf(fc, "%08x\n", regs[i]);
     fprintf(fc, "%08x\n%08x\n%08x\n", yg, y_len + 16, 1u);
     for (uint8_t v : yr) fprintf(fe, "%02x\n", v);
-    exp_total += y_len + 16;
     printf("case %zu: m=%d k=%d n=%d trans=%d bias=%d keep=%d xo=%d wo=%d shift=%d\n", ci, c.m,
            c.k, c.n, c.trans, c.bias, c.keep, xo, wo, shift);
+}
+
+// ---------------------------------------------------------------------------
+// X bank write (chain flags[11]) then a GEMM with X_KEEP: the GEMM must use
+// the chain's y (X_ADDR points at fresh random data). Also: a GEMM without
+// X_KEEP after it (normal load), and a chain without the flag in between
+// (must leave the X banks alone).
+// ---------------------------------------------------------------------------
+static int gen_xbank(FILE* fc, FILE* fe, std::uniform_int_distribution<int>& b8) {
+  int n = 0;
+  uint32_t px = 0, pxs = 0;
+  std::vector<uint8_t> y, y2;
+  auto chain = [&](const CCase& c, bool xb, std::vector<uint8_t>* out) {
+    emit_chain(c, 100 + n, fc, fe, b8, xb, out); ++n;
+  };
+  auto gemm = [&](const Case& c, const std::vector<uint8_t>* xe, int plain) {
+    emit_gemm(c, 100 + n, fc, fe, b8, px, pxs, xe, plain); ++n;
+  };
+  //       mode rows cols  bca  ars ys amis bmis cmis ymis bk br  ck  cr conce
+  // LayerNorm-like (xs + t), then a packed FC (Q / V / FFN1)
+  chain({1, 125, 512, false, -1, 0, 0, 0, 0, 0, 3, 40, 10, 0}, true, &y);
+  gemm({125, 512, 64, false, true, 0, 0, 0, 0, 0, 0, 0, 1}, &y, 0);
+  // longest rows: the last slot ends at the last word of the banks (2559)
+  chain({1, 125, 2048, false, -1, 0, 0, 1, 2, 0, 2, 0, 3, 0}, true, &y);
+  gemm({125, 2048, 16, false, true, 0, 0, 0, 0, 0, 0, 0, 1}, &y, 0);
+  // rows not a multiple of 25, padded / misaligned Y, odd output channels
+  chain({0, 37, 512, false, -1, 3, 1, 2, 3, 1, 3, 0, 4, 0}, true, &y);
+  gemm({37, 512, 21, false, false, 1, 0, 2, 3, 0, 1, 0, 1}, &y, 0);
+  // C once (t = beta - m * rg), then plain mode (w_off != 0)
+  chain({1, 50, 512, true, 1, 0, 0, 0, 0, 0, 10, 0, 3, 0, 1}, true, &y);
+  gemm({50, 512, 40, false, true, 0, 0, 0, 0, 0, 0, 0, 1}, &y, 1);
+  // short rows, transposed W
+  chain({2, 26, 64, false, -1, 5, 1, 2, 3, 1, 3, 0, 4, 0}, true, &y);
+  gemm({26, 64, 30, true, true, 3, 2, 1, 1, 2, 3, 0, 1}, &y, -1);
+  // a GEMM without X_KEEP loads X as usual; X_KEEP after it uses that X
+  chain({1, 125, 512, false, -1, 0, 0, 0, 0, 0, 3, 40, 10, 0}, true, &y);
+  gemm({125, 512, 32, false, true, 0, 0, 0, 0, 0, 0, 0, 0}, nullptr, 0);
+  gemm({125, 512, 48, false, true, 0, 0, 0, 0, 0, 0, 0, 1}, nullptr, 0);
+  // a chain without the flag in between leaves the X banks alone
+  chain({1, 37, 512, false, -1, 0, 0, 0, 0, 0, 3, 0, 4, 0}, true, &y);
+  chain({1, 37, 512, false, -1, 0, 0, 0, 0, 0, 3, 0, 4, 0}, false, &y2);
+  gemm({37, 512, 24, false, true, 0, 0, 0, 0, 0, 0, 0, 1}, &y, 0);
+  return n;
+}
+
+int main() {
+  std::vector<Case> cases = {
+      // m    k     n   trans  bias  xmis wmis ymis xpad wpad ypad
+      {125, 512,  64, false, true,  0, 0, 0, 0, 0, 0},   // FC-like
+      { 37,  50,  13, false, false, 1, 3, 2, 3, 1, 5},   // odd everything
+      {125, 125,  64, true,  false, 0, 0, 0, 0, 0, 0},   // attn x V (trans)
+      {125,  64, 125, false, false, 0, 0, 0, 0, 0, 0},   // Q x K^T
+      {  1, 512,   2, false, true,  0, 0, 0, 0, 0, 0},   // classifier
+      { 30, 100,  40, false, true,  2, 1, 3, 2, 3, 1},   // several groups
+      { 60,  33,  21, true,  true,  3, 2, 1, 1, 2, 3},   // trans, odd
+      {125, 2048, 16, false, true,  0, 0, 0, 0, 0, 0},   // K = 2048 (full W region)
+      // packed mode (w_off = 0, not transposed): group = 16 channels
+      { 50,  64,  25, false, true,  1, 2, 3, 1, 3, 2},   // last group 9 channels
+      { 26,  40,  40, false, false, 0, 1, 0, 0, 2, 0},   // last group 8 channels
+      {125, 128, 129, false, true,  0, 0, 1, 0, 0, 3},   // last group 1 channel
+      {  1, 512,  48, false, true,  0, 0, 0, 0, 0, 0},   // one token
+      {125, 2048, 32, false, true,  0, 0, 0, 0, 0, 0, 1},  // largest sums
+      { 77, 2048, 24, false, false, 0, 0, 0, 0, 0, 0, 2},  // full-size products, both signs
+      { 25, 300,  17, false, true,  0, 0, 0, 0, 0, 0, 2},
+      // X_KEEP: Q / K / V-like chain on one X, then odd sizes and a
+      // transposed W after a packed one
+      {125, 512, 512, false, true,  0, 0, 0, 0, 0, 0},
+      {125, 512, 512, false, true,  2, 0, 0, 3, 0, 0, 0, 1},
+      {125, 512,  96, false, false, 0, 1, 3, 0, 2, 5, 0, 1},
+      { 37,  50,  13, false, true,  1, 3, 2, 3, 1, 5},
+      { 37,  50,  30, true,  true,  3, 2, 1, 1, 2, 3, 0, 1},
+      { 37,  50,  21, false, false, 0, 0, 0, 0, 0, 0, 2, 1},
+  };
+  FILE* fc = fopen("cfg.hex", "w");
+  FILE* fe = fopen("exp.hex", "w");
+  std::uniform_int_distribution<int> b8(-128, 127);
+  uint32_t px = 0, pxs = 0;  // previous case's X (for keep cases)
+  for (size_t ci = 0; ci < cases.size(); ++ci) {
+    const Case& c = cases[ci];
+    if (c.keep && (ci == 0 || cases[ci - 1].m != c.m || cases[ci - 1].k != c.k)) {
+      fprintf(stderr, "case %zu: keep needs the previous case's m, k\n", ci);
+      return 1;
+    }
+    emit_gemm(c, ci, fc, fe, b8, px, pxs, nullptr, -1);
   }
   int nc = (int)cases.size();
   nc += gen_ewise(fc, fe, b8);
   nc += gen_lnf(fc, fe, b8);
   nc += gen_chain(fc, fe, b8);
   nc += gen_rowop(fc, fe, b8);
+  nc += gen_xbank(fc, fe, b8);
   fclose(fc);
   fclose(fe);
   FILE* fm = fopen("mem.hex", "w");

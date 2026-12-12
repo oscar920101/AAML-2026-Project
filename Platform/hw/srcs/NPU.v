@@ -198,6 +198,12 @@ module NPU (
     wire [ 3:0] seg_nbytes = e_seg_valid ? e_seg_nbytes : r_seg_valid ? r_seg_nbytes : g_seg_nbytes;
     wire [63:0] seg_data   = e_seg_valid ? e_seg_data   : r_seg_valid ? r_seg_data   : g_seg_data;
 
+    // EWISE -> GEMM X banks (LayerNorm output, chain mode flags[11])
+    wire        e_xb_v;
+    wire [ 4:0] e_xb_bank;
+    wire [11:0] e_xb_wa;
+    wire [31:0] e_xb_wd;
+
     npu_rowop u_rowop (
         .clk(clk), .rst_n(npu_rst_n), .start(rowop_start), .done(rowop_done),
         .cfg_x_addr(regs[0]), .cfg_x_stride(regs[1]),
@@ -226,7 +232,8 @@ module NPU (
         .rq_valid(e_rq_valid), .rq_ready(rq_ready), .rq_addr(e_rq_addr), .rq_len(e_rq_len), .rq_tag(e_rq_tag),
         .rd_valid(rd_valid), .rd_data(rd_data), .rd_tag(rd_tag), .rd_idle(rd_idle),
         .seg_valid(e_seg_valid), .seg_addr(e_seg_addr), .seg_nbytes(e_seg_nbytes), .seg_data(e_seg_data),
-        .seg_space(seg_space), .wr_idle(wr_idle)
+        .seg_space(seg_space), .wr_idle(wr_idle),
+        .xbo_v(e_xb_v), .xbo_bank(e_xb_bank), .xbo_wa(e_xb_wa), .xbo_wd(e_xb_wd)
     );
 
     npu_gemm u_gemm (
@@ -242,7 +249,8 @@ module NPU (
         .rq_valid(g_rq_valid), .rq_ready(rq_ready), .rq_addr(g_rq_addr), .rq_len(g_rq_len), .rq_tag(g_rq_tag),
         .rd_valid(rd_valid), .rd_data(rd_data), .rd_tag(rd_tag), .rd_idle(rd_idle),
         .seg_valid(g_seg_valid), .seg_addr(g_seg_addr), .seg_nbytes(g_seg_nbytes), .seg_data(g_seg_data),
-        .seg_space(seg_space), .wr_idle(wr_idle)
+        .seg_space(seg_space), .wr_idle(wr_idle),
+        .ext_xb_v(e_xb_v), .ext_xb_bank(e_xb_bank), .ext_xb_wa(e_xb_wa), .ext_xb_wd(e_xb_wd)
     );
 
     npu_axi_rd #(.MAX_OUT(4)) u_rd (

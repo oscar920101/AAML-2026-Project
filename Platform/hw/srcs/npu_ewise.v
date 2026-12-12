@@ -40,6 +40,11 @@
 //   the first step of row r.
 //   C once (flags[10], chain mode): every row's C row is the C row of row 0
 //   (T[M]); it is requested once and kept in C buffer slot 0.
+//   X bank write (flags[11], chain mode): every output word of y also goes
+//   to the GEMM X banks in the GEMM's own layout (row r in bank r % 25, slot
+//   r / 25 at (r / 25) * NW, word i of the row at +i), so a following GEMM
+//   with K = N and M = rows can use X_KEEP. Y is still written as usual. The
+//   driver uses it only with N % 8 == 0, N <= 2048 and rows <= 125.
 // Throughput: 4 elements / cycle (one buffer word of A and B, four LUT and
 //   requant lanes) when the memory keeps up.
 // =============================================================================
@@ -57,6 +62,7 @@ module npu_ewise (
     input      [31:0] cfg_lut_addr,
     input      [31:0] cfg_flags,     // [0] bcastA [1] bcastB [3:2] mode [4] keep LUT [5] B row table
                                      // [6] row sums [7] no Y [8] fused LayerNorm
+                                     // [9] chain [10] C once [11] X bank write
     input      [31:0] cfg_btab_addr,
     input      [31:0] cfg_sum_addr,
     input      [31:0] cfg_m,
@@ -87,7 +93,12 @@ module npu_ewise (
     output reg [ 3:0] seg_nbytes,
     output reg [63:0] seg_data,
     input      [ 3:0] seg_space,
-    input             wr_idle
+    input             wr_idle,
+    // GEMM X bank write (flags[11]); the GEMM is idle while EWISE runs
+    output reg        xbo_v,
+    output reg [ 4:0] xbo_bank,
+    output reg [11:0] xbo_wa,
+    output reg [31:0] xbo_wd
 );
     // TAG_T is also ROWOP's tag; each engine only takes read data while busy
     localparam TAG_L = 3'd4, TAG_A = 3'd5, TAG_B = 3'd6, TAG_T = 3'd7;
@@ -99,6 +110,7 @@ module npu_ewise (
     reg        c_once;          // chain mode: one C row for all rows (flags[10])
     reg        lnf;             // fused LayerNorm mode
     reg        lnc;             // chain mode
+    reg        xbw;             // chain mode: y also into the GEMM X banks (flags[11])
     reg [ 5:0] ls2, rs2;        // its SQD requant shifts
     reg [ 1:0] mode;
     reg [11:0] M;          // rows (up to 4095)
@@ -583,6 +595,39 @@ module npu_ewise (
     // before the next row's sum is ready.
     wire data_emit = q_v && q_end && !noy && (q_ph == lnc);
 
+    // X bank write (chain mode, flags[11]): each word of y (second step, in
+    // row order) to bank xq_bank at xq_base + xq_i; one register stage
+    reg [ 4:0] xq_bank;
+    reg [11:0] xq_base;
+    reg [ 9:0] xq_i;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            xbo_v <= 1'b0; xbo_bank <= 0; xbo_wa <= 0; xbo_wd <= 0;
+            xq_bank <= 0; xq_base <= 0; xq_i <= 0;
+        end else begin
+            xbo_v <= 1'b0;
+            if (start) begin
+                xq_bank <= 0; xq_base <= 0; xq_i <= 0;
+            end else if (xbw && q_v && q_ph) begin
+                xbo_v    <= 1'b1;
+                xbo_bank <= xq_bank;
+                xbo_wa   <= xq_base + {2'd0, xq_i};
+                xbo_wd   <= q_word;
+                if (q_rl) begin
+                    xq_i <= 0;
+                    if (xq_bank == 5'd24) begin
+                        xq_bank <= 0;
+                        xq_base <= xq_base + {2'd0, NW};
+                    end else begin
+                        xq_bank <= xq_bank + 5'd1;
+                    end
+                end else begin
+                    xq_i <= xq_i + 10'd1;
+                end
+            end
+        end
+    end
+
     // fused LayerNorm: x words into the x buffer (ADD rows, in order), then
     // m from each ADD row's sum by binary search over T (two cycles a step:
     // read, compare). sp_*: a row sum waiting for the search.
@@ -697,7 +742,7 @@ module npu_ewise (
         if (!rst_n) begin
             busy <= 1'b0; done <= 1'b0; fin_cnt <= 0;
             bca <= 0; bcb <= 0; keep_lut <= 0; btab <= 0; mode <= 0; M <= 0; N <= 0; NW <= 0; ls <= 0; rs <= 0;
-            rsum <= 0; noy <= 0; a_once <= 0; b_once <= 0; c_once <= 0; lnf <= 0; lnc <= 0; ls2 <= 0; rs2 <= 0;
+            rsum <= 0; noy <= 0; a_once <= 0; b_once <= 0; c_once <= 0; lnf <= 0; lnc <= 0; xbw <= 0; ls2 <= 0; rs2 <= 0;
         end else begin
             done <= 1'b0;
             if (start) begin
@@ -710,6 +755,7 @@ module npu_ewise (
                 a_once <= (cfg_a_stride == 32'd0);
                 b_once <= (cfg_b_stride == 32'd0) && !cfg_flags[5];
                 c_once <= cfg_flags[10] && cfg_flags[9];
+                xbw    <= cfg_flags[11] && cfg_flags[9];
                 M <= cfg_m[11:0]; N <= cfg_n[11:0];
                 NW <= (cfg_n[11:0] + 12'd3) >> 2;
                 ls <= $signed(cfg_shift) > 0 ? cfg_shift[5:0] : 6'd0;
