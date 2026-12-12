@@ -42,6 +42,10 @@ int RemoveIdentitySlices(Graph& G);
 // version 2 (output = the softmax).
 int FoldAttnSoftmax(Graph& G);
 
+// pass_order.cc, pass 10: a FULLY_CONNECTED is moved next to the earlier
+// FULLY_CONNECTEDs that read the same input (execution order only).
+int GroupSharedInputFcs(Graph& G);
+
 // cleanup.cc
 size_t RemoveUnusedTensors(ModelT& m);
 size_t RemoveUnusedBuffers(ModelT& m);

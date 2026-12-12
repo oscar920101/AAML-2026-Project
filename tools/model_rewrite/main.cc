@@ -4,7 +4,7 @@
 //
 // usage: rewrite_model [--no-bmm] [--no-uniform] [--no-pre] [--no-cls] [--no-ln]
 //                      [--no-addln] [--no-const] [--no-slice]
-//                      [--no-attnsm] in.tflite out.tflite
+//                      [--no-attnsm] [--no-fcorder] in.tflite out.tflite
 // Every pass is on by default; each flag turns one off.
 #include <cstdio>
 #include <cstring>
@@ -17,7 +17,7 @@ using namespace rewrite;
 
 int main(int argc, char** argv) {
   bool bmm = true, uniform = true, cls = true, pre = true, ln = true, addln = true,
-       cfold = true, slice = true, attnsm = true;
+       cfold = true, slice = true, attnsm = true, fcorder = true;
   std::vector<const char*> files;
   for (int i = 1; i < argc; ++i) {
     if (!strcmp(argv[i], "--no-bmm")) bmm = false;
@@ -29,12 +29,14 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--no-const")) cfold = false;
     else if (!strcmp(argv[i], "--no-slice")) slice = false;
     else if (!strcmp(argv[i], "--no-attnsm")) attnsm = false;
+    else if (!strcmp(argv[i], "--no-fcorder")) fcorder = false;
     else files.push_back(argv[i]);
   }
   if (files.size() != 2) {
     fprintf(stderr,
             "usage: %s [--no-bmm] [--no-uniform] [--no-pre] [--no-cls] [--no-ln] "
-            "[--no-addln] [--no-const] [--no-slice] [--no-attnsm] in.tflite out.tflite\n",
+            "[--no-addln] [--no-const] [--no-slice] [--no-attnsm] [--no-fcorder] "
+            "in.tflite out.tflite\n",
             argv[0]);
     return 1;
   }
@@ -57,6 +59,7 @@ int main(int argc, char** argv) {
   const int consts = cfold ? FoldConstantMuls(G) : 0;
   const int slices = slice ? RemoveIdentitySlices(G) : 0;
   const int attnsms = bmm && pre && attnsm ? FoldAttnSoftmax(G) : 0;
+  const int fcmoves = fcorder ? GroupSharedInputFcs(G) : 0;
   const size_t removed = RemoveUnusedTensors(*m);
   const size_t removed_bufs = RemoveUnusedBuffers(*m);
 
@@ -70,9 +73,9 @@ int main(int argc, char** argv) {
   o.write(reinterpret_cast<const char*>(fbb.GetBufferPointer()), fbb.GetSize());
   printf("folded %d RESHAPEs, %d BATCH_MATMULs -> AAML_HEAD_BMM, %d attention blocks -> "
          "AAML_UNIFORM_ATTN, %d -> AAML_ATTN_PRE, %d ops on the [CLS] row only, "
-         "%d LayerNorms -> AAML_LAYER_NORM (%d with their residual ADD), %d constant MULs, %d identity slices, %d ATTN_PRE + SOFTMAX; "
+         "%d LayerNorms -> AAML_LAYER_NORM (%d with their residual ADD), %d constant MULs, %d identity slices, %d ATTN_PRE + SOFTMAX, %d FCs moved next to their input's other FCs; "
          "removed %zu tensors, %zu buffers; %zu ops, %zu bytes\n",
-         reshapes, bmms, attn.uniform, attn.pre, cls_ops, lns, addlns, consts, slices, attnsms, removed, removed_bufs,
+         reshapes, bmms, attn.uniform, attn.pre, cls_ops, lns, addlns, consts, slices, attnsms, fcmoves, removed, removed_bufs,
          m->subgraphs[0]->operators.size(), (size_t)fbb.GetSize());
   return 0;
 }

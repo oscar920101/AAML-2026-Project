@@ -33,6 +33,10 @@ struct Case {
   //    accumulators). 2: x and W in {-128, 127}, x_off = -127: products of
   //    both signs at full size (many wraps of the packed low field).
   int ext;
+  // 1: X_KEEP (flags[2]) after the previous case, which must have the same
+  //    m and k. X_ADDR points at fresh random data, but the result must use
+  //    the previous case's X (still in the X banks), so a reload is caught.
+  int keep;
 };
 
 static std::vector<uint8_t> mem(MEM_SIZE, 0);
@@ -305,6 +309,9 @@ struct CCase {
   uint32_t amis, bmis, cmis, ymis;
   int bk, bruns;      // B: distinct rows; > 0 runs: row r -> (r / runs) % bk, else random
   int ck, cruns;      // C rows, the same way
+  // C once (flags[10]): the result uses C row of row 0 for every row; the
+  // table's other C entries point at other rows, so using them is caught
+  int conce;
 };
 
 static int gen_chain(FILE* fc, FILE* fe, std::uniform_int_distribution<int>& b8) {
@@ -319,6 +326,12 @@ static int gen_chain(FILE* fc, FILE* fe, std::uniform_int_distribution<int>& b8)
       {1, 256,   5, false, -1, 0, 0, 0, 0, 0, 7, 1, 9, 0},   // shortest rows
       {1,   3, 2048, false, -1, 0, 0, 1, 2, 0, 2, 0, 3, 1},    // longest rows
       {1,  40,   1, false, -1, 0, 0, 0, 0, 0, 2, 0, 2, 0},     // one column
+      // C once: LayerNorm t = beta - m * rg (A = m per row, broadcast)
+      {1,  50, 512, true,   1, 0, 0, 0, 0, 0, 10, 0, 3, 0, 1},
+      {0,   7,  13, false, 17, 3, 1, 2, 3, 1, 3, 0, 4, 0, 1},  // odd sizes and alignment
+      {1, 256,   5, false, -1, 0, 0, 0, 1, 0, 7, 1, 9, 0, 1},  // shortest rows, most rows
+      {2,   1, 512, true,   1, 0, 0, 0, 0, 0, 1, 0, 2, 0, 1},  // one row, sqd
+      {1,  30, 2048, true,  1, 0, 0, 0, 2, 0, 4, 2, 2, 1, 1},  // longest rows
   };
   for (size_t ci = 0; ci < cs.size(); ++ci) {
     const CCase& c = cs[ci];
@@ -371,7 +384,7 @@ static int gen_chain(FILE* fc, FILE* fe, std::uniform_int_distribution<int>& b8)
       for (int k = 0; k < c.cols; ++k) {
         const uint8_t av = mem[a + r * ars + (c.bca ? 0 : k)];
         const uint8_t bv = mem[b + brow[r] * c.cols + k];
-        const uint8_t cv = mem[cc + crow[r] * c.cols + k];
+        const uint8_t cv = mem[cc + (c.conce ? crow[0] : crow[r]) * c.cols + k];
         int32_t v;
         if (c.mode == 0) v = (int32_t)((uint32_t)L[av] + (uint32_t)L[256 + bv]);
         else if (c.mode == 1) v = L[av] * L[256 + bv];
@@ -383,7 +396,8 @@ static int gen_chain(FILE* fc, FILE* fe, std::uniform_int_distribution<int>& b8)
         o2 = o2 < lo2 ? lo2 : (o2 > hi2 ? hi2 : o2);
         yr[8 + r * ys + k] = (uint8_t)o2;
       }
-    const uint32_t flags = (c.bca ? 1u : 0u) | ((uint32_t)c.mode << 2) | 32u | 512u;
+    const uint32_t flags =
+        (c.bca ? 1u : 0u) | ((uint32_t)c.mode << 2) | 32u | 512u | (c.conce ? 1024u : 0u);
     uint32_t regs[24] = {MEM_BASE + a, (uint32_t)ars, MEM_BASE + b, 0u,
                          MEM_BASE + y, (uint32_t)ys, MEM_BASE + lut, flags,
                          (uint32_t)c.rows, MEM_BASE + tab, (uint32_t)c.cols, 0u, 0,
@@ -393,8 +407,8 @@ static int gen_chain(FILE* fc, FILE* fe, std::uniform_int_distribution<int>& b8)
     for (int i = 0; i < 24; ++i) fprintf(fc, "%08x\n", regs[i]);
     fprintf(fc, "%08x\n%08x\n%08x\n", yg, rlen, 2u);
     for (uint8_t v : yr) fprintf(fe, "%02x\n", v);
-    printf("chain case %zu: mode=%d rows=%d cols=%d bk=%d ck=%d\n", ci, c.mode, c.rows, c.cols,
-           c.bk, c.ck);
+    printf("chain case %zu: mode=%d rows=%d cols=%d bk=%d ck=%d conce=%d\n", ci, c.mode, c.rows,
+           c.cols, c.bk, c.ck, c.conce);
   }
   return (int)cs.size();
 }
@@ -549,13 +563,26 @@ int main() {
       {125, 2048, 32, false, true,  0, 0, 0, 0, 0, 0, 1},  // largest sums
       { 77, 2048, 24, false, false, 0, 0, 0, 0, 0, 0, 2},  // full-size products, both signs
       { 25, 300,  17, false, true,  0, 0, 0, 0, 0, 0, 2},
+      // X_KEEP: Q / K / V-like chain on one X, then odd sizes and a
+      // transposed W after a packed one
+      {125, 512, 512, false, true,  0, 0, 0, 0, 0, 0},
+      {125, 512, 512, false, true,  2, 0, 0, 3, 0, 0, 0, 1},
+      {125, 512,  96, false, false, 0, 1, 3, 0, 2, 5, 0, 1},
+      { 37,  50,  13, false, true,  1, 3, 2, 3, 1, 5},
+      { 37,  50,  30, true,  true,  3, 2, 1, 1, 2, 3, 0, 1},
+      { 37,  50,  21, false, false, 0, 0, 0, 0, 0, 0, 2, 1},
   };
   FILE* fc = fopen("cfg.hex", "w");
   FILE* fe = fopen("exp.hex", "w");
   std::uniform_int_distribution<int> b8(-128, 127);
   uint32_t exp_total = 0;
+  uint32_t px = 0, pxs = 0;  // previous case's X (for keep cases)
   for (size_t ci = 0; ci < cases.size(); ++ci) {
     const Case& c = cases[ci];
+    if (c.keep && (ci == 0 || cases[ci - 1].m != c.m || cases[ci - 1].k != c.k)) {
+      fprintf(stderr, "case %zu: keep needs the previous case's m, k\n", ci);
+      return 1;
+    }
     const uint32_t xs = c.k + c.x_pad;
     const uint32_t ws = (c.trans ? c.n : c.k) + c.w_pad;
     const uint32_t ys = c.n + c.y_pad;
@@ -574,6 +601,9 @@ int main() {
       return (uint8_t)b8(rng);
     };
     for (uint32_t i = 0; i < (c.m - 1) * xs + c.k; ++i) mem[x + i] = val();
+    // keep: the NPU must use the previous X, not this region
+    const uint32_t xr = c.keep ? px : x, xrs = c.keep ? pxs : xs;
+    px = xr; pxs = xrs;
     const uint32_t wl = c.trans ? (c.k - 1) * ws + c.n : (c.n - 1) * ws + c.k;
     for (uint32_t i = 0; i < wl; ++i) mem[w + i] = val();
     for (uint32_t i = 0; i < y_len + 16; ++i) mem[yg + i] = 0xA5;
@@ -585,7 +615,8 @@ int main() {
     // w_off = 0 (packed mode unless transposed) in the even cases and in all
     // cases from 8 on
     const int32_t xo = c.ext ? -127 : std::uniform_int_distribution<int>(-127, 128)(rng);
-    const int32_t wo = (ci % 2 && ci < 8) ? std::uniform_int_distribution<int>(-127, 128)(rng) : 0;
+    // case 20: X_KEEP in plain mode (w_off != 0, not transposed)
+    const int32_t wo = ((ci % 2 && ci < 8) || ci == 20) ? std::uniform_int_distribution<int>(-127, 128)(rng) : 0;
     const int32_t mult = std::uniform_int_distribution<int32_t>(1 << 30, 0x7FFFFFFF)(rng);
     // ext 1 sums are ~6.7e7: scale them into the int8 range
     const int32_t shift = c.ext == 1 ? -19 : std::uniform_int_distribution<int>(-14, 1)(rng);
@@ -598,7 +629,7 @@ int main() {
       for (int n = 0; n < c.n; ++n) {
         int32_t acc = 0;
         for (int k = 0; k < c.k; ++k) {
-          int32_t xv = (int8_t)mem[x + t * xs + k];
+          int32_t xv = (int8_t)mem[xr + t * xrs + k];
           int32_t wv = c.trans ? (int8_t)mem[w + k * ws + n] : (int8_t)mem[w + n * ws + k];
           acc += (xv + xo) * (wv + wo);
         }
@@ -612,7 +643,8 @@ int main() {
         yr[8 + t * ys + n] = (uint8_t)v;
       }
     uint32_t regs[24] = {MEM_BASE + x, xs, MEM_BASE + w, ws, MEM_BASE + y, ys,
-                         MEM_BASE + b, (c.bias ? 1u : 0u) | (c.trans ? 2u : 0u),
+                         MEM_BASE + b,
+                         (c.bias ? 1u : 0u) | (c.trans ? 2u : 0u) | (c.keep ? 4u : 0u),
                          (uint32_t)c.m, (uint32_t)c.k, (uint32_t)c.n,
                          (uint32_t)xo, (uint32_t)wo, (uint32_t)mult, (uint32_t)shift,
                          (uint32_t)zp, (uint32_t)lo, (uint32_t)hi};
@@ -620,8 +652,8 @@ int main() {
     fprintf(fc, "%08x\n%08x\n%08x\n", yg, y_len + 16, 1u);
     for (uint8_t v : yr) fprintf(fe, "%02x\n", v);
     exp_total += y_len + 16;
-    printf("case %zu: m=%d k=%d n=%d trans=%d bias=%d xo=%d wo=%d shift=%d\n", ci, c.m, c.k,
-           c.n, c.trans, c.bias, xo, wo, shift);
+    printf("case %zu: m=%d k=%d n=%d trans=%d bias=%d keep=%d xo=%d wo=%d shift=%d\n", ci, c.m,
+           c.k, c.n, c.trans, c.bias, c.keep, xo, wo, shift);
   }
   int nc = (int)cases.size();
   nc += gen_ewise(fc, fe, b8);

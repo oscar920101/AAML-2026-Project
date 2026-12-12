@@ -18,8 +18,23 @@ namespace {
 
 CfuWord regs[NPU_NUM_REGS + 1];
 uint64_t g_ops = 0;
+// launch counts, printed at exit when NPU_MODEL_STATS is set
+uint64_t g_gemms = 0, g_gemm_keeps = 0, g_chains = 0, g_chain_c_once = 0;
+struct StatsAtExit {
+  ~StatsAtExit() {
+    if (getenv("NPU_MODEL_STATS"))
+      fprintf(stderr, "NPU model: %llu GEMMs (%llu X_KEEP), %llu chains (%llu C once)\n",
+              (unsigned long long)g_gemms, (unsigned long long)g_gemm_keeps,
+              (unsigned long long)g_chains, (unsigned long long)g_chain_c_once);
+  }
+} g_stats_at_exit;
 
 int32_t R32(int i) { return (int32_t)(uint32_t)regs[i]; }
+
+// The GEMM X banks: the X of the last GEMM that loaded it. X_KEEP reuses it,
+// as the hardware does, so a stale reuse shows up as a wrong result.
+std::vector<int8_t> g_gemm_x;
+int g_gemm_xm = 0, g_gemm_xk = 0;
 
 void run_gemm() {
   const int8_t* x = (const int8_t*)regs[NPU_R_X_ADDR];
@@ -39,8 +54,22 @@ void run_gemm() {
     fprintf(stderr, "NPU model: unsupported GEMM M=%d K=%d N=%d wt=%d\n", M, K, N, wt);
     abort();
   }
+  ++g_gemms;
+  if (flags & NPU_F_XKEEP) {
+    ++g_gemm_keeps;
+    if (g_gemm_xm != M || g_gemm_xk != K) {
+      fprintf(stderr, "NPU model: X_KEEP with M=%d K=%d after M=%d K=%d\n", M, K, g_gemm_xm,
+              g_gemm_xk);
+      abort();
+    }
+  } else {
+    g_gemm_x.resize((size_t)M * K);
+    for (int t = 0; t < M; ++t) memcpy(&g_gemm_x[(size_t)t * K], x + (size_t)t * xs, K);
+    g_gemm_xm = M;
+    g_gemm_xk = K;
+  }
   for (int t = 0; t < M; ++t) {
-    const int8_t* xr = x + (size_t)t * xs;
+    const int8_t* xr = &g_gemm_x[(size_t)t * K];
     for (int n = 0; n < N; ++n) {
       int32_t acc = 0;
       for (int k = 0; k < K; ++k) {
@@ -87,9 +116,14 @@ void run_ewise() {
       (b_rows && rows > NPU_EW_MAX_TABLE_ROWS) ||
       (sums && !no_y && cols < NPU_EW_MIN_COLS_SUMS_AND_Y) ||
       (lnf && (mode != NPU_EW_MODE_ADD || b_rows || no_y || (flags & NPU_EW_ROW_SUMS))) ||
-      (lnc && (lnf || !b_rows || bcb || no_y || (flags & (NPU_EW_ROW_SUMS | NPU_EW_KEEP_LUT))))) {
+      (lnc && (lnf || !b_rows || bcb || no_y || (flags & (NPU_EW_ROW_SUMS | NPU_EW_KEEP_LUT)))) ||
+      ((flags & NPU_EW_C_ONCE) && !lnc)) {
     fprintf(stderr, "NPU model: unsupported EWISE rows=%d cols=%d flags=%u\n", rows, cols, flags);
     abort();
+  }
+  if (lnc) {
+    ++g_chains;
+    if (flags & NPU_EW_C_ONCE) ++g_chain_c_once;
   }
   auto s18 = [](int32_t v) {  // the hardware multiplier sees 18-bit operands
     if (v >= (1 << 17) || v < -(1 << 17)) {
@@ -116,7 +150,8 @@ void run_ewise() {
       int32_t o = npu_mbqm(v, mult, shift) + zp;
       o = o < lo ? lo : (o > hi ? hi : o);
       if (lnc) {  // chain mode: y = ADD(o, C row) with LA2, LB2 and the second requant
-        const int8_t* cr = (const int8_t*)b_rows[rows + r];
+        // C once: row 0's C row for every row
+        const int8_t* cr = (const int8_t*)b_rows[rows + ((flags & NPU_EW_C_ONCE) ? 0 : r)];
         const int32_t s = (int32_t)((uint32_t)lut[512 + (uint8_t)o] + (uint32_t)lut[768 + (uint8_t)cr[c]]);
         int32_t o2 = npu_mbqm(s, R32(NPU_R_MULT2), R32(NPU_R_SHIFT2)) + R32(NPU_R_ZP2);
         const int32_t lo2 = R32(NPU_R_ACT_MIN2), hi2 = R32(NPU_R_ACT_MAX2);

@@ -45,6 +45,26 @@ void add_clean(const void* p, size_t len) {
   g_next = (g_next + 1) % kRanges;
 }
 
+// ---------------------------------------------------------------------------
+// GEMM X reuse (X_KEEP). The GEMM's X banks keep the X of the last GEMM that
+// read it; only a GEMM writes them. A GEMM may skip reading X when it has the
+// same X address, row stride, M and K as that GEMM and the memory is
+// unchanged since. The record is dropped by anything that may have written
+// memory in between: a CPU kernel (epoch bump), a declared CPU store, any
+// EWISE / ROWOP launch, a raw GEMM launch, and a GEMM whose output overlaps
+// its X. This is the same assumption the known-clean records rest on (a node
+// that leaves g_npu_node_npu_only set made no undeclared CPU stores).
+// ---------------------------------------------------------------------------
+struct GemmX {
+  const int8_t* x;
+  uint32_t stride, epoch;
+  int m, k;
+  bool valid;
+};
+GemmX g_gemm_x = {nullptr, 0, 0, 0, 0, false};
+
+inline void forget_gemm_x() { g_gemm_x.valid = false; }
+
 }  // namespace
 
 // clean an NPU input unless it is known to have no dirty lines
@@ -148,6 +168,7 @@ void npu_note_cpu_write(const void* p, size_t len) {
     CleanRange& r = g_ranges[i];
     if (r.lo < hi && lo < r.hi) r.hi = r.lo;  // overlaps: forget it
   }
+  forget_gemm_x();
   g_node_cpu_declared = true;
 }
 
@@ -178,7 +199,11 @@ void npu_gemm(const NpuGemm& g) {
   const bool inval_after = npu_prepare_output(g.y, y_len, g.y_stride == (uint32_t)g.n);
   uint64_t t1 = perf_get_mcycle64();
 
-  const uint32_t flags = (g.bias ? NPU_F_BIAS : 0u) | (g.w_trans ? NPU_F_WTRANS : 0u);
+  const GemmX& gx = g_gemm_x;
+  const bool x_keep = gx.valid && gx.epoch == g_npu_cpu_epoch && gx.x == g.x &&
+                      gx.stride == g.x_stride && gx.m == g.m && gx.k == g.k;
+  const uint32_t flags = (g.bias ? NPU_F_BIAS : 0u) | (g.w_trans ? NPU_F_WTRANS : 0u) |
+                         (x_keep ? NPU_F_XKEEP : 0u);
   NPU_REGW(0, g.x, g.x_stride);
   NPU_REGW(2, g.w, g.w_stride);
   NPU_REGW(4, g.y, g.y_stride);
@@ -193,6 +218,10 @@ void npu_gemm(const NpuGemm& g) {
   NPU_WAIT();
   uint64_t t2 = perf_get_mcycle64();
 
+  // the X banks now hold this X; it stays valid unless Y overwrote it
+  const uintptr_t xl = (uintptr_t)g.x, yl = (uintptr_t)g.y;
+  const bool y_over_x = yl < xl + x_len && xl < yl + y_len;
+  g_gemm_x = {g.x, g.x_stride, g_npu_cpu_epoch, g.m, g.k, !y_over_x};
   if (inval_after) npu_cache_inval(g.y, y_len);
   else add_clean(g.y, y_len);
   uint64_t t3 = perf_get_mcycle64();
@@ -201,6 +230,7 @@ void npu_gemm(const NpuGemm& g) {
 }
 
 void npu_gemm_launch(const NpuGemm& g) {
+  forget_gemm_x();
   const uint32_t flags = (g.bias ? NPU_F_BIAS : 0u) | (g.w_trans ? NPU_F_WTRANS : 0u);
   NPU_REGW(0, g.x, g.x_stride);
   NPU_REGW(2, g.w, g.w_stride);
@@ -234,6 +264,7 @@ void npu_rowop(const NpuRowop& r) {
   NPU_REGW(6, r.lut, r.mode);
   NPU_REGW(8, r.rows, 0);
   NPU_REGW(10, r.cols, 0);
+  forget_gemm_x();
   g_npu_node_npu_only = true;
   NPU_START(NPU_OP_ROWOP);
   NPU_WAIT();
@@ -252,7 +283,8 @@ void ewise_write_regs(const NpuEwise& e) {
                          (e.b_bcast ? NPU_EW_BCAST_B : 0u) |
                          (e.b_rows ? NPU_EW_B_ROWS : 0u) |
                          (e.ln_fuse ? NPU_EW_LN_FUSE : (e.row_sums ? NPU_EW_ROW_SUMS : 0u)) |
-                         (e.no_y ? NPU_EW_NO_Y : 0u) | (e.chain ? NPU_EW_CHAIN : 0u) | e.mode;
+                         (e.no_y ? NPU_EW_NO_Y : 0u) | (e.chain ? NPU_EW_CHAIN : 0u) |
+                         (e.chain && e.c_once ? NPU_EW_C_ONCE : 0u) | e.mode;
   NPU_REGW(0, e.a, e.a_stride);
   NPU_REGW(2, e.b, e.b_stride);
   NPU_REGW(4, e.y, e.y_stride);
@@ -262,6 +294,7 @@ void ewise_write_regs(const NpuEwise& e) {
   NPU_REGW(13, e.mult, e.shift);
   NPU_REGW(15, e.zp, e.act_min);
   NPU_REGW(17, e.act_max, 0);
+  forget_gemm_x();
   if (e.ln_fuse || e.chain) {
     NPU_REGW(NPU_R_MULT2, e.mult2, e.shift2);
     NPU_REGW(NPU_R_ZP2, e.zp2, e.act_min2);

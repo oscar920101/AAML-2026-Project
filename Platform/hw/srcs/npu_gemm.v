@@ -15,6 +15,9 @@
 //     sign; a 12-bit counter c tracks those wraps. Then exactly
 //       LO = c*2^16 + p[15:0],   HI = p[43:16] - c.
 //   plain: one channel per DSP (hi = 0), GW=8 channels, as before.
+// X_KEEP (flags[2]): X is not read; the X banks still hold the previous
+//   GEMM's X, which the driver guarantees has the same M, K and contents
+//   (consecutive FULLY_CONNECTEDs on one input, e.g. Q / K / V).
 // One "tile" = 25 rows x GW channels, K cycles (one k per cycle).
 // Order: for group g (GW channels) { for pass p (25 rows) { tile } }.
 //
@@ -115,6 +118,7 @@ module npu_gemm (
     reg [ 4:0] rq_c;       // channel in group (W)
     reg [31:0] rq_ptr;
     reg [ 9:0] g_cdone;    // groups whose tiles have all been issued
+    reg        rq_xkeep;   // X_KEEP: no X requests
 
     wire       rq_fire = rq_valid && rq_ready;
     wire [4:0] rq_ncols = (rq_g == NG - 10'd1) ? last_nc : GW;
@@ -124,13 +128,14 @@ module npu_gemm (
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             rqs <= RQ_IDLE; rq_valid <= 1'b0; rq_addr <= 0; rq_len <= 0; rq_tag <= 0;
-            rq_cnt <= 0; rq_g <= 0; rq_c <= 0; rq_ptr <= 0;
+            rq_cnt <= 0; rq_g <= 0; rq_c <= 0; rq_ptr <= 0; rq_xkeep <= 1'b0;
         end else begin
             if (rq_fire) rq_valid <= 1'b0;
             case (rqs)
                 RQ_IDLE: if (start) begin
                     rq_cnt <= 0; rq_g <= 0; rq_c <= 0;
                     rq_ptr <= cfg_x_addr;
+                    rq_xkeep <= cfg_flags[2];
                     if (cfg_flags[0]) begin
                         rqs <= RQ_BIAS;
                         rq_valid <= 1'b1;
@@ -143,7 +148,7 @@ module npu_gemm (
                 end
                 RQ_BIAS: if (rq_fire) rqs <= RQ_X;
                 RQ_X: if (!rq_valid || rq_fire) begin
-                    if (rq_cnt == {5'd0, M}) begin
+                    if (rq_cnt == {5'd0, M} || rq_xkeep) begin
                         rq_cnt <= 0;
                         rq_ptr <= cfg_w_addr;
                         rqs <= wtrans ? RQ_WT : RQ_W;
@@ -245,7 +250,8 @@ module npu_gemm (
             bb_we0 <= 1'b0; bb_we1 <= 1'b0;
             if (start) begin
                 lb_n2 <= 0; lb_odd <= 0;
-                lx_i <= 0; lx_r <= 0; lx_base <= 0; lx_rows <= 0;
+                lx_i <= 0; lx_r <= 0; lx_base <= 0;
+                lx_rows <= cfg_flags[2] ? m_in : 7'd0;  // X_KEEP: X already loaded
                 lw_i <= 0; lw_c <= 0; lw_g <= 0;
                 lt_i <= 0; lt_k <= 0; lt_gb <= 0; lt_done <= 1'b0;
             end else if (rd_valid) begin

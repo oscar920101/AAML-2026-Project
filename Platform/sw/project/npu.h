@@ -14,6 +14,9 @@
 //     Y[t*ys + n] = clamp(MBQM(acc, mult, shift) + zp, act_min, act_max)
 //   limits: 1 <= M <= 125, 25 <= K <= 2048, 1 <= N <= 4096
 //   w_trans additionally needs ceil(N/8) * ceil(K/4) <= 1024
+//   X_KEEP (flag 4): X is not read; the X banks still hold the X of the last
+//   GEMM that read X, which must have had the same M and K (the driver sets
+//   it only when that X is also unchanged in memory, see npu.cc)
 // =============================================================================
 #ifndef PLATFORM_SW_PROJECT_NPU_H_
 #define PLATFORM_SW_PROJECT_NPU_H_
@@ -51,6 +54,7 @@
 
 #define NPU_F_BIAS 1u
 #define NPU_F_WTRANS 2u
+#define NPU_F_XKEEP 4u
 
 #define NPU_OP_GEMM 1
 #define NPU_OP_EWISE 2
@@ -87,6 +91,7 @@
 #define NPU_EW_NO_Y 128u
 #define NPU_EW_LN_FUSE 256u
 #define NPU_EW_CHAIN 512u
+#define NPU_EW_C_ONCE 1024u  // chain: row 0's C row for every row, read once
 #define NPU_EW_MIN_COLS_SUMS_AND_Y 5
 #define NPU_EW_MAX_ROWS 4095
 #define NPU_EW_MAX_COLS 2048
@@ -166,6 +171,9 @@ struct NpuEwise {
   const int8_t* c = nullptr;
   size_t c_len = 0;
   bool c_const = false;
+  // chain with NPU_EW_C_ONCE: b_rows[rows] (row 0's C row) is used for every
+  // row and read once; the other C entries are not used
+  bool c_once = false;
 };
 // Launch an elementwise op and wait for it (handles D-cache maintenance,
 // including the B row table).

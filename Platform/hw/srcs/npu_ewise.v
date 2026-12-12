@@ -38,6 +38,8 @@
 //   M C rows (C row r at T[M + r]). LUT = LA, LB, LA2, LB2 (1024 words).
 //   Like the fused mode, the second step of row r - 1 is interleaved with
 //   the first step of row r.
+//   C once (flags[10], chain mode): every row's C row is the C row of row 0
+//   (T[M]); it is requested once and kept in C buffer slot 0.
 // Throughput: 4 elements / cycle (one buffer word of A and B, four LUT and
 //   requant lanes) when the memory keeps up.
 // =============================================================================
@@ -94,6 +96,7 @@ module npu_ewise (
     reg        bca, bcb, keep_lut, btab;
     reg        rsum, noy;  // row sums, no Y
     reg        a_once, b_once;  // stride-0 input: one row, loaded once
+    reg        c_once;          // chain mode: one C row for all rows (flags[10])
     reg        lnf;             // fused LayerNorm mode
     reg        lnc;             // chain mode
     reg [ 5:0] ls2, rs2;        // its SQD requant shifts
@@ -184,8 +187,8 @@ module npu_ewise (
                                 rq_pa   <= rq_pa + cfg_a_stride;
                                 rq_half <= 2'd1;
                             end else if (rq_half == 2'd2) begin
-                                // chain mode: the row's C row
-                                rq_valid <= 1'b1;
+                                // chain mode: the row's C row (C once: row 0 only)
+                                rq_valid <= !(c_once && rq_row != 12'd0);
                                 rq_addr <= ctab_ram[rq_row[7:0]];
                                 rq_len  <= {8'd0, N};
                                 rq_tag  <= TAG_T;
@@ -381,7 +384,8 @@ module npu_ewise (
     wire sq_seg_end = sq_e[2] || sq_last;
     // second step: fused mode needs m, chain mode the xs row and the C row
     wire sq_rdy     = (sq_row != M) &&
-                      ((lnf && (m_cnt > sq_row)) || (lnc && (xr_cnt > sq_row) && (lc_row_d > sq_row)));
+                      ((lnf && (m_cnt > sq_row)) || (lnc && (xr_cnt > sq_row) &&
+                        (c_once ? (lc_row_d != 12'd0) : (lc_row_d > sq_row))));
     // Writer room: a data segment is counted when it starts, a row sum when
     // the row's last quad issues. With row sums, keep room for both.
     // Fused LayerNorm: ADD rows write data, SQD rows write one sum each.
@@ -454,7 +458,7 @@ module npu_ewise (
         buf_ra_a = {a_once ? 1'b0 : cs_row[0], bca ? 9'd0 : cs_e[10:2]};
         buf_ra_b = {btab ? bq_head[0] : (b_once ? 1'b0 : cs_row[0]), bcb ? 9'd0 : cs_e[10:2]};
         xb_ra    = {sq_row[0], sq_e[10:2]};
-        buf_ra_c = {sq_row[1:0], sq_e[10:2]};
+        buf_ra_c = {c_once ? 2'b00 : sq_row[1:0], sq_e[10:2]};
     end
     wire [7:0] m_s1 = s1_par ? m_buf1 : m_buf0;   // m of the SQD row in stage 1
 
@@ -693,7 +697,7 @@ module npu_ewise (
         if (!rst_n) begin
             busy <= 1'b0; done <= 1'b0; fin_cnt <= 0;
             bca <= 0; bcb <= 0; keep_lut <= 0; btab <= 0; mode <= 0; M <= 0; N <= 0; NW <= 0; ls <= 0; rs <= 0;
-            rsum <= 0; noy <= 0; a_once <= 0; b_once <= 0; lnf <= 0; lnc <= 0; ls2 <= 0; rs2 <= 0;
+            rsum <= 0; noy <= 0; a_once <= 0; b_once <= 0; c_once <= 0; lnf <= 0; lnc <= 0; ls2 <= 0; rs2 <= 0;
         end else begin
             done <= 1'b0;
             if (start) begin
@@ -705,6 +709,7 @@ module npu_ewise (
                 rs2 <= $signed(cfg_shift2) > 0 ? 6'd0 : (6'd0 - cfg_shift2[5:0]);
                 a_once <= (cfg_a_stride == 32'd0);
                 b_once <= (cfg_b_stride == 32'd0) && !cfg_flags[5];
+                c_once <= cfg_flags[10] && cfg_flags[9];
                 M <= cfg_m[11:0]; N <= cfg_n[11:0];
                 NW <= (cfg_n[11:0] + 12'd3) >> 2;
                 ls <= $signed(cfg_shift) > 0 ? cfg_shift[5:0] : 6'd0;
