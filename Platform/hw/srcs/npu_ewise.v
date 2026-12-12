@@ -26,8 +26,9 @@
 //   >= k - 127, T[255] = INT32_MAX), found by binary search;
 //   q = clamp(MBQM((LA2[x] + LB2[m])^2, mult2, shift2) + zp2, min2, max2)
 //   with LA2 = LUT words 512..767, LB2 = 768..1023; and S[r] =
-//   {m, sum of the row of q (24-bit signed)}. Rows run ADD(0), ADD(1), SQD(0),
-//   ADD(2), SQD(1), ..., SQD(M-1) through the same lanes.
+//   {m, sum of the row of q (24-bit signed)}. The SQD row r - 1 is issued
+//   interleaved quad by quad with ADD row r (alternating when both are ready),
+//   so the writes of x are spread over both.
 // Throughput: 4 elements / cycle (one buffer word of A and B, four LUT and
 //   requant lanes) when the memory keeps up.
 // =============================================================================
@@ -264,10 +265,12 @@ module npu_ewise (
     reg [11:0] cs_e;           // element index (multiple of 4)
     reg [31:0] cs_rowaddr;     // y + row*ys
     reg [ 3:0] seg_inflight;   // segments started, not yet handed to the writer
-    // fused LayerNorm: phase of the row being issued (0 ADD, 1 SQD), the next
-    // SQD row, and the number of rows whose m is known
-    reg        cs_ph;
+    // fused LayerNorm: the SQD row and its element index (issued interleaved
+    // with the ADD rows, alternating when both can go), and the number of
+    // rows whose m is known
     reg [11:0] sq_row;
+    reg [11:0] sq_e;
+    reg        prio_sq;
     reg [11:0] m_cnt;
     reg  [7:0] m_buf0, m_buf1;
 
@@ -282,21 +285,30 @@ module npu_ewise (
     end
     wire a_ok = a_once ? (la_row_d != 12'd0) : (la_row_d > cs_row);
     wire b_ok = b_once ? (lb_row_d != 12'd0) : (lb_row_d > cs_row);
-    wire row_ready  = cs_ph ? (m_cnt > sq_row) : (a_ok && b_ok && lut_ready_d);
+    // ADD row (the only kind without the fused mode). Fused: ADD row r
+    // overwrites the x buffer slot of SQD row r - 2, which must be issued.
+    wire add_rdy    = (cs_row != M) && a_ok && b_ok && lut_ready_d &&
+                      (!lnf || ({1'b0, sq_row} + 13'd2 > {1'b0, cs_row}));
     wire seg_start  = (cs_e[2:0] == 3'd0);
     wire [11:0] left = N - cs_e;              // elements left in the row (>= 1)
     wire last_quad  = (left <= 12'd4);
     wire seg_end    = cs_e[2] || last_quad;
+    // SQD row (fused): needs its m
+    wire [11:0] sq_left = N - sq_e;
+    wire sq_last    = (sq_left <= 12'd4);
+    wire sq_rdy     = lnf && (sq_row != M) && (m_cnt > sq_row);
     // Writer room: a data segment is counted when it starts, a row sum when
     // the row's last quad issues. With row sums, keep room for both.
     // Fused LayerNorm: ADD rows write data, SQD rows write one sum each.
     wire wr_room    = (rsum || lnf) ? ({1'b0, seg_inflight} + 5'd2 <= {1'b0, seg_space})
                                     : ({1'b0, seg_inflight} < {1'b0, seg_space});
-    wire need_sum   = last_quad && (lnf ? cs_ph : rsum);
-    wire can_issue  = busy && !cs_fin && row_ready &&
-                      (!((seg_start && !cs_ph) || need_sum) || wr_room);
-    wire data_seg_issue = can_issue && seg_start && !noy && !cs_ph;
-    wire sum_seg_issue  = can_issue && need_sum;
+    wire add_sum    = rsum && !lnf && last_quad;
+    wire add_can    = add_rdy && (!(seg_start || add_sum) || wr_room);
+    wire sq_can     = sq_rdy && (!sq_last || wr_room);
+    wire sel_sq     = sq_can && (!add_can || prio_sq);
+    wire can_issue  = busy && !cs_fin && (add_can || sq_can);
+    wire data_seg_issue = can_issue && !sel_sq && seg_start && !noy;
+    wire sum_seg_issue  = can_issue && (sel_sq ? sq_last : add_sum);
 
     // stage 1 metadata (aligned with RAM output); pos = which half of the
     // segment, cnt = valid elements (1..4), rl = last quad of a row
@@ -305,38 +317,43 @@ module npu_ewise (
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             cs_fin <= 1'b0; cs_row <= 0; cs_e <= 0; cs_rowaddr <= 0; rows_done <= 0;
-            s1_v <= 1'b0; s1_ph <= 1'b0; s1_par <= 1'b0; cs_ph <= 1'b0; sq_row <= 0;
+            s1_v <= 1'b0; s1_ph <= 1'b0; s1_par <= 1'b0; sq_row <= 0; sq_e <= 0; prio_sq <= 1'b0;
         end else begin
             s1_v <= 1'b0;
             if (start) begin
                 cs_fin <= (cfg_m[11:0] == 12'd0); cs_row <= 0; cs_e <= 0; rows_done <= 0;
-                cs_rowaddr <= cfg_y_addr; cs_ph <= 1'b0; sq_row <= 0;
+                cs_rowaddr <= cfg_y_addr; sq_row <= 0; sq_e <= 0; prio_sq <= 1'b0;
             end else if (can_issue) begin
-                s1_v   <= 1'b1;
-                s1_cnt <= last_quad ? left[2:0] : 3'd4;
-                s1_end <= seg_end;
-                s1_pos <= cs_e[2];
-                s1_rl  <= last_quad;
-                s1_ph  <= cs_ph;
-                s1_par <= sq_row[0];
-                if (last_quad) begin
-                    cs_e <= 0;
-                    if (!cs_ph) begin
+                s1_v    <= 1'b1;
+                s1_ph   <= sel_sq;
+                s1_par  <= sq_row[0];
+                prio_sq <= !sel_sq;
+                if (sel_sq) begin
+                    s1_cnt <= sq_last ? sq_left[2:0] : 3'd4;
+                    s1_end <= 1'b0;
+                    s1_pos <= 1'b0;
+                    s1_rl  <= sq_last;
+                    if (sq_last) begin
+                        sq_e <= 0;
+                        sq_row <= sq_row + 12'd1;
+                        if (sq_row == M - 12'd1) cs_fin <= 1'b1;
+                    end else begin
+                        sq_e <= sq_e + 12'd4;
+                    end
+                end else begin
+                    s1_cnt <= last_quad ? left[2:0] : 3'd4;
+                    s1_end <= seg_end;
+                    s1_pos <= cs_e[2];
+                    s1_rl  <= last_quad;
+                    if (last_quad) begin
+                        cs_e <= 0;
                         cs_row <= cs_row + 12'd1;
                         rows_done <= rows_done + 12'd1;
                         cs_rowaddr <= cs_rowaddr + cfg_y_stride;
-                        if (!lnf) begin
-                            if (cs_row == M - 12'd1) cs_fin <= 1'b1;
-                        end else if (cs_row == M - 12'd1 || sq_row < cs_row) begin
-                            cs_ph <= 1'b1;   // SQD of the row before this one (or the rest)
-                        end
+                        if (!lnf && cs_row == M - 12'd1) cs_fin <= 1'b1;
                     end else begin
-                        sq_row <= sq_row + 12'd1;
-                        if (sq_row == M - 12'd1) cs_fin <= 1'b1;
-                        else if (cs_row != M) cs_ph <= 1'b0;
+                        cs_e <= cs_e + 12'd4;
                     end
-                end else begin
-                    cs_e <= cs_e + 12'd4;
                 end
             end
         end
@@ -344,7 +361,7 @@ module npu_ewise (
     always @(*) begin
         buf_ra_a = {a_once ? 1'b0 : cs_row[0], bca ? 9'd0 : cs_e[10:2]};
         buf_ra_b = {b_once ? 1'b0 : cs_row[0], bcb ? 9'd0 : cs_e[10:2]};
-        xb_ra    = {sq_row[0], cs_e[10:2]};
+        xb_ra    = {sq_row[0], sq_e[10:2]};
     end
     wire [7:0] m_s1 = s1_par ? m_buf1 : m_buf0;   // m of the SQD row in stage 1
 
@@ -445,8 +462,9 @@ module npu_ewise (
     wire signed [7:0] qb2 = q_word[23:16], qb3 = q_word[31:24];
     reg               qa_v, qa_rl, qa_ph;
     reg  signed [9:0] qa_sum;
-    reg  signed [19:0] row_acc;
+    reg  signed [19:0] row_acc, sq_acc;      // ADD rows, SQD rows (fused)
     wire signed [19:0] row_total = row_acc + qa_sum;
+    wire signed [19:0] sq_total  = sq_acc + qa_sum;
     reg                sum_pend;   // a finished row sum waits for the writer port
     reg         [31:0] sum_word;
     reg  [31:0]        sum_ptr;
@@ -526,14 +544,14 @@ module npu_ewise (
         if (!rst_n) begin
             col <= 0; mq_wp <= 0; mq_rp <= 0; seg_inflight <= 0; sum_ptr <= 0;
             seg_valid <= 1'b0; seg_addr <= 0; seg_nbytes <= 0; seg_data <= 0;
-            row_acc <= 0; sum_pend <= 1'b0; sum_word <= 0; sq_opar <= 1'b0;
+            row_acc <= 0; sq_acc <= 0; sum_pend <= 1'b0; sum_word <= 0; sq_opar <= 1'b0;
         end else begin
             seg_valid <= 1'b0;
             seg_inflight <= seg_inflight + (data_seg_issue ? 4'd1 : 4'd0)
                                          + (sum_seg_issue ? 4'd1 : 4'd0)
                                          - (seg_valid ? 4'd1 : 4'd0);
             if (data_seg_issue) mq_wp <= mq_wp + 3'd1;
-            if (q_v) col <= col_next;
+            if (q_v && !q_ph) col <= col_next;
             if (data_emit) begin
                 seg_valid  <= 1'b1;
                 seg_addr   <= mq_addr[mq_rp];
@@ -549,10 +567,11 @@ module npu_ewise (
                 sum_pend   <= 1'b0;
             end
             if (qa_v) begin
-                row_acc <= qa_rl ? 20'sd0 : row_total;
+                if (qa_ph) sq_acc  <= qa_rl ? 20'sd0 : sq_total;
+                else       row_acc <= qa_rl ? 20'sd0 : row_total;
                 if (qa_rl && lnf && qa_ph) begin   // SQD row: {m, sum}
                     sum_pend <= 1'b1;
-                    sum_word <= {sq_opar ? m_buf1 : m_buf0, {4{row_total[19]}}, row_total};
+                    sum_word <= {sq_opar ? m_buf1 : m_buf0, {4{sq_total[19]}}, sq_total};
                     sq_opar  <= ~sq_opar;
                 end else if (qa_rl && rsum && !lnf) begin
                     sum_pend <= 1'b1; sum_word <= {{12{row_total[19]}}, row_total};
@@ -560,7 +579,7 @@ module npu_ewise (
             end
             if (start) begin
                 mq_wp <= 0; mq_rp <= 0; sum_ptr <= cfg_sum_addr;
-                row_acc <= 0; sum_pend <= 1'b0; sq_opar <= 1'b0;
+                row_acc <= 0; sq_acc <= 0; sum_pend <= 1'b0; sq_opar <= 1'b0;
             end
         end
     end
