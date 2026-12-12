@@ -42,23 +42,24 @@ bit-exact with the golden outputs.
 | + software overhead, softmax folded into ATTN_PRE (ROWOP input remap), stride-0 EWISE rows loaded once | 11.7 M | rounds 31–34 |
 | + fused LayerNorm first steps (EWISE `LN_FUSE`), B row reuse | 11.2 M | ADD, m and the SQD row sums in one launch; a repeated B row is not reloaded (rounds 35–37) |
 | + chained LayerNorm last steps (EWISE `CHAIN`), D-cache timing rewrite | 10.8 M | `x·rg` and `xs + t` in one launch, xs on chip (round 38) |
+| + GEMM `X_KEEP` (Q/K/V FCs adjacent, model pass 10), `β − m·rg` as one chain (`C_ONCE`), faster dedup | 10.6 M | X loaded once for the three projections; ms on chip (round 39) |
 
 Full board run of the submission (8,000,000-byte arena, unmodified
-`build_SoC.tcl`, **95 MHz**, WNS +0.240 ns / WHS +0.004 ns, built from a
+`build_SoC.tcl`, **95 MHz**, WNS +0.151 ns / WHS +0.007 ns, built from a
 fresh clone with `make prog`). An earlier version (round 27) met 100 MHz
 with +0.031 ns (64.3 M cycles, 0.643 s); 95 MHz was chosen for timing
 margin.
 
 | Samples | Result | Cycles |
 |---|---|---|
-| 0–4 | all PASS | 10.79 M, 10.72 M, 10.80 M, 10.88 M, 10.98 M |
-| Total | 5 / 5 PASS | **54.2 M** (0.570 s at 95 MHz) |
+| 0–4 | all PASS | 10.56 M, 10.51 M, 10.57 M, 10.63 M, 10.70 M |
+| Total | 5 / 5 PASS | **53.0 M** (0.557 s at 95 MHz) |
 
 Per-round history, including failed attempts, is in [`NOTES.md`](../NOTES.md).
 The rules for which files may change are in [`CLAUDE.md`](../CLAUDE.md).
 
 The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
-(about 4,049 s), so this is about 7,100x faster in wall-clock time.
+(about 4,049 s), so this is about 7,300x faster in wall-clock time.
 
 ## 1. Overview
 
@@ -196,14 +197,15 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
   input C is never written (model rewrite pass 9).
 
 ### Resources and timing (post-route, 95 MHz submission)
-* The NPU uses 23.8 K LUT, 21.8 K FF, 80 RAMB36, 25 RAMB18 and 236 DSPs
-  (GEMM 14.4 K LUT / 208 DSP, EWISE 4.4 K / 20, ROWOP 3.3 K / 8); with the
+* The NPU uses 26.0 K LUT, 20.1 K FF, 80 RAMB36, 25 RAMB18 and 236 DSPs
+  (GEMM 16.6 K LUT / 208 DSP, EWISE 4.4 K / 20, ROWOP 3.3 K / 8); with the
   CPU's 4 that is all 240 DSPs of the device (111.5 of 135 BRAM tiles;
-  52.4 K of 63.4 K LUTs in the whole design). Packed GEMM added about 8 K
+  54.5 K of 63.4 K LUTs in the whole design). Packed GEMM added about 8 K
   LUTs (wrap counters, wider row capture and drain FIFO) and 8 RAMB36
   (16 W banks).
-* The submission runs at 95 MHz: WNS +0.240 ns with the course's unmodified
+* The submission runs at 95 MHz: WNS +0.151 ns with the course's unmodified
   `build_SoC.tcl` (which must not be changed), built from a fresh clone.
+  Round 38b (before `X_KEEP` and `C_ONCE`) gave +0.240 ns.
   Before the D-cache rewrite below, the chain-mode NPU gave −0.008 ns
   (tag RAM → compare → `dcache_data_vld_o`), and with only `data_vld`
   rewritten −0.199 ns (the path moved to `ns == IDLE` → `idx_cpu_w0/w1`).
@@ -559,7 +561,7 @@ built during Invoke, and that number should be 0.
 
 | Flow | Command | Time |
 |---|---|---|
-| RTL testbench (79 cases, without / with random AXI stalls) | `tools/hw_sim/run.sh 0`, `tools/hw_sim/run.sh 1` (the argument is the STALL value, default 1) — needs Vivado on PATH and a prior `make sw_build` (for gemmlowp headers) | ~5 min each |
+| RTL testbench (90 cases, without / with random AXI stalls) | `tools/hw_sim/run.sh 0`, `tools/hw_sim/run.sh 1` (the argument is the STALL value, default 1) — needs Vivado on PATH and a prior `make sw_build` (for gemmlowp headers) | ~5 min each |
 | Host simulation (C model of the NPU, 5 samples) | `cd tools/host_sim && make -j16 && ./build/host_sim 5` | ~10 s |
 | Rewritten model vs stock model on random inputs (+ 5 golden) | `tools/host_sim/compare_models.sh [N]` → prints IDENTICAL / DIFFERENT | ~2 min |
 | Regenerate the rewritten model | `tools/model_rewrite/run.sh` (see `tools/model_rewrite/README.md`) | ~10 s |
@@ -593,7 +595,7 @@ and the CPU alone about 0.55 M.
 
 * **Clock:** allowed in 5 MHz steps via `PLATFORM_CLOCK_HZ` in
   `Platform/sw/app/platform_config.h`. Slack must stay ≥ 0. The submission
-  runs at 95 MHz (+0.240 ns from a fresh clone); an earlier version met
+  runs at 95 MHz (+0.151 ns from a fresh clone); an earlier version met
   100 MHz (+0.031 ns) but with little margin, and builds vary by about ±0.3 ns
   (section 2). Any negative slack zeroes the basic score, so check a fresh
   clone (`tools/hw_build_only.sh`) before raising the clock.

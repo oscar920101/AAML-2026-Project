@@ -43,10 +43,10 @@
 | BASIC 條件（任一項不過就 0 分） | 狀態 |
 |---|---|
 | batch_matmul、fully_connected 有硬體加速 | ✅ NPU 的 GEMM 引擎（`batch_matmul.h`、`fully_connected.h`、`NPU.v`） |
-| 效能 ≥ baseline | ✅ 570 ms，baseline 約 4,049 s（快約 7,100 倍） |
+| 效能 ≥ baseline | ✅ 557 ms，baseline 約 4,049 s（快約 7,300 倍） |
 | 所有輸出驗證通過（hidden test 誤差 0.01%） | ✅ 5/5 bit-exact；改寫後的模型在 100–200 筆隨機輸入上和原模型逐 byte 相同 |
 | 時脈是 5 MHz 的倍數 | ✅ 95 MHz |
-| slack 不為負 | ✅ WNS +0.240 ns、WHS +0.004 ns（乾淨 clone） |
+| slack 不為負 | ✅ WNS +0.151 ns、WHS +0.007 ns（乾淨 clone） |
 | 自訂模型／memory layout 要在 README 說明並上傳 | ✅ README 開頭已說明，`.tflite` 已 commit |
 
 另外也驗證過：燒一次連跑 4 次 `make run` 都 PASS、CPU 壓力測試通過、從 GitHub clone
@@ -57,10 +57,10 @@
 | 項目 | 數值 |
 |---|---|
 | 正確性 | 5 / 5 golden PASS（輸出與 golden 完全一致） |
-| Latency（5 筆總和） | **570 ms**（54,184,551 cycles） |
+| Latency（5 筆總和） | **557 ms**（52,969,727 cycles） |
 | Clock | 95 MHz |
-| WNS / WHS | +0.240 ns / +0.004 ns（從乾淨 clone、未修改的 `build_SoC.tcl` 建出） |
-| 對 baseline | baseline 263.17 G cycles @ 65 MHz ≈ 4,049 s → 約 7,100 倍 |
+| WNS / WHS | +0.151 ns / +0.007 ns（從乾淨 clone、未修改的 `build_SoC.tcl` 建出） |
+| 對 baseline | baseline 263.17 G cycles @ 65 MHz ≈ 4,049 s → 約 7,300 倍 |
 
 95 MHz 是刻意留的餘裕：較早的版本（round 27）在 100 MHz 也過（WNS +0.031 ns、643 ms），但每次 build 的
 slack 會飄 ±0.3 ns，負 slack 會讓 BASIC 直接變 0，所以交 95 MHz。
@@ -77,7 +77,8 @@ slack 會飄 ±0.3 ns，負 slack 會讓 BASIC 直接變 0，所以交 95 MHz。
 | 12/12 | Residual ADD 併入 LayerNorm（ADD 時順便算每列總和） | 657 ms |
 | 12/12 | 軟體開銷、ROWOP 輸入 remap（softmax 併入 ATTN_PRE）、EWISE stride-0 列只讀一次（round 31–34） | 618 ms |
 | 12/12 | EWISE 融合 LayerNorm 前段（ADD + m + SQD 列總和）、B 列重用（round 35–37） | 591 ms |
-| 12/12 | EWISE chain：LayerNorm xs + y 一次完成，加 D-cache 時序修正（round 38）（**目前 main**） | **570 ms** |
+| 12/12 | EWISE chain：LayerNorm xs + y 一次完成，加 D-cache 時序修正（round 38） | 570 ms |
+| 12/12 | Q/K/V 三個 FC 共用輸入只讀一次 X（GEMM `X_KEEP`）、LayerNorm `β − m·rg` 併成一次 chain、dedup 加速（round 39）（**目前 main**） | **557 ms** |
 
 LAT_rank（最多 20 分）看各組 latency 排名；再優化就是為了這部分。
 
@@ -85,7 +86,7 @@ LAT_rank（最多 20 分）看各組 latency 排名；再優化就是為了這�
 
 | # | 事項 | 誰 | 必要？ |
 |---|---|---|---|
-| 1 | 接受 GitHub 邀請 → clone → 照第 4 節跑出 5/5 PASS、約 570 ms，確認環境沒問題 | 每個人 | 必要 |
+| 1 | 接受 GitHub 邀請 → clone → 照第 4 節跑出 5/5 PASS、約 557 ms，確認環境沒問題 | 每個人 | 必要 |
 | 2 | 講定：誰負責 merge main 和最後交件（建議只有一個人 merge main） | 全組 | 必要 |
 | 3 | 認領簡報段落、做投影片（規定內容、建議大綱和現成數據在第 11 節） | 每個人 | 必要 |
 | 4 | README 補上組別、組員姓名與學號 | 負責交件的人 | 建議 |
@@ -162,7 +163,7 @@ AI 如果提議 `git push --force`、`git add -A`、改 `build_SoC.tcl` 或 `.xd
 「行為不變、只改時序」的修改，例如多加一級暫存器。README 逐檔列出每一項。
 另外修了一個課程原碼的 bug：D-cache 的 valid/dirty 沒有 reset，現在開機時會先清一遍（`INIT`）。
 
-**資源用量（95 MHz 版，post-route）：** LUT 83%、BRAM 83%、**DSP 240/240 = 100%**。
+**資源用量（95 MHz 版，post-route）：** LUT 86%、BRAM 83%、**DSP 240/240 = 100%**。
 DSP 已經用完，任何需要更多乘法器的新功能都要從現有的挪。
 
 ---
@@ -251,7 +252,7 @@ make run       # 編軟體、開 UART、上傳程式（約 4 分鐘），出現�
 
 `Platform/sw/project.mk` 已經 commit（arena 8,000,000 bytes、改寫後的模型），不用另外設定。
 
-**正常的輸出長這樣（每筆都要 PASS，最後的總時間約 570 ms）：**
+**正常的輸出長這樣（每筆都要 PASS，最後的總時間約 557 ms）：**
 
 ```
 ========== Running Test Case 0 ==========
@@ -259,15 +260,15 @@ make run       # 編軟體、開 UART、上傳程式（約 4 分鐘），出現�
 Output[0]: Actual=0.076653, Golden=0.076653 [PASS]
 Output[1]: Actual=0.204408, Golden=0.204408 [PASS]
 [Status] public_test_0: ALL OUTPUTS PASS.
-Cycles: 10794742
-Time (95000000 Hz): 113 ms
+Cycles: 10560218
+Time (95000000 Hz): 111 ms
 ...
 ========== Summary ==========
 Total PASS: 5
 Total FAIL: 0
 Total for 5 samples:
-Cycles: 54184551
-Time (95000000 Hz): 570 ms
+Cycles: 52969727
+Time (95000000 Hz): 557 ms
 ```
 
 **看 slack：** `make prog` 跑完後
@@ -295,7 +296,7 @@ grep -A3 'WNS(ns)' build/reports/post_route_timing_summary.rpt | head -4
 
 | 用途 | 指令 | 時間 |
 |---|---|---|
-| RTL testbench（79 個 case，有／沒有隨機 AXI stall 兩種模式） | `tools/hw_sim/run.sh 0` 和 `tools/hw_sim/run.sh 1`（要先 `make sw_build` 一次，Vivado 要在 PATH） | 每種約 5 分鐘 |
+| RTL testbench（90 個 case，有／沒有隨機 AXI stall 兩種模式） | `tools/hw_sim/run.sh 0` 和 `tools/hw_sim/run.sh 1`（要先 `make sw_build` 一次，Vivado 要在 PATH） | 每種約 5 分鐘 |
 | Host 模擬（NPU 的 C model 在 PC 上跑 5 筆） | `cd tools/host_sim && make -j16 && ./build/host_sim 5` | ~10 s |
 | 改寫模型 vs 原始模型，隨機輸入比對 | `tools/host_sim/compare_models.sh 100` → 要印 IDENTICAL | ~2 min |
 | 只建 bitstream 看 WNS（不燒錄） | `tools/hw_build_only.sh` | ~13–25 min |
@@ -519,7 +520,7 @@ git push origin main
 
 | 投影片 | 內容 | 數據來源 |
 |---|---|---|
-| 1. 分工與成果 | 分工表；5/5 PASS、570 ms（baseline 約 4,049 s）、95 MHz、WNS +0.240 ns | 第 0 節 |
+| 1. 分工與成果 | 分工表；5/5 PASS、557 ms（baseline 約 4,049 s）、95 MHz、WNS +0.151 ns | 第 0 節 |
 | 2. Profiling 與系統架構 | 怎麼找瓶頸（`OP_PROFILE` 每個 op 的 cycles）；第 2 節的架構圖 | 第 2、6 節 |
 | 3. NPU 硬體 | GEMM（一個 DSP 算兩個 channel）、EWISE（查表）、ROWOP（softmax）、硬體 cache coherence、CPU 時序修正到 95 MHz | 第 2 節、README |
 | 4. 軟體與模型優化 | 模型改寫 358 → 71 個 op、uniform attention、LayerNorm 融合（含 residual ADD）、只算 [CLS] 列、Prepare 預先算表 | 第 3 節 |
@@ -546,20 +547,21 @@ GATHER 複製（EWISE 引擎）；SOFTMAX、MEAN（ROWOP 引擎）；LayerNorm�
 | + Residual ADD 併入 LayerNorm | 12.5 M（5 筆 657 ms） |
 | + 軟體開銷、softmax 併入 ATTN_PRE、EWISE 列只讀一次 | 11.7 M（5 筆 618 ms） |
 | + EWISE 融合 LayerNorm 前段、B 列重用 | 11.2 M（5 筆 591 ms） |
-| + EWISE chain（LayerNorm xs + y）、D-cache 時序修正（交件版，95 MHz） | 10.8 M（5 筆 570 ms） |
+| + EWISE chain（LayerNorm xs + y）、D-cache 時序修正 | 10.8 M（5 筆 570 ms） |
+| + Q/K/V 共用輸入（GEMM `X_KEEP`）、LayerNorm `β − m·rg` chain、dedup 加速（交件版，95 MHz） | 10.6 M（5 筆 557 ms） |
 
-**HW utilization（95 MHz 版本，post-route）：**
+**HW utilization（95 MHz 交件版 round 39，post-route）：**
 
 | | LUT | FF | BRAM tile | DSP |
 |---|---|---|---|---|
-| 整個設計 | 52,355 / 63,400（83%） | 52,696（42%） | 111.5 / 135（83%） | 240 / 240（100%） |
-| NPU 合計 | 23,831 | 21,787 | 80 RAMB36 + 25 RAMB18 | 236 |
-| └ GEMM | 14,394 | 15,463 | 70 + 25 | 208 |
-| └ EWISE | 4,427 | 3,158 | 9 | 20 |
-| └ ROWOP | 3,263 | 1,614 | 1 | 8 |
-| └ AXI 讀/寫 | 499 / 493 | 347 / 481 | 0 | 0 |
+| 整個設計 | 54,492 / 63,400（86%） | 50,984（40%） | 111.5 / 135（83%） | 240 / 240（100%） |
+| NPU 合計 | 26,004 | 20,075 | 80 RAMB36 + 25 RAMB18 | 236 |
+| └ GEMM | 16,577 | 13,739 | 70 + 25 | 208 |
+| └ EWISE | 4,443 | 3,167 | 9 | 20 |
+| └ ROWOP | 3,265 | 1,615 | 1 | 8 |
+| └ AXI 讀/寫 | 474 / 492 | 348 / 481 | 0 | 0 |
 
-**Profile（570 ms 版本 = main ddd3589、sample 1，10.74 M cycles；`OP_PROFILE`，log `logs/runs/final_prof_main_ddd3589.log`）：**
+**Profile（570 ms 版本 = main ddd3589、sample 1，10.74 M cycles；557 ms 交件版的 sample 1 為 10.51 M，LayerNorm 約 1.8 M、FC 約 7.7 M，比例差不多；`OP_PROFILE`，log `logs/runs/final_prof_main_ddd3589.log`）：**
 
 | Op | Cycles | 佔比 | 說明 |
 |---|---|---|---|
@@ -584,9 +586,9 @@ NPU 忙碌的時間佔 93%（10.04 M / 10.74 M），cache 維護 0.16 M，純 CP
 | 想法 | 預估 | 難度／風險 | 從哪裡下手 |
 |---|---|---|---|
 | ~~Residual ADD 和下一個 LayerNorm 融合~~ | **已完成**（NOTES.md round 30，674 → 657 ms，−2.5%） | | |
-| ~~LayerNorm 的 EWISE pass 合併或減少寫回~~ | **部分完成**（round 35–38：前段 ADD + m + SQD 列總和一次、後段 xs + y 一次，657 → 570 ms 的大部分）；剩 `r·γ`、`m·rg`、`β − m·rg` 三個小 pass 與 CPU 的 dedup | | `layer_norm.cc`、`npu_ewise.v` |
+| ~~LayerNorm 的 EWISE pass 合併或減少寫回~~ | **大致完成**（round 35–39：前段 ADD + m + SQD 列總和一次、中段 `β − m·rg` 一次、後段 xs + y 一次、dedup 加速，657 → 557 ms 的大部分）；剩 `rg` 一個小 pass 與 CPU 的 dedup（每次約 16 K cycles） | | `layer_norm.cc`、`npu_ewise.v` |
 | FFN（FC 512→2048 → FC 2048→512）中間結果不寫回 DDR | 數 %（中間 125×2048 bytes 寫出再讀回） | 高：GEMM 引擎要大改 | `npu_gemm.v`、`npu.cc` |
-| 回到 100 MHz | 約 5% | 高：上次（round 27）slack 只有 +0.031 ns，之後 NPU 變大（LUT 83%），要多次乾淨 clone build 都有明顯餘裕 | `platform_config.h`，可能要再修 CPU 時序 |
+| 回到 100 MHz | 約 5% | 高：上次（round 27）slack 只有 +0.031 ns，之後 NPU 變大（LUT 86%），要多次乾淨 clone build 都有明顯餘裕 | `platform_config.h`，可能要再修 CPU 時序 |
 | CPU 在 NPU 運算時同時做別的事（非同步） | 不確定 | 高：牽涉 coherence 的時機（目前 coherence 只在 CPU 等待時進行） | `NPU.v`、`npu.cc` |
 
 FC 已經接近讀資料的頻寬上限（AXI 寬度不能改），再快主要只能靠提高時脈或少讀資料。
