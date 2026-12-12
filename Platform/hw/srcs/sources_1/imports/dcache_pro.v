@@ -551,6 +551,25 @@ module dcache_pro(
 	   end
     end
 
+	// data_vld written for timing (95 MHz, -0.008 ns on tag RAM -> tag compare
+	// -> next state -> data_vld): the state and request terms are formed
+	// first, and the tag compare results (match0/1, dty_0/1) enter only at
+	// the end, instead of through the next-state logic. Same function as
+	// data_vld in the case statement above (checked exhaustively over every
+	// state and input combination):
+	//   IDLE, flush/writeback: no dirty match and no fence.i walk (ns == IDLE)
+	//   IDLE, invalidate: 1;  IDLE, otherwise: hit
+	//   WMEND: write done, successful, and a flush/writeback (ns == IDLE)
+	//   RECOMP: 1;  every other state: 0
+	wire dv_idle = (cs == IDLE);
+	wire dv_fw   = flush_i | writeback_i;
+	wire dv_x    = dv_idle & dv_fw & ~clean_all_i;
+	wire dv_z    = dv_idle & ~dv_fw & ~invalidate_i & comp_mode;
+	wire dv_y    = (dv_idle & ~dv_fw & invalidate_i) | (cs == RECOMP) |
+	               ((cs == WMEND) & wm_complete & wm_success & (hold_wb | hold_flush));
+	wire data_vld_f = dv_y | (dv_x & ~(match1 & dty_1 | match0 & dty_0)) |
+	                  (dv_z & (match0 | match1));
+
 	// output logic
     assign dcache_rdy_o = (cs == IDLE);
     
@@ -583,7 +602,7 @@ module dcache_pro(
 		if(!rst_n)
 			dcache_data_vld_o <= 0;
 		else
-			dcache_data_vld_o <= data_vld; 
+			dcache_data_vld_o <= data_vld_f;
 	end
     
 

@@ -461,9 +461,10 @@ module npu_ewise (
     // segment metadata queue: pushed at segment start
     reg [31:0] mq_addr [0:7];
     reg [ 2:0] mq_wp, mq_rp;
-    always @(posedge clk)
-        if (data_seg_issue)
-            mq_addr[mq_wp] <= sel_sq ? sq_rowaddr + {20'd0, sq_e} : cs_rowaddr + {20'd0, cs_e};
+    // one adder: the issuing stream's row address and element
+    wire [31:0] mq_base = sel_sq ? sq_rowaddr : cs_rowaddr;
+    wire [11:0] mq_e    = sel_sq ? sq_e : cs_e;
+    always @(posedge clk) if (data_seg_issue) mq_addr[mq_wp] <= mq_base + {20'd0, mq_e};
 
     // control of stages 2..7 (stage 2: bytes, 3: LUT values, 4..7: arithmetic;
     // index 0 of the p* registers = stage 4)
