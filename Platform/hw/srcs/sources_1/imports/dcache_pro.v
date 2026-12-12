@@ -282,6 +282,25 @@ module dcache_pro(
 			default: idx_alt_nx = hold_idx_i;
 		endcase
 	end
+	// (ns == IDLE) for idx_cpu_w0/w1, written for timing like data_vld_f
+	// below: the tag compare results enter last. Same function as ns == IDLE
+	// from the next-state logic (checked exhaustively):
+	//   IDLE: no fence.i walk, and flush/writeback without a dirty match,
+	//         or invalidate, or a hit, or no request and no NPU invalidation
+	//   WMEND: write done and (failed or a flush/writeback)
+	//   RMEND: read done and failed;  RECOMP, CL_DONE, COH_WR, EXC: 1
+	//   INIT: last set;  unused encodings (14, 15): 1;  others: 0
+	wire dv_idle = (cs == IDLE);
+	wire dv_fw   = flush_i | writeback_i;
+	wire ni_x    = dv_idle & ~clean_all_i & dv_fw;
+	wire ni_z    = dv_idle & ~clean_all_i & ~dv_fw & ~invalidate_i & comp_mode;
+	wire ni_y    = (dv_idle & ~clean_all_i & ~dv_fw & (invalidate_i | (~comp_mode & ~coh_req_i))) |
+	               ((cs == WMEND) & wm_complete & (~wm_success | hold_wb | hold_flush)) |
+	               ((cs == RMEND) & rm_complete & ~rm_success) |
+	               (cs == RECOMP) | (cs == CL_DONE) | (cs == COH_WR) | (cs == EXC) |
+	               ((cs == INIT) & (walk_idx == 9'd511)) | (cs > INIT);
+	wire ns_idle_f = ni_y | (ni_x & ~(match1 & dty_1 | match0 & dty_0)) |
+	                 (ni_z & (match0 | match1));
 	always@(posedge clk or negedge rst_n)begin
 		if(!rst_n)begin             // INIT first: walk_idx (0) through idx_alt
 			idx_cpu_w0 <= 1'b0;
@@ -289,8 +308,8 @@ module dcache_pro(
 			idx_alt    <= 0;
 		end
 		else begin
-			idx_cpu_w0 <= (ns == IDLE);
-			idx_cpu_w1 <= (ns == IDLE);
+			idx_cpu_w0 <= ns_idle_f;
+			idx_cpu_w1 <= ns_idle_f;
 			idx_alt    <= idx_alt_nx;
 		end
 	end
@@ -561,8 +580,6 @@ module dcache_pro(
 	//   IDLE, invalidate: 1;  IDLE, otherwise: hit
 	//   WMEND: write done, successful, and a flush/writeback (ns == IDLE)
 	//   RECOMP: 1;  every other state: 0
-	wire dv_idle = (cs == IDLE);
-	wire dv_fw   = flush_i | writeback_i;
 	wire dv_x    = dv_idle & dv_fw & ~clean_all_i;
 	wire dv_z    = dv_idle & ~dv_fw & ~invalidate_i & comp_mode;
 	wire dv_y    = (dv_idle & ~dv_fw & invalidate_i) | (cs == RECOMP) |
