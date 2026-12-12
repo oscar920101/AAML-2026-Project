@@ -39,7 +39,7 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
 | 27 | 2026-12-11 | exp/ewrowsum → main | EWISE row sums (flags 64/128): the int8 outputs of each row are summed into an int32 written to `X_OFF + 4r`, optionally without writing Y. LayerNorm gets `Σ_c SQD(x, m)` directly: sq is no longer written and read back by ROWSUM. hw_sim now runs every generated case (it stopped at 24 of 37). | 64,329,859 (643 ms) | 100 MHz | +0.188 ns clean clone (`out_v18_100.bit`) | Kept: 5/5 PASS, −3.5% (main 666 ms). hw_sim 44/44 both stall modes; host sim identical on 100 random inputs. Merged to main together with rounds 28/29. |
 | 28 | 2026-12-11 | exp/dcinit | D-cache valid / dirty cleared by a 512-cycle walk after reset: a second `make run` without `make prog` crashed (main too), because stale dirty lines survived the UART reset and the boot ROM's `fence.i` wrote them over the new image. | 64,329,859 (643 ms) | 100 MHz | +0.031 ns clean clone (`out_v19_100.bit`) | Kept: repeated runs A, A, B (other data), A all 5/5 PASS on one programming (main crashes on the second run). Unit test of the walk (iverilog). |
 | 29 | 2026-12-11 | exp/safe95 → main | Clock 95 MHz (`platform_config.h`) for timing margin, user's decision: the basic score comes first. | 64,105,941 (674 ms) | 95 MHz | +0.267 ns clean clone (`out_v20_95.bit`) | Kept (user's decision, although slower than 666 ms): 5/5 PASS; repeated runs A, A, B, A all 5/5 PASS on one programming; CPU stress test matched; spec check clean. Rounds 27–29 merged together. |
-| 30 | 2026-12-12 | exp/add-ln | Model rewrite pass 6: the residual ADD in front of each of the 17 LayerNorms is folded into `AAML_LAYER_NORM` (version 2, inputs a, b, γ, β, eps). The ADD runs on EWISE with `NPU_EW_ROW_SUMS`, so it writes x and its row sums in one pass and the separate x row-sum pass is gone (`npu_binary_int8_row_sums()`). `layer_norm.o` added to the linker hot list. Step timing now behind its own `STEP_PROFILE` flag. 96 → 79 ops. | 62,417,476 (657 ms) | 95 MHz | +0.267 ns (same bitstream, no RTL change) | 5/5 PASS, −2.5% (main 674 ms; 675 ms re-measured the same day). Host sim identical on 100 random inputs, CPU fallback identical too. Not merged yet. |
+| 30 | 2026-12-12 | exp/add-ln | Model rewrite pass 6: the residual ADD in front of each of the 17 LayerNorms is folded into `AAML_LAYER_NORM` (version 2, inputs a, b, γ, β, eps). The ADD runs on EWISE with `NPU_EW_ROW_SUMS`, so it writes x and its row sums in one pass and the separate x row-sum pass is gone (`npu_binary_int8_row_sums()`). `layer_norm.o` added to the linker hot list. Step timing now behind its own `STEP_PROFILE` flag. 96 → 79 ops. | 62,417,476 (657 ms) | 95 MHz | +0.267 ns (same bitstream, no RTL change) | 5/5 PASS, −2.5% (main 674 ms; 675 ms re-measured the same day). Host sim identical on 100 random inputs, CPU fallback identical too. Kept: merged to main (8ec3031). |
 
 ## Notes
 
@@ -604,8 +604,9 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
   `tools/board/cpu_stress/run.sh`. Both checked on the board with
   `out_v20_95.bit`. `run_eval.sh` now defaults to `Platform/build/out.bit`.
 - Tools (2026-12-12, no design change): per-step timing inside a kernel,
-  `Platform/sw/project/step_profiler.h` (`STEP_*` macros, only with
-  `OP_PROFILE`; its own flag `STEP_PROFILE` since round 30) and `tools/board/step_sum.awk`; `layer_norm.cc` has ten
+  `Platform/sw/project/step_profiler.h` (`STEP_*` macros; first compiled
+  with `OP_PROFILE`, since round 30 only with their own flag
+  `STEP_PROFILE`) and `tools/board/step_sum.awk`; `layer_norm.cc` has ten
   marks. The default build is the same program as main: identical
   instructions and addresses, identical `.rodata` / `.data` / model, except
   15 `TF_LITE_ENSURE` line numbers in Prepare's error messages. (A first
