@@ -40,6 +40,7 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
 | 28 | 2026-12-11 | exp/dcinit | D-cache valid / dirty cleared by a 512-cycle walk after reset: a second `make run` without `make prog` crashed (main too), because stale dirty lines survived the UART reset and the boot ROM's `fence.i` wrote them over the new image. | 64,329,859 (643 ms) | 100 MHz | +0.031 ns clean clone (`out_v19_100.bit`) | Kept: repeated runs A, A, B (other data), A all 5/5 PASS on one programming (main crashes on the second run). Unit test of the walk (iverilog). |
 | 29 | 2026-12-11 | exp/safe95 → main | Clock 95 MHz (`platform_config.h`) for timing margin, user's decision: the basic score comes first. | 64,105,941 (674 ms) | 95 MHz | +0.267 ns clean clone (`out_v20_95.bit`) | Kept (user's decision, although slower than 666 ms): 5/5 PASS; repeated runs A, A, B, A all 5/5 PASS on one programming; CPU stress test matched; spec check clean. Rounds 27–29 merged together. |
 | 30 | 2026-12-12 | exp/add-ln | Model rewrite pass 6: the residual ADD in front of each of the 17 LayerNorms is folded into `AAML_LAYER_NORM` (version 2, inputs a, b, γ, β, eps). The ADD runs on EWISE with `NPU_EW_ROW_SUMS`, so it writes x and its row sums in one pass and the separate x row-sum pass is gone (`npu_binary_int8_row_sums()`). `layer_norm.o` added to the linker hot list. Step timing now behind its own `STEP_PROFILE` flag. 96 → 79 ops. | 62,417,476 (657 ms) | 95 MHz | +0.267 ns (same bitstream, no RTL change) | 5/5 PASS, −2.5% (main 674 ms; 675 ms re-measured the same day). Host sim identical on 100 random inputs, CPU fallback identical too. Kept: merged to main (8ec3031). |
+| 31 | 2026-12-12 | exp/sw-overhead (local only) | Software overhead: model rewrite pass 7 folds the attention mask's `MUL(·, −10000)` (int8 output 127 for all 256 inputs) into a constant and removes the mask chain (CAST, SUB, QUANTIZE, RESHAPE, MUL); `AAML_UNIFORM_ATTN` computes its softmax row in Prepare when the mask is constant; GATHER in one EWISE launch (B row table); LayerNorm's seven EWISE launches set up in Prepare (`npu_binary_plan()` / `npu_binary_setup()`), shift instead of multiply in the dedup. 79 → 74 ops. | 60,348,210 (635 ms) | 95 MHz | +0.267 ns (same bitstream, no RTL change) | 5/5 PASS, −3.3% (main 657 ms). Host sim identical on 100 random inputs. Not pushed (local experiment). |
 
 ## Notes
 
@@ -684,6 +685,52 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
     tool's own count); the docs said 25 and 2, which were the numbers
     before uniform attention. TA_QA: the "last layer query row 0" item
     needs nothing more, because the last layer is a uniform layer.
+- Round 31 (software overhead, exp/sw-overhead, local only, not pushed).
+  - **Why this target.** Profile of main 2be6f85 (sample 1, OP_PROFILE):
+    TOTAL 12.36 M; FC 7.80 M (NPU 7.67 M, compute- and weight-bound),
+    LayerNorm 3.18 M (NPU 2.33 M, cache 0.16 M, CPU ≈ 0.69 M), HEAD_BMM
+    0.45 M, SOFTMAX 0.30 M, UNIFORM_ATTN 0.21 M (softmax row on the CPU
+    every call), ATTN_PRE 0.20 M, GATHER 94 K (61 K NPU, 125 launches),
+    and the CPU-only mask chain QUANTIZE 49 K + SUB 16 K + MUL 12 K + CAST
+    10 K + RESHAPE 5 K. NPU busy 11.12 M, so ≈ 1.0 M per sample is CPU
+    work. The CPU parts were the cheap targets: ≈ 0.1 M for the mask chain,
+    ≈ 0.05 M for GATHER, ≈ 0.04 M for the UA softmax row, ≈ 0.1–0.2 M for
+    LayerNorm's driver setup.
+  - **Pass 7 (`pass_const.cc`, `FoldConstantMuls`).** A MUL with a
+    constant int8 scalar operand, per-tensor quantization and no fused
+    activation is evaluated offline with TFLM's `QuantizeMultiplier` and
+    `reference_integer_ops::MulElementwise` on all 256 values of the other
+    input. If all results are equal, the output tensor gets a constant
+    buffer with that value and the MUL is removed; then ops whose outputs
+    nobody reads (and that are not graph outputs) are removed until none is
+    left. Here it is the mask's `MUL(·, −10000)` (always 127; the same fact
+    as the 2026-12-09 padding-skip finding), so CAST, SUB, QUANTIZE and
+    RESHAPE go too: 79 → 74 ops. The mask graph input stays (unused, still
+    written by the runner; TFLM gives unused inputs a valid buffer).
+    `--no-const` gives the round-30 model byte for byte.
+  - **UNIFORM_ATTN.** With a constant mask, Prepare computes
+    x = ADD(c1-chain, mask) per column through the existing table and runs
+    the stock `reference_ops::Softmax` once; Eval only runs the context GEMM.
+  - **GATHER.** Up to `NPU_EW_MAX_TABLE_ROWS` rows in one EWISE launch: A is
+    a zero byte broadcast, B rows come through the row table (table +
+    id·row_len), LUT LA = 0 / LB = identity, identity requant. The LUT is
+    built in Prepare (`ensure_copy_lut()`), not at the first Invoke.
+  - **LayerNorm.** Prepare fills one `NpuEwise` per step
+    (`npu_binary_setup()`; the ADD with row sums through `npu_binary_plan()`,
+    single launch only); Eval copies it and sets pointers and sizes
+    (`Launch()`), instead of re-deriving the op setup, LUT lookup and shape
+    folding in every call. Dedup row addresses use a shift when C is a
+    power of two.
+  - **Checks.** `compare_models.sh 100`: IDENTICAL (98 distinct outputs),
+    golden 5/5, no LUT built inside Invoke. Board with main's bitstream:
+    sw1 (pass 7 + UA + GATHER) 5/5 PASS, 61,245,179 cycles, 644 ms; sw2
+    (+ LayerNorm) 5/5 PASS, 60,348,210 cycles (12,182,648 / 11,919,489 /
+    12,006,198 / 12,076,259 / 12,163,616), **635 ms** (main 657 ms).
+  - **Profile after (sample 1).** TOTAL 11.95 M; LayerNorm 2.97 M (NPU
+    2.31 M, cache 0.15 M, CPU ≈ 0.51 M), FC 7.80 M, HEAD_BMM 0.45 M,
+    SOFTMAX 0.30 M, ATTN_PRE 0.19 M, UNIFORM_ATTN 0.17 M, GATHER 41 K
+    (NPU 29 K), STRIDED_SLICE 20 K (2 calls), TANH 10 K, DEQUANTIZE 7 K.
+    NPU busy 11.06 M; EWISE 238 calls, 0 fallbacks.
 - Findings 2026-12-09 night (not implemented):
   - **Padding skip is not exact for this model.** SUB(1, mask) has scale
     39.2 / zp 127, so mask 0 and mask 1 quantize to the same value (127). The

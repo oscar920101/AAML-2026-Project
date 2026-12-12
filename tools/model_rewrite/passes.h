@@ -30,6 +30,10 @@ int FoldLayerNorms(Graph& G);
 // is folded into it (version 2).
 int FoldResidualAdds(Graph& G);
 
+// pass_const.cc, pass 7: an int8 MUL whose output is the same for every input
+// value becomes a constant tensor; ops left without readers are removed.
+int FoldConstantMuls(Graph& G);
+
 // cleanup.cc
 size_t RemoveUnusedTensors(ModelT& m);
 size_t RemoveUnusedBuffers(ModelT& m);

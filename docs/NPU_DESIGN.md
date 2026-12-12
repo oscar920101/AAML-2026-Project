@@ -288,13 +288,13 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
 | AAML_HEAD_BMM (custom, from the model rewrite) | `head_bmm.cc`: one `npu_gemm_launch()` per head on column blocks of the FC outputs (row stride 512) |
 | AAML_ATTN_PRE (custom, model rewrite) | `attn_pre.cc`: one EWISE table-lookup pass (CPU fallback for a non-uniform mask) |
 | AAML_UNIFORM_ATTN (custom, model rewrite) | `uniform_attn.cc`: one softmax row (`fast_softmax_int8`), then p·V as an m = 1 GEMM per 256 output columns (CPU fallback) |
-| AAML_LAYER_NORM (custom, model rewrite) | `layer_norm.cc`: x = the folded residual ADD with its row sums (EWISE `ROW_SUMS`, pass 6), then SQD row sums; two MEAN-tail lookups, one table for RSQRT(ADD(v, eps)); seven EWISE passes in all (ADD with row sums, SQD row sums, `r·γ`, `m·r·γ`, `β − m·r·γ`, `x·rg`, `xs + t`), no ROWOP; `r·γ`, `m·r·γ` and `β − m·r·γ` only for distinct `r` / (`m`, `r`) rows, read back through the B row table (`npu_binary_rows_int8()`); parameters from Prepare |
+| AAML_LAYER_NORM (custom, model rewrite) | `layer_norm.cc`: x = the folded residual ADD with its row sums (EWISE `ROW_SUMS`, pass 6), then SQD row sums; two MEAN-tail lookups, one table for RSQRT(ADD(v, eps)); seven EWISE passes in all (ADD with row sums, SQD row sums, `r·γ`, `m·r·γ`, `β − m·r·γ`, `x·rg`, `xs + t`), no ROWOP; their `NpuEwise` parameters are set up in Prepare and Eval fills in only pointers and sizes; `r·γ`, `m·r·γ` and `β − m·r·γ` only for distinct `r` / (`m`, `r`) rows, read back through the B row table (`npu_binary_rows_int8()`); parameters from Prepare |
 | TRANSPOSE | `npu_transpose_rows_int8()`: strided copies on EWISE (none left in the rewritten model) |
 | RESHAPE | `npu_copy_bytes()` for ≥ 8 KB; `memcpy` otherwise (one tiny one left) |
 | SOFTMAX | `fast_softmax_int8()` → ROWOP; table-driven CPU code as fallback |
 | MEAN (last axis) | `fast_row_sums_int8()` → ROWSUM, then `fast_mean_tail_lookup()` with the `MeanTailTable` from Prepare |
 | RSQRT, TANH (int8) | 256-entry table built in Prepare from the stock code (`elementwise.cc`, `tanh.cc`) |
-| GATHER (int8 rows of a constant 2-D table) | `npu_gather_rows_int8()` (`gather.cc`): one identity EWISE copy per row; launches after the first keep the copy LUT (`NPU_EW_KEEP_LUT`) |
+| GATHER (int8 rows of a constant 2-D table) | `npu_gather_rows_int8()` (`gather.cc`): up to `NPU_EW_MAX_TABLE_ROWS` rows in one EWISE launch, A = a zero byte broadcast, B rows through the row table (`B_ROWS`), LUT `LA = 0`, `LB` = identity, identity requant; more rows fall back to one identity copy per row |
 | everything else | stock TFLM |
 
 * MEAN tail: the float expression `clamp(round(sum/inner*scale+bias)+zp)` is
@@ -335,7 +335,8 @@ The board runs `Platform/sw/models/bert_medium_int8_fold.tflite`
 pass to its source file. Every pass keeps the outputs byte-identical for
 any input. Passes 1–2 only change memory layout, pass 3 fuses attention,
 pass 4 limits the last layer to the [CLS] row, pass 5 fuses LayerNorms, and
-pass 6 folds the residual ADD in front of each LayerNorm into it.
+pass 6 folds the residual ADD in front of each LayerNorm into it, and pass 7
+replaces MULs whose output is the same for every input by constants.
 1. 32 RESHAPEs between FULLY_CONNECTED and TRANSPOSE are removed. TRANSPOSE
    reads the FC output, or writes the FC input, directly. The patched
    `transpose.cc` derives the 4-D shape from the side that has the
@@ -401,9 +402,18 @@ pass 6 folds the residual ADD in front of each LayerNorm into it.
    the separate ROWSUM pass over x is gone. If the NPU path is not available,
    the reference ADD and the ROWSUM path run instead (same result).
    `--no-addln` turns this off.
+7. **Constant MULs** (`pass_const.cc`). A MUL with a constant int8 scalar
+   operand (per-tensor, no fused activation) is run with TFLM's
+   `QuantizeMultiplier` and `MulElementwise` on all 256 values of its other
+   input; if all results are equal, its output becomes a constant tensor and
+   the MUL goes, followed by every op left without readers. Here: the mask's
+   `MUL(·, −10000)` is always 127, so the mask chain (CAST, SUB, QUANTIZE,
+   RESHAPE, MUL) is gone and `AAML_UNIFORM_ATTN` / `AAML_ATTN_PRE` see a
+   constant mask. `AAML_UNIFORM_ATTN` then computes its softmax row in
+   Prepare. `--no-const` turns this off.
 
 Unused tensors and buffers are removed (`RemoveUnusedBuffers`). Result:
-358 → 79 ops (96 without pass 6).
+358 → 74 ops (79 without pass 7, 96 without passes 6–7).
 
 Check: `tools/host_sim/build/host_sim -r N` runs N random inputs (token ids
 uniform over the vocabulary; masks are a leading run of 1s, or random 0/1

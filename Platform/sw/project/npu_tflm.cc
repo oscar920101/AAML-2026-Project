@@ -97,8 +97,10 @@ const LutEntry* get_lut(NpuBinOp op, const tflite::ArithmeticParams& p) {
   return victim;
 }
 
-// identity LUT + zero byte for the copy / transpose paths
+// identity LUT + zero byte for the copy / transpose paths, and the GATHER
+// LUT (LA = 0, LB = identity: y = b)
 alignas(32) int32_t g_copy_lut[512];
+alignas(32) int32_t g_gather_lut[512];
 bool g_copy_lut_ready = false;
 const int8_t g_zero_byte[4] = {0, 0, 0, 0};
 
@@ -107,8 +109,11 @@ void ensure_copy_lut() {
   for (int i = 0; i < 256; ++i) {
     g_copy_lut[i] = (int8_t)(uint8_t)i;
     g_copy_lut[256 + i] = 0;
+    g_gather_lut[i] = 0;
+    g_gather_lut[256 + i] = (int8_t)(uint8_t)i;
   }
   npu_cache_clean(g_copy_lut, sizeof(g_copy_lut));
+  npu_cache_clean(g_gather_lut, sizeof(g_gather_lut));
   npu_cache_clean(g_zero_byte, sizeof(g_zero_byte));
   g_copy_lut_ready = true;
   ++g_npu_lut_builds;
@@ -221,13 +226,12 @@ bool npu_binary_int8_row_sums(NpuBinOp op, const tflite::ArithmeticParams& p,
   return ok;
 }
 
-// sums == nullptr: plain op. Otherwise also sums[r] = sum of output row r
-// (rows of the last dimension), written by the NPU next to Y.
-static bool npu_binary_int8_impl(NpuBinOp op, const tflite::ArithmeticParams& p,
-                                 const tflite::RuntimeShape& shape1, const int8_t* in1,
-                                 const tflite::RuntimeShape& shape2, const int8_t* in2,
-                                 const tflite::RuntimeShape& out_shape, int8_t* out,
-                                 int32_t* sums) {
+// Shape folding for npu_binary_int8(): the three outer dimensions become rows
+// with one stride per input. Fills e's strides, broadcast flags and cols;
+// *rows = number of output rows (0 = empty tensor). False = not supported.
+static bool fold_shapes(const tflite::RuntimeShape& shape1, const tflite::RuntimeShape& shape2,
+                        const tflite::RuntimeShape& out_shape, bool sums, NpuEwise* e,
+                        int* rows_out) {
   if (shape1.DimensionsCount() > 4 || shape2.DimensionsCount() > 4 ||
       out_shape.DimensionsCount() > 4)
     return false;
@@ -249,7 +253,6 @@ static bool npu_binary_int8_impl(NpuBinOp op, const tflite::ArithmeticParams& p,
   const int cols = o[3];
   if (cols < 1 || cols > NPU_EW_MAX_COLS) return false;
   if (sums && cols < NPU_EW_MIN_COLS_SUMS_AND_Y) return false;
-  // fold the three outer dimensions into rows with one stride per input
   int rows = 1, rs1 = 0, rs2 = 0;
   for (int i = 2; i >= 0; --i) {
     if (o[i] == 1) continue;
@@ -261,25 +264,59 @@ static bool npu_binary_int8_impl(NpuBinOp op, const tflite::ArithmeticParams& p,
       return false;
     }
   }
-  if (rows < 1) return true;  // empty tensor
+  e->a_stride = rs1; e->a_bcast = (st1[3] == 0);
+  e->b_stride = rs2; e->b_bcast = (st2[3] == 0);
+  e->y_stride = cols;
+  e->cols = cols;
+  *rows_out = rows;
+  return true;
+}
 
+// sums == nullptr: plain op. Otherwise also sums[r] = sum of output row r
+// (rows of the last dimension), written by the NPU next to Y.
+static bool npu_binary_int8_impl(NpuBinOp op, const tflite::ArithmeticParams& p,
+                                 const tflite::RuntimeShape& shape1, const int8_t* in1,
+                                 const tflite::RuntimeShape& shape2, const int8_t* in2,
+                                 const tflite::RuntimeShape& out_shape, int8_t* out,
+                                 int32_t* sums) {
   NpuEwise e;
+  int rows;
+  if (!fold_shapes(shape1, shape2, out_shape, sums != nullptr, &e, &rows)) return false;
+  if (rows < 1) return true;  // empty tensor
   if (!set_op(op, p, &e)) return false;
-  e.a = in1; e.a_stride = rs1; e.a_bcast = (st1[3] == 0); e.a_const = npu_is_model_const(in1);
-  e.b = in2; e.b_stride = rs2; e.b_bcast = (st2[3] == 0); e.b_const = npu_is_model_const(in2);
-  e.y_stride = cols;
-  e.cols = cols;
+  const uint32_t rs1 = e.a_stride, rs2 = e.b_stride;
+  e.a_const = npu_is_model_const(in1);
+  e.b_const = npu_is_model_const(in2);
   for (int r0 = 0; r0 < rows; r0 += NPU_EW_MAX_ROWS) {
     const int n = (rows - r0) < NPU_EW_MAX_ROWS ? (rows - r0) : NPU_EW_MAX_ROWS;
     NpuEwise c = e;
     c.a = in1 + (size_t)r0 * rs1;
     c.b = in2 + (size_t)r0 * rs2;
-    c.y = out + (size_t)r0 * cols;
+    c.y = out + (size_t)r0 * e.cols;
     c.row_sums = sums ? sums + r0 : nullptr;
     c.rows = n;
     npu_ewise(c);
   }
   return true;
+}
+
+bool npu_binary_setup(NpuBinOp op, const tflite::ArithmeticParams& p, NpuEwise* e) {
+  return set_op(op, p, e);
+}
+
+bool npu_binary_plan(NpuBinOp op, const tflite::ArithmeticParams& p,
+                     const tflite::RuntimeShape& shape1, const tflite::RuntimeShape& shape2,
+                     const tflite::RuntimeShape& out_shape, bool sums, NpuEwise* e) {
+  int rows;
+  if (!fold_shapes(shape1, shape2, out_shape, sums, e, &rows)) return false;
+  if (rows < 1 || rows > NPU_EW_MAX_ROWS) return false;
+  e->rows = rows;
+  return set_op(op, p, e);
+}
+
+void npu_ewise_counted(const NpuEwise& e) {
+  npu_ewise(e);
+  ++g_npu_ew_calls;
 }
 
 // ---------------------------------------------------------------------------
@@ -313,9 +350,16 @@ void npu_copy_bytes(void* dst, const void* src, size_t n) {
 }
 
 // ---------------------------------------------------------------------------
-// GATHER of whole rows from a constant table: one identity elementwise copy
-// per row. The first launch loads the copy LUT; the others keep it.
+// GATHER of whole rows from a constant table. Up to NPU_EW_MAX_TABLE_ROWS rows
+// go in one elementwise launch: B reads row i at table + ids[i] * row_len
+// through the B row table, A is a broadcast zero byte, LA = 0 and LB is the
+// identity, so y = MBQM(0 + b, 2^30, 1) = b. Larger gathers use one identity
+// copy per row (the first launch loads the copy LUT, the others keep it).
 // ---------------------------------------------------------------------------
+namespace {
+alignas(32) uintptr_t g_gather_rows[NPU_EW_MAX_TABLE_ROWS];
+}  // namespace
+
 bool npu_gather_rows_int8(const int8_t* table, int num_rows, int row_len,
                           const int32_t* ids, int n, int8_t* out) {
 #ifdef NPU_DISABLE_EWISE
@@ -327,18 +371,32 @@ bool npu_gather_rows_int8(const int8_t* table, int num_rows, int row_len,
     if (ids[i] < 0 || ids[i] >= num_rows) return false;  // leave it to the stock code
 
   ensure_copy_lut();
+  NpuEwise e;
+  e.b_stride = 0; e.b_bcast = false; e.b_const = true;
+  e.y_stride = row_len;
+  e.mult = 1 << 30; e.shift = 1; e.zp = 0; e.act_min = -128; e.act_max = 127;
+  e.mode = NPU_EW_MODE_ADD;
+  if (n <= NPU_EW_MAX_TABLE_ROWS) {
+    for (int i = 0; i < n; ++i) g_gather_rows[i] = (uintptr_t)(table + (size_t)ids[i] * row_len);
+    npu_note_cpu_write(g_gather_rows, sizeof(uintptr_t) * n);  // drop stale clean records
+    e.a = g_zero_byte; e.a_stride = 0; e.a_bcast = true; e.a_const = true;
+    e.b = table; e.b_rows = g_gather_rows; e.b_len = (size_t)num_rows * row_len;
+    e.y = out;
+    e.rows = n; e.cols = row_len;
+    e.lut = g_gather_lut;
+    npu_ewise(e);  // cleans the row table, prepares the output
+    return true;
+  }
+
   const size_t total = (size_t)n * row_len;
   uint64_t t0 = perf_get_mcycle64();
   const bool inval_after = npu_prepare_output(out, total, true);
   g_npu_cache_cycles += perf_get_mcycle64() - t0;
 
-  NpuEwise e;
   e.a_stride = row_len; e.a_bcast = false; e.a_const = true;
-  e.b = g_zero_byte; e.b_stride = 0; e.b_bcast = true; e.b_const = true;
-  e.y_stride = row_len;
+  e.b = g_zero_byte; e.b_bcast = true;
   e.rows = 1; e.cols = row_len;
   e.lut = g_copy_lut;
-  e.mult = 1 << 30; e.shift = 1; e.zp = 0; e.act_min = -128; e.act_max = 127;
   for (int i = 0; i < n; ++i) {
     e.a = table + (size_t)ids[i] * row_len;
     e.y = out + (size_t)i * row_len;

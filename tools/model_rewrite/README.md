@@ -19,6 +19,7 @@ rewritten one on random inputs in the host simulation.
 | `pass_attention.cc` | pass 3 |
 | `pass_cls_row.cc` | pass 4 |
 | `pass_layernorm.cc` | passes 5–6 |
+| `pass_const.cc` | pass 7 (uses TFLM's `QuantizeMultiplier` and reference MUL, built from the TFLM tree) |
 | `cleanup.cc` | removes unused tensors and buffers, remaps indices |
 | `list_ops.py` | prints a model's ops and tensors (`pip install tflite`) |
 
@@ -60,6 +61,17 @@ rewritten one on random inputs in the host simulation.
    NPU or reference code) and the NPU writes the row sums of x while it writes
    x, so `MEAN(x)` needs no separate pass. `--no-addln` turns this off (the
    output is then the round-29 model byte for byte).
+7. **Constant MULs.** A MUL with a constant int8 scalar operand, per-tensor
+   quantization and no fused activation is evaluated with TFLM's own
+   arithmetic (`QuantizeMultiplier` for the parameters,
+   `reference_integer_ops::MulElementwise`) on all 256 values of its other
+   input. If every result is the same, its output becomes a constant tensor
+   holding that value and the MUL is removed; then every op whose outputs
+   nobody reads (and that are not graph outputs) is removed, repeatedly. In
+   this model that is the attention mask's `MUL(·, −10000)` (always 127),
+   which also removes the CAST, SUB, QUANTIZE and RESHAPE in front of it.
+   The model's mask input stays (unused). `--no-const` turns this off (the
+   output is then the round-30 model byte for byte).
 
 Only single-consumer intermediates are folded. Unused tensors and buffers are
 removed at the end.

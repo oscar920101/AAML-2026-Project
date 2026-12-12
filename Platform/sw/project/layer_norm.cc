@@ -46,6 +46,7 @@
 #include "fast_reduce.h"
 #include "npu.h"
 #include "npu_tflm.h"
+#include "npu_util.h"
 #include "op_params.h"
 #include "step_profiler.h"
 #include "tensorflow/lite/kernels/internal/reference/integer_ops/add.h"
@@ -83,6 +84,13 @@ struct OpData {
   bool v_ok[256];           // false: ADD(v, eps) is below RSQRT's zero point
   tflite::ArithmeticParams p[kNumSteps];
   bool share_rows;          // row sharing on the NPU (see the header comment)
+  // NPU launches set up in Prepare (mode, LUT, requantization; the ADD also
+  // its shape folding), so Eval only fills in pointers and sizes
+  NpuEwise ew[kNumSteps];
+  bool ew_ok[kNumSteps];
+  NpuEwise ew_add;
+  bool ew_add_ok;
+  int c_shift;              // log2(C) if C is a power of two, else -1
   int scratch_idx;
   // scratch layout (after the sums): m, r, distinct values, row tables, buffers
   size_t off_m, off_r, off_ur, off_um, off_tabs, off_a, off_b, off_c, off_x;
@@ -155,6 +163,11 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
     }
     TF_LITE_ENSURE_STATUS(AddOpParams(context, QuantOf(x), QuantOf(x2), d->qx, &d->p_add));
     npu_binary_prewarm(NPU_BIN_ADD, d->p_add);
+    d->ew_add_ok = npu_binary_plan(NPU_BIN_ADD, d->p_add, tflite::GetTensorShape(x),
+                                   tflite::GetTensorShape(x2), tflite::GetTensorShape(y),
+                                   true, &d->ew_add);
+  } else {
+    d->ew_add_ok = false;
   }
   TF_LITE_ENSURE(context, tflite::IsConstantTensor(gamma) && tflite::IsConstantTensor(beta) &&
                               tflite::IsConstantTensor(eps));
@@ -198,7 +211,13 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
   TF_LITE_ENSURE_STATUS(MulOpParams(context, q[kM], q[kRg], q[kMs], &d->p[kMulMs]));
   TF_LITE_ENSURE_STATUS(SubOpParams(context, QuantOf(beta), q[kMs], q[kT], &d->p[kSubT]));
   TF_LITE_ENSURE_STATUS(AddOpParams(context, q[kXs], q[kT], qy, &d->p[kAddY]));
-  for (int s = 0; s < kNumSteps; ++s) npu_binary_prewarm(kStepOp[s], d->p[s]);
+  for (int s = 0; s < kNumSteps; ++s) {
+    npu_binary_prewarm(kStepOp[s], d->p[s]);
+    d->ew_ok[s] = npu_binary_setup(kStepOp[s], d->p[s], &d->ew[s]);
+  }
+  d->c_shift = -1;
+  for (int k = 0; k < 12; ++k)
+    if (C == (1 << k)) d->c_shift = k;
   fast_row_sums_prewarm();
   d->share_rows = R <= NPU_EW_MAX_TABLE_ROWS &&
                   npu_binary_supported(kStepOp[kMulMs], d->p[kMulMs]) &&
@@ -248,6 +267,21 @@ void Step(const OpData& d, int s, const RuntimeShape& s1, const int8_t* in1,
   npu_note_cpu_write(out, so.FlatSize());
 }
 
+// One NPU launch from a step's Prepare-time setup (the same fields
+// npu_binary_int8() / npu_binary_rows_int8() / npu_binary_row_sums_int8() set).
+void Launch(const OpData& d, int s, const int8_t* a, uint32_t as, bool abc, const int8_t* b,
+            uint32_t bs, bool bbc, int8_t* y, int rows, int cols,
+            const uintptr_t* b_rows = nullptr, size_t b_len = 0, int32_t* sums = nullptr) {
+  NpuEwise e = d.ew[s];
+  e.a = a; e.a_stride = as; e.a_bcast = abc; e.a_const = npu_is_model_const(a);
+  e.b = b; e.b_stride = bs; e.b_bcast = bbc; e.b_const = npu_is_model_const(b);
+  e.y = y; e.y_stride = (uint32_t)cols; e.no_y = (y == nullptr);
+  e.rows = rows; e.cols = cols;
+  e.b_rows = b_rows; e.b_len = b_len;
+  e.row_sums = sums;
+  npu_ewise_counted(e);
+}
+
 // Lookup tables for finding the distinct r values and (m, r) pairs. They are
 // shared by all LayerNorm calls and kept between them, so no per-call clear is
 // needed and they stay in the D-cache: an entry counts only if its upper 16
@@ -278,6 +312,7 @@ TfLiteStatus SharedRowsTail(const OpData& d, uint8_t* scratch, const int8_t* x,
     tab.stamp = 1;
   }
   const uint32_t tag = (uint32_t)tab.stamp << 16;
+  const int cs = d.c_shift;
   int k1 = 0, k2 = 0;
   for (int i = 0; i < R; ++i) {
     const uint8_t rv = (uint8_t)r[i];
@@ -287,7 +322,8 @@ TfLiteStatus SharedRowsTail(const OpData& d, uint8_t* scratch, const int8_t* x,
       tab.r_slot[rv] = re;
       ur[k1++] = r[i];
     }
-    const uintptr_t rg_row = (uintptr_t)(a + (size_t)(re & 0xffff) * C);
+    const size_t ri = re & 0xffff;
+    const uintptr_t rg_row = (uintptr_t)(a + (cs >= 0 ? ri << cs : ri * C));
     const uint16_t key = (uint16_t)(((uint8_t)m[i] << 8) | rv);
     unsigned h = ((key * 40503u) >> 7) & 511;
     uint32_t pe;
@@ -305,7 +341,8 @@ TfLiteStatus SharedRowsTail(const OpData& d, uint8_t* scratch, const int8_t* x,
       h = (h + 1) & 511;
     }
     row_rg[i] = rg_row;
-    row_t[i] = (uintptr_t)(b + (size_t)(pe & 0xffff) * C);
+    const size_t pi = pe & 0xffff;
+    row_t[i] = (uintptr_t)(b + (cs >= 0 ? pi << cs : pi * C));
   }
   npu_note_cpu_write(ur, d.off_a - d.off_ur);  // ur, um and the tables
   STEP_INFO(g_ln_steps, "k1", k1);
@@ -316,23 +353,21 @@ TfLiteStatus SharedRowsTail(const OpData& d, uint8_t* scratch, const int8_t* x,
   const RuntimeShape rg_shape(2, k1_dims), ur_shape(2, k1_col);
   const RuntimeShape t_shape(2, k2_dims), vec(1, vec_dims);
   STEP_MARK(g_ln_steps);  // 5: dedup
-  Step(d, kMulRg, ur_shape, ur, vec, gamma, rg_shape, a);  // a = rg, one row per r
+  // a = rg, one row per r: [k1, 1] x [C]
+  if (d.ew_ok[kMulRg]) Launch(d, kMulRg, ur, 1, true, gamma, 0, false, a, k1, C);
+  else Step(d, kMulRg, ur_shape, ur, vec, gamma, rg_shape, a);
   STEP_MARK(g_ln_steps);  // 6: rg
-  bool ok = npu_binary_rows_int8(kStepOp[kMulMs], d.p[kMulMs], um, true, a, (size_t)k1 * C,
-                                 pair_rg, k2, C, c);       // c = ms, one row per pair
+  // c = ms, one row per pair (rg rows through the row table)
+  Launch(d, kMulMs, um, 1, true, a, 0, false, c, k2, C, pair_rg, (size_t)k1 * C);
   STEP_MARK(g_ln_steps);  // 7: ms
-  Step(d, kSubT, vec, beta, t_shape, c, t_shape, b);       // b = t, one row per pair
+  // b = t, one row per pair: [C] - [k2, C]
+  if (d.ew_ok[kSubT]) Launch(d, kSubT, beta, 0, false, c, C, false, b, k2, C);
+  else Step(d, kSubT, vec, beta, t_shape, c, t_shape, b);
   STEP_MARK(g_ln_steps);  // 8: t
-  ok = ok && npu_binary_rows_int8(kStepOp[kMulXs], d.p[kMulXs], x, false, a, (size_t)k1 * C,
-                                  row_rg, R, C, c);        // c = xs
+  Launch(d, kMulXs, x, C, false, a, 0, false, c, R, C, row_rg, (size_t)k1 * C);  // c = xs
   STEP_MARK(g_ln_steps);  // 9: xs
-  ok = ok && npu_binary_rows_int8(kStepOp[kAddY], d.p[kAddY], c, false, b, (size_t)k2 * C,
-                                  row_t, R, C, y);         // y = xs + t
+  Launch(d, kAddY, c, C, false, b, 0, false, y, R, C, row_t, (size_t)k2 * C);  // y = xs + t
   STEP_MARK(g_ln_steps);  // 10: y
-  if (!ok) {
-    MicroPrintf("AAML_LAYER_NORM: NPU row-table step failed");
-    return kTfLiteError;
-  }
   STEP_END(g_ln_steps, "LN");
   return kTfLiteOk;
 }
@@ -372,7 +407,13 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
     const RuntimeShape sb = tflite::micro::GetTensorShape(b_in);
     const RuntimeShape sy = tflite::micro::GetTensorShape(y_out);
     const int8_t* bd = GetTensorData<int8_t>(b_in);
-    if (!npu_binary_int8_row_sums(NPU_BIN_ADD, d.p_add, sa, x, sb, bd, sy, xb, sums)) {
+    if (d.ew_add_ok) {
+      NpuEwise e = d.ew_add;
+      e.a = x; e.a_const = npu_is_model_const(x);
+      e.b = bd; e.b_const = npu_is_model_const(bd);
+      e.y = xb; e.row_sums = sums;
+      npu_ewise_counted(e);
+    } else if (!npu_binary_int8_row_sums(NPU_BIN_ADD, d.p_add, sa, x, sb, bd, sy, xb, sums)) {
       tflite::reference_integer_ops::BroadcastAdd4DSlow(d.p_add, sa, x, sb, bd, sy, xb);
       npu_note_cpu_write(xb, (size_t)R * C);
       fast_row_sums_int8(xb, R, C, sums);
@@ -388,7 +429,9 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
   // row sums of sq = SQUARED_DIFFERENCE(x, m); the NPU adds up its int8
   // results without storing them (else sq goes to a and is summed from there)
   STEP_INFO(g_ln_steps, "fb", 0);
-  if (!npu_binary_row_sums_int8(kStepOp[kSqd], d.p[kSqd], x, m, R, C, sums)) {
+  if (d.ew_ok[kSqd] && R <= NPU_EW_MAX_ROWS && C <= NPU_EW_MAX_COLS) {
+    Launch(d, kSqd, x, C, false, m, 1, true, nullptr, R, C, nullptr, 0, sums);
+  } else if (!npu_binary_row_sums_int8(kStepOp[kSqd], d.p[kSqd], x, m, R, C, sums)) {
     STEP_INFO(g_ln_steps, "fb", 1);  // SQD on the CPU path
     Step(d, kSqd, full, x, col, m, full, a);
     fast_row_sums_int8(a, R, C, sums);

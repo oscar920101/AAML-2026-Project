@@ -3,7 +3,7 @@
 // Every pass keeps the int8 output bit-identical for any input.
 //
 // usage: rewrite_model [--no-bmm] [--no-uniform] [--no-pre] [--no-cls] [--no-ln]
-//                      [--no-addln] in.tflite out.tflite
+//                      [--no-addln] [--no-const] in.tflite out.tflite
 // Every pass is on by default; each flag turns one off.
 #include <cstdio>
 #include <cstring>
@@ -15,7 +15,8 @@
 using namespace rewrite;
 
 int main(int argc, char** argv) {
-  bool bmm = true, uniform = true, cls = true, pre = true, ln = true, addln = true;
+  bool bmm = true, uniform = true, cls = true, pre = true, ln = true, addln = true,
+       cfold = true;
   std::vector<const char*> files;
   for (int i = 1; i < argc; ++i) {
     if (!strcmp(argv[i], "--no-bmm")) bmm = false;
@@ -24,12 +25,13 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--no-pre")) pre = false;
     else if (!strcmp(argv[i], "--no-ln")) ln = false;
     else if (!strcmp(argv[i], "--no-addln")) addln = false;
+    else if (!strcmp(argv[i], "--no-const")) cfold = false;
     else files.push_back(argv[i]);
   }
   if (files.size() != 2) {
     fprintf(stderr,
             "usage: %s [--no-bmm] [--no-uniform] [--no-pre] [--no-cls] [--no-ln] "
-            "[--no-addln] in.tflite out.tflite\n",
+            "[--no-addln] [--no-const] in.tflite out.tflite\n",
             argv[0]);
     return 1;
   }
@@ -49,6 +51,7 @@ int main(int argc, char** argv) {
   // after pass 4, so the last LayerNorm is matched with its row-0 shapes
   const int lns = ln ? FoldLayerNorms(G) : 0;
   const int addlns = ln && addln ? FoldResidualAdds(G) : 0;
+  const int consts = cfold ? FoldConstantMuls(G) : 0;
   const size_t removed = RemoveUnusedTensors(*m);
   const size_t removed_bufs = RemoveUnusedBuffers(*m);
 
@@ -62,9 +65,9 @@ int main(int argc, char** argv) {
   o.write(reinterpret_cast<const char*>(fbb.GetBufferPointer()), fbb.GetSize());
   printf("folded %d RESHAPEs, %d BATCH_MATMULs -> AAML_HEAD_BMM, %d attention blocks -> "
          "AAML_UNIFORM_ATTN, %d -> AAML_ATTN_PRE, %d ops on the [CLS] row only, "
-         "%d LayerNorms -> AAML_LAYER_NORM (%d with their residual ADD); "
+         "%d LayerNorms -> AAML_LAYER_NORM (%d with their residual ADD), %d constant MULs; "
          "removed %zu tensors, %zu buffers; %zu ops, %zu bytes\n",
-         reshapes, bmms, attn.uniform, attn.pre, cls_ops, lns, addlns, removed, removed_bufs,
+         reshapes, bmms, attn.uniform, attn.pre, cls_ops, lns, addlns, consts, removed, removed_bufs,
          m->subgraphs[0]->operators.size(), (size_t)fbb.GetSize());
   return 0;
 }

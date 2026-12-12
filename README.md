@@ -68,6 +68,10 @@ Please specify any additional comment you want the TAs to know when grading your
     - The output projection runs on that row, and the residual ADD
       broadcasts it.
     - Prepare checks the MUL property again with TFLM's arithmetic.
+    - When the mask input is a constant tensor (pass 7 below makes it one),
+      the softmax row is computed once in Prepare with the stock
+      `reference_ops::Softmax` and the same ADD parameters; Eval only runs
+      the context GEMM.
   - **`AAML_ATTN_PRE` (`attn_pre.cc`), the other 2 layers.** In front of each
     softmax, the `MUL(scores, 0.125) → ADD(mask) → ADD(c2)` chain becomes one
     custom op.
@@ -98,11 +102,19 @@ Please specify any additional comment you want the TAs to know when grading your
     nothing else, so the op takes a and b and computes x itself with the
     ADD's stock parameters; the NPU writes the row sums of x while it writes
     x (EWISE flag `ROW_SUMS`), so `MEAN(x)` needs no separate pass over x.
+    The NPU parameters of the seven EWISE passes are set up once in Prepare.
+  - **Constant attention mask (pass 7).** The mask chain ends in
+    `MUL(·, −10000)`, whose int8 output is the same (127) for all 256
+    possible inputs (TFLM's MUL arithmetic, checked offline for every input
+    byte). The tool replaces that MUL's output by a constant tensor and
+    removes the ops that only fed it (CAST, SUB, QUANTIZE, RESHAPE). The
+    model's mask input is still there and still written by the runner, but
+    no op reads it; the outputs are unchanged for any mask.
   - All fused ops get the parameters of the ops they replace from
     `op_params.{h,cc}`, which calls the same TFLM functions as the stock
     kernels (SQUARED_DIFFERENCE and RSQRT share that code with their stock
     kernels).
-  - The rewritten model has 79 ops instead of 358, and its tensor buffers
+  - The rewritten model has 74 ops instead of 358, and its tensor buffers
     are 16-byte aligned (the converter's were 4-byte aligned).
   - Check: `tools/host_sim` with `-r N` runs N random inputs (random token
     ids; masks with a leading run of 1s or random 0/1). The original and the

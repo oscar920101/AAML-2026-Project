@@ -11,6 +11,8 @@
 
 enum NpuBinOp { NPU_BIN_ADD = 0, NPU_BIN_SUB = 1, NPU_BIN_MUL = 2, NPU_BIN_SQD = 3 };
 
+struct NpuEwise;  // npu.h
+
 // Runs an int8 ADD / SUB / MUL / SQUARED_DIFFERENCE (with 4-D broadcasting)
 // on the NPU, bit-exact with the TFLM reference kernels.
 // Returns false (and does nothing) if the case is not supported; the caller
@@ -49,6 +51,21 @@ bool npu_binary_rows_int8(NpuBinOp op, const tflite::ArithmeticParams& p, const 
 bool npu_binary_row_sums_int8(NpuBinOp op, const tflite::ArithmeticParams& p,
                               const int8_t* in1, const int8_t* in2_col, int rows, int cols,
                               int32_t* sums);
+
+// For kernels that set a launch up once in Prepare and only fill in the
+// pointers in Eval (then call npu_ewise_counted()):
+// npu_binary_setup() fills the op-dependent part of *e (mode, LUT, output
+// requantization) exactly as npu_binary_int8() would; false = no NPU path.
+bool npu_binary_setup(NpuBinOp op, const tflite::ArithmeticParams& p, NpuEwise* e);
+// npu_binary_plan() also does npu_binary_int8()'s shape folding: strides,
+// broadcast flags, rows and cols (with_sums: as npu_binary_int8_row_sums()).
+// False unless the op is a single NPU launch. a, b, y, a_const, b_const and
+// row_sums are left to the caller.
+bool npu_binary_plan(NpuBinOp op, const tflite::ArithmeticParams& p,
+                     const tflite::RuntimeShape& shape1, const tflite::RuntimeShape& shape2,
+                     const tflite::RuntimeShape& out_shape, bool with_sums, NpuEwise* e);
+// npu_ewise() plus the call statistics below.
+void npu_ewise_counted(const NpuEwise& e);
 
 // Called from the kernels' Prepare: builds and caches the LUTs that an int8
 // binary op with these parameters will use (and the shared copy LUT), so

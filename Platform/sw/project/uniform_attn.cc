@@ -22,6 +22,10 @@
 // projection) runs on one row; the residual ADD after it broadcasts the row
 // (all standard TFLM kernels).
 //
+// When the mask is a constant tensor (the model rewrite folds the mask chain,
+// pass 7), the softmax row P is computed once in Prepare with TFLM's reference
+// softmax, and Eval only runs p x V.
+//
 // inputs: V [1, T, H*D] (folded heads), mask (T elements), c1, c2 (scalars)
 // output: [1, H*D]
 // custom_options (little endian): u8 version (1), u8 heads, u16 0,
@@ -40,6 +44,7 @@
 #include "tensorflow/lite/kernels/internal/quantization_util.h"
 #include "tensorflow/lite/kernels/internal/reference/integer_ops/add.h"
 #include "tensorflow/lite/kernels/internal/reference/integer_ops/mul.h"
+#include "tensorflow/lite/kernels/internal/reference/softmax.h"
 #include "tensorflow/lite/kernels/kernel_util.h"
 #include "tensorflow/lite/micro/kernels/kernel_util.h"
 #include "tensorflow/lite/micro/kernels/softmax.h"
@@ -60,6 +65,7 @@ struct OpData {
   int32_t mult, shift, p_off, v_off, out_zp;
   int8_t* x;                      // softmax input row (T bytes, scratch)
   int8_t* p;                      // softmax output row (T bytes, scratch)
+  bool p_fixed;                   // constant mask: p computed in Prepare
 };
 
 void* Init(TfLiteContext* context, const char* buffer, size_t length) {
@@ -159,6 +165,15 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
   d->x = static_cast<int8_t*>(mc->AllocatePersistentBuffer(2 * d->T));
   TF_LITE_ENSURE(context, d->x != nullptr);
   d->p = d->x + d->T;
+  d->p_fixed = false;
+  if (tflite::IsConstantTensor(mask)) {
+    // constant mask: the softmax row is the same for every input
+    for (int j = 0; j < d->T; ++j) d->x[j] = d->f[(uint8_t)mask->data.int8[j]];
+    const int32_t dims[2] = {1, d->T};
+    const tflite::RuntimeShape row(2, dims);
+    tflite::reference_ops::Softmax(d->sm, row, d->x, row, d->p);
+    d->p_fixed = true;
+  }
 
   mc->DeallocateTempTfLiteTensor(v);
   mc->DeallocateTempTfLiteTensor(mask);
@@ -201,10 +216,12 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
   int8_t* O = tflite::micro::GetTensorData<int8_t>(tflite::micro::GetEvalOutput(context, node, 0));
   const int T = d.T, N = d.N;
 
-  // softmax input row (the same for every head and query row)
-  for (int j = 0; j < T; ++j) d.x[j] = d.f[(uint8_t)mask[j]];
-  npu_note_cpu_write(d.x, T);  // drop any stale clean record of the scratch row
-  fast_softmax_int8(d.sm, 1, T, d.x, d.p);
+  if (!d.p_fixed) {
+    // softmax input row (the same for every head and query row)
+    for (int j = 0; j < T; ++j) d.x[j] = d.f[(uint8_t)mask[j]];
+    npu_note_cpu_write(d.x, T);  // drop any stale clean record of the scratch row
+    fast_softmax_int8(d.sm, 1, T, d.x, d.p);
+  }
 
   if (ContextRowOnNpu(d, V, O)) return kTfLiteOk;
   for (int c = 0; c < N; ++c) {
