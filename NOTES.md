@@ -50,6 +50,7 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
 | 38 | 2026-12-12 | exp/ln-chain → main | EWISE chain mode (flags[9]): LayerNorm `xs = x · rg` and `y = xs + t` in one launch; xs stays in the on-chip x buffer, the t rows come through the row table (2R entries: rg rows, then t rows) on tag T into a 4-slot C buffer, and the ADD uses LA2/LB2 and the second requant set. | 54,188,560 (570 ms) | 95 MHz | **−0.008 ns** fresh clone (WHS +0.009 ns) | 5/5 PASS, −3.5% vs round 37 (591 ms), −13.2% vs main. hw_sim 79/79 (STALL 0 and 1); host sim identical on 100 inputs. **Fails timing** by 8 ps on one CPU D-cache path (`idx_alt` → `dcache_data_vld_o`, logic not changed; LUT 52,389 = 82.6%). Fixed in round 38b. |
 | 38b | 2026-12-12 | exp/ln-chain-t → main | Round 38 plus timing fixes. D-cache (`dcache_pro.v`): `data_vld` and the `ns == IDLE` term for `idx_cpu_w0/w1` are rewritten with the tag compare results entering last (same functions, checked by enumeration). EWISE: one adder for the Y segment address. | 54,184,551 (570 ms) | 95 MHz | +0.240 ns fresh clone (WHS +0.004 ns) | 5/5 PASS, −3.6% vs round 37 (591 ms), −13.2% vs main (657 ms). hw_sim 79/79 (STALL 0 and 1), STRESS_MATCH, RERUN_OK (4 runs 5/5). |
 | 39 | 2026-12-12 | exp/ln-qkv | GEMM `X_KEEP` (flag 4: X not read again when the previous GEMM read the same X, M and K and nothing wrote memory since) with model rewrite pass 10 (the V projection moved next to Q and K in the two non-uniform layers); EWISE chain `C_ONCE` (flag 10) and LayerNorm `t = β − m·rg` as one chained launch (ms on chip, β read once); LayerNorm dedup with one load less per row and static row tables. | 52,969,727 (557 ms) | 95 MHz | +0.151 ns fresh clone (WHS +0.007 ns) | 5/5 PASS, −2.2% vs main (570 ms). hw_sim 90/90 (STALL 0 and 1); host sim 5/5, `compare_models.sh 100` IDENTICAL (also with `-DNPU_DISABLE_LN_CHAIN_T`); RERUN_OK (4 runs, 557 ms). Merged into main 2026-12-12 (user's request). |
+| 40 | 2026-12-13 | exp/xv-fanout | Timing only: each GEMM row gets its own copy of `xo` and two copies of the X value `xv` (DSPs 0–3 and 4–7), with `keep` so synthesis does not merge them. Cycle behavior unchanged. | 52,970,317 (557 ms) | 95 MHz | +0.335 ns fresh clone (WHS +0.007 ns) | 5/5 PASS, same cycles as round 39 (+590, 0.001%). hw_sim 90/90 (STALL 0 and 1); RERUN_OK. Worst path back in the CPU. Local branch, not merged (latency unchanged). |
 
 ## Notes
 
@@ -1044,6 +1045,39 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
     change: 5/5 PASS, 52,969,727 cycles (10,560,218 / 10,506,664 /
     10,570,201 / 10,633,175 / 10,699,469), **557 ms**. LayerNorm steps
     after (step run, per R = 125 call): dedup 16.0 K, ms + t 14.8 K.
+- Round 40 (GEMM X fanout, exp/xv-fanout, timing only).
+  - **Why.** Round 39 met 95 MHz with only +0.151 ns. The worst path was
+    `g_row[13].xv_reg[8]` → `g_mac[4].u_mac/u_dsp/B[12]` (0 logic levels,
+    9.4 ns of route), the second `xo_reg` → `xv_reg` (+0.263 ns, 9.0 ns of
+    route). Each row's 9-bit `xv` fed 8 DSP B inputs (BREG = 1) and 8
+    wrap-counter XORs; one `xo` fed the adders of all 25 rows. The same
+    `xv` path was +0.327 ns in round 38b and is named in round 37, so it is
+    a placement weak spot (DSPs at 100%, a row's DSPs are spread), not new
+    logic. Round 39's GEMM also came out at 16.6 K LUT / 13.7 K FF against
+    14.4 K / 15.5 K before, for a 10-line change: synthesis and placement
+    moved as a whole.
+  - **Change.** Per row: `xo_r <= xo` (xo only changes at a GEMM's start,
+    X is first used after the first W group, so one cycle of delay changes
+    nothing) and `xv_lo`, `xv_hi` both `<= sbyte(xrd, sel1) + xo_r`; DSPs
+    0–3 and their XORs read `xv_lo`, DSPs 4–7 `xv_hi`. All three carry
+    `(* keep = "true" *)`.
+  - **Result.** Fresh clone (`fc_xv`, commit 825284d): WNS +0.335 ns, WHS
+    +0.007 ns. Worst path now CPU `LDQ/count` → EX forwarding select
+    (+0.335); next GEMM `v3` → DSP `CEP` (+0.338); `xv_lo` → DSP B +0.376.
+    GEMM 14.5 K LUT / 14.2 K FF (+450 FF = 25 rows × 9 bits × 2 copies, so
+    the copies survived). Whole design 52,482 LUT (82.8%), 51,432 FF.
+  - **Checks.** hw_sim 90/90 with STALL 0 and 1. Board (`bits/xv95.bit`):
+    5/5 PASS, 52,970,317 cycles, 557 ms (round 39: 52,969,727).
+    `rerun_test.sh`: RERUN_OK (4 runs, all 5/5, 557 ms).
+  - **Measured but not done (LayerNorm launch overhead).** Per-launch timing
+    in a throwaway build (sample 1, 70 EWISE launches): each LayerNorm
+    spends about 7.9 K cycles in software around its 4 launches. About
+    3.7 K of it is writing back the CPU-written row tables (about 41 dirty
+    lines at about 90 cycles each), which the NPU needs; the rest is
+    400–700 cycles of fixed cost per launch. Software could save about
+    10–35 K cycles per sample (0.1–0.3%), below the ±1% code-placement
+    noise; the user chose not to do it. Log:
+    `logs/runs/final_ewdbg2_9d88.log`.
 - Findings 2026-12-09 night (not implemented):
   - **Padding skip is not exact for this model.** SUB(1, mask) has scale
     39.2 / zp 127, so mask 0 and mask 1 quantize to the same value (127). The

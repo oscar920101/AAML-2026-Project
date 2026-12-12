@@ -45,7 +45,7 @@ bit-exact with the golden outputs.
 | + GEMM `X_KEEP` (Q/K/V FCs adjacent, model pass 10), `β − m·rg` as one chain (`C_ONCE`), faster dedup | 10.6 M | X loaded once for the three projections; ms on chip (round 39) |
 
 Full board run of the submission (8,000,000-byte arena, unmodified
-`build_SoC.tcl`, **95 MHz**, WNS +0.151 ns / WHS +0.007 ns, built from a
+`build_SoC.tcl`, **95 MHz**, WNS +0.335 ns / WHS +0.007 ns, built from a
 fresh clone with `make prog`). An earlier version (round 27) met 100 MHz
 with +0.031 ns (64.3 M cycles, 0.643 s); 95 MHz was chosen for timing
 margin.
@@ -197,15 +197,19 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
   input C is never written (model rewrite pass 9).
 
 ### Resources and timing (post-route, 95 MHz submission)
-* The NPU uses 26.0 K LUT, 20.1 K FF, 80 RAMB36, 25 RAMB18 and 236 DSPs
-  (GEMM 16.6 K LUT / 208 DSP, EWISE 4.4 K / 20, ROWOP 3.3 K / 8); with the
+* The NPU uses 23.9 K LUT, 20.5 K FF, 80 RAMB36, 25 RAMB18 and 236 DSPs
+  (GEMM 14.5 K LUT / 208 DSP, EWISE 4.4 K / 20, ROWOP 3.3 K / 8); with the
   CPU's 4 that is all 240 DSPs of the device (111.5 of 135 BRAM tiles;
-  54.5 K of 63.4 K LUTs in the whole design). Packed GEMM added about 8 K
+  52.5 K of 63.4 K LUTs in the whole design). Packed GEMM added about 8 K
   LUTs (wrap counters, wider row capture and drain FIFO) and 8 RAMB36
   (16 W banks).
-* The submission runs at 95 MHz: WNS +0.151 ns with the course's unmodified
-  `build_SoC.tcl` (which must not be changed), built from a fresh clone.
-  Round 38b (before `X_KEEP` and `C_ONCE`) gave +0.240 ns.
+* The submission runs at 95 MHz: WNS +0.335 ns with the course's unmodified
+  `build_SoC.tcl` (which must not be changed), built from a fresh clone;
+  the worst path is in the CPU again. Round 39 gave +0.151 ns (worst: GEMM
+  `xv` → DSP B input, 9.4 ns of route and no logic; second `xo` → `xv`),
+  round 38b +0.240 ns. The fix (round 40) gives each GEMM row its own copy
+  of `xo` and two copies of `xv` (DSPs 0–3 and 4–7), kept apart with
+  `keep`; +450 FF, no cycle changes.
   Before the D-cache rewrite below, the chain-mode NPU gave −0.008 ns
   (tag RAM → compare → `dcache_data_vld_o`), and with only `data_vld`
   rewritten −0.199 ns (the path moved to `ns == IDLE` → `idx_cpu_w0/w1`).
@@ -222,6 +226,8 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
   (builds vary by about ±0.3 ns). It was +0.045 ns at 80 MHz before the EX
   forwarding select was registered, +0.171 ns at 75 MHz, +0.234 ns at
   70 MHz and +0.133 ns at 65 MHz.
+* Fix that restored the 95 MHz margin after round 39: per-row `xo` copy and
+  two `xv` copies per GEMM row (fanout of the X value to the DSP B inputs).
 * Fixes that made 70 MHz fit:
   - NPU: `max_fanout` on the GEMM row-capture enable and X-bank write port;
     `NW - 1` precomputed in ROWOP; EWISE LUT writes registered.
@@ -595,7 +601,7 @@ and the CPU alone about 0.55 M.
 
 * **Clock:** allowed in 5 MHz steps via `PLATFORM_CLOCK_HZ` in
   `Platform/sw/app/platform_config.h`. Slack must stay ≥ 0. The submission
-  runs at 95 MHz (+0.151 ns from a fresh clone); an earlier version met
+  runs at 95 MHz (+0.335 ns from a fresh clone); an earlier version met
   100 MHz (+0.031 ns) but with little margin, and builds vary by about ±0.3 ns
   (section 2). Any negative slack zeroes the basic score, so check a fresh
   clone (`tools/hw_build_only.sh`) before raising the clock.
