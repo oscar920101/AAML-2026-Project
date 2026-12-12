@@ -474,11 +474,21 @@ module npu_gemm (
             reg       upd3, ld3;   // t3: p was updated at the end of t2 / was loaded
             // d5 gates the 448-bit row capture: let synthesis replicate it
             (* max_fanout = 32 *) reg d5;
-            reg signed [8:0] xv;
+            // Timing (fanout): this row's own copy of xo, and the X value in
+            // two copies, one per half row of DSPs (each drives 4 DSP B inputs
+            // and 4 wrap-counter XORs). xo only changes at a GEMM's start and
+            // X is first used many cycles later (after the first W group), so
+            // the copy being one cycle behind xo changes nothing. keep stops
+            // synthesis from merging the equal registers again.
+            (* keep = "true" *) reg [8:0] xo_r;
+            (* keep = "true" *) reg signed [8:0] xv_lo, xv_hi;
+            wire signed [8:0] xsum = sbyte(xrd, sel1) + $signed(xo_r);
             always @(posedge clk) begin
                 sel1 <= cs;
                 v1 <= cv; f1 <= cf & cv; l1 <= cl & cv;
-                xv <= sbyte(xrd, sel1) + $signed(xo);
+                xo_r <= xo;
+                xv_lo <= xsum;
+                xv_hi <= xsum;
                 v2 <= v1; f2 <= f1; l2 <= l1;
                 v3 <= v2; f3 <= f2; l3 <= l2;
                 v4 <= v3; f4 <= f3; l4 <= l3;
@@ -491,6 +501,7 @@ module npu_gemm (
             // ---- 8 DSPs ----
             for (gc = 0; gc < C; gc = gc + 1) begin : g_mac
                 wire signed [43:0] p;
+                wire signed [8:0] xv = (gc < C / 2) ? xv_lo : xv_hi;
                 npu_mac2 u_mac (.clk(clk), .x(xv), .hi(wreg[17*gc + 9 +: 8]),
                                 .lo(wreg[17*gc +: 9]), .ce(v4), .load(f4), .p(p));
                 // wrap counter of the low 16-bit field (packed mode). s = sign
