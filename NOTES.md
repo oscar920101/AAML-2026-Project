@@ -40,15 +40,15 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
 | 28 | 2026-12-11 | exp/dcinit | D-cache valid / dirty cleared by a 512-cycle walk after reset: a second `make run` without `make prog` crashed (main too), because stale dirty lines survived the UART reset and the boot ROM's `fence.i` wrote them over the new image. | 64,329,859 (643 ms) | 100 MHz | +0.031 ns clean clone (`out_v19_100.bit`) | Kept: repeated runs A, A, B (other data), A all 5/5 PASS on one programming (main crashes on the second run). Unit test of the walk (iverilog). |
 | 29 | 2026-12-11 | exp/safe95 → main | Clock 95 MHz (`platform_config.h`) for timing margin, user's decision: the basic score comes first. | 64,105,941 (674 ms) | 95 MHz | +0.267 ns clean clone (`out_v20_95.bit`) | Kept (user's decision, although slower than 666 ms): 5/5 PASS; repeated runs A, A, B, A all 5/5 PASS on one programming; CPU stress test matched; spec check clean. Rounds 27–29 merged together. |
 | 30 | 2026-12-12 | exp/add-ln | Model rewrite pass 6: the residual ADD in front of each of the 17 LayerNorms is folded into `AAML_LAYER_NORM` (version 2, inputs a, b, γ, β, eps). The ADD runs on EWISE with `NPU_EW_ROW_SUMS`, so it writes x and its row sums in one pass and the separate x row-sum pass is gone (`npu_binary_int8_row_sums()`). `layer_norm.o` added to the linker hot list. Step timing now behind its own `STEP_PROFILE` flag. 96 → 79 ops. | 62,417,476 (657 ms) | 95 MHz | +0.267 ns (same bitstream, no RTL change) | 5/5 PASS, −2.5% (main 674 ms; 675 ms re-measured the same day). Host sim identical on 100 random inputs, CPU fallback identical too. Kept: merged to main (8ec3031). |
-| 31 | 2026-12-12 | exp/sw-overhead (local only) | Software overhead: model rewrite pass 7 folds the attention mask's `MUL(·, −10000)` (int8 output 127 for all 256 inputs) into a constant and removes the mask chain (CAST, SUB, QUANTIZE, RESHAPE, MUL); `AAML_UNIFORM_ATTN` computes its softmax row in Prepare when the mask is constant; GATHER in one EWISE launch (B row table); LayerNorm's seven EWISE launches set up in Prepare (`npu_binary_plan()` / `npu_binary_setup()`), shift instead of multiply in the dedup. 79 → 74 ops. | 60,348,210 (635 ms) | 95 MHz | +0.267 ns (same bitstream, no RTL change) | 5/5 PASS, −3.3% (main 657 ms). Host sim identical on 100 random inputs. Not pushed (local experiment). |
-| 32 | 2026-12-12 | exp/sw-overhead (local only) | Model rewrite pass 8 removes the identity STRIDED_SLICE in front of the pooler FC (74 → 73 ops); `AAML_ATTN_PRE` builds its table in Prepare when the mask is constant (it was built in the first sample's Invoke); LayerNorm looks up r straight from the SQD row sum (MEAN tail composed with RSQRT in Prepare) inside the dedup loop. | 60,087,169 (632 ms) | 95 MHz | +0.267 ns (same bitstream, no RTL change) | 5/5 PASS, −0.4% vs round 31 (635 ms), −3.8% vs main (657 ms). Host sim identical on 100 random inputs. Not pushed (local experiment). |
-| 33 | 2026-12-12 | exp/rowop-remap (local only) | ROWOP input remap (flag 5): a registered stage after the read data maps every row byte through a 256-byte table G (after E and S in the LUT read) before the row max and the buffer. `AAML_ATTN_PRE` version 2 (model rewrite pass 9) folds the SOFTMAX after it: one ROWOP softmax with the chain table as G, so the chain output is never stored. 73 → 71 ops. | 59,079,876 (621 ms) | 95 MHz | +0.153 ns fresh clone (WHS +0.008 ns) | 5/5 PASS, −1.7% vs round 32 (632 ms), −5.5% vs main (657 ms). hw_sim 49/49 (STALL 0 and 1), host sim identical on 100 random inputs, CPU fallback identical, RERUN_OK. Not pushed (local experiment). |
-| 34 | 2026-12-12 | exp/ewise-once (local only) | EWISE: an input with row stride 0 (A, or B without the row table) is requested once and kept in buffer slot 0 instead of being read again for every row. | 58,719,485 (618 ms) | 95 MHz | +0.155 ns fresh clone (WHS +0.007 ns) | 5/5 PASS, −0.6% vs round 33 (621 ms). hw_sim 55/55 (STALL 0 and 1). Software unchanged. Not pushed (local experiment). |
-| 35 | 2026-12-12 | exp/ln-fuse (local only) | EWISE fused LayerNorm mode (flags[8]): one launch computes x = ADD(a, b) (written, and kept on chip), m by a binary search over MEAN's step table, and the SQD row sums through the same lanes with a second requant set; each row writes {m, SQD row sum}. LayerNorm's x row sums, CPU MEAN tail and SQD pass are gone. | 57,355,621 (603 ms) | 95 MHz | +0.245 ns fresh clone (WHS +0.017 ns) | 5/5 PASS, −2.3% vs round 34 (618 ms), −8.2% vs main. hw_sim 64/64 (STALL 0 and 1), host sim identical on 100 inputs (fused, and with `-DNPU_DISABLE_LN_FUSE`). Not pushed (local experiment). |
-| 36 | 2026-12-12 | exp/ln-fuse2 (local only) | Fused LayerNorm mode: the SQD row r − 1 is issued quad by quad interleaved with ADD row r (two element counters, two row accumulators, alternating priority), so the writes of x are spread instead of bursting. | 56,646,415 (596 ms) | 95 MHz | +0.093 ns fresh clone (WHS +0.010 ns) | 5/5 PASS, −1.2% vs round 35 (603 ms), −9.3% vs main. hw_sim 64/64 (STALL 0 and 1). Software unchanged. Small slack (worst paths: D-cache `idx_cpu_w1` → `dcache_data_vld_o`, NPU read data fanout; not changed logic). Not pushed (local experiment). |
-| 37 | 2026-12-12 | exp/brow-reuse (local only) | EWISE B row table: a row whose table entry equals the previous row's is not loaded again; it reads the buffer slot of that load (a 4-entry FIFO gives each row its load). Helps LayerNorm `x · rg` (rows of one r are often adjacent) and GATHER. | 56,166,338 (591 ms) | 95 MHz | +0.064 ns fresh clone (WHS +0.006 ns) | 5/5 PASS, −0.8% vs round 36 (596 ms), −10.0% vs main. hw_sim 69/69 (STALL 0 and 1). Software unchanged. Small slack (worst: CPU EX_MEM → EX compare, GEMM xv fanout; not changed logic). Not pushed (local experiment). |
-| 38 | 2026-12-12 | exp/ln-chain (local only) | EWISE chain mode (flags[9]): LayerNorm `xs = x · rg` and `y = xs + t` in one launch; xs stays in the on-chip x buffer, the t rows come through the row table (2R entries: rg rows, then t rows) on tag T into a 4-slot C buffer, and the ADD uses LA2/LB2 and the second requant set. | 54,188,560 (570 ms) | 95 MHz | **−0.008 ns** fresh clone (WHS +0.009 ns) | 5/5 PASS, −3.5% vs round 37 (591 ms), −13.2% vs main. hw_sim 79/79 (STALL 0 and 1); host sim identical on 100 inputs. **Fails timing** by 8 ps on one CPU D-cache path (`idx_alt` → `dcache_data_vld_o`, logic not changed; LUT 52,389 = 82.6%). Not usable as a submission yet. Not pushed. |
-| 38b | 2026-12-12 | exp/ln-chain-t (local only) | Round 38 plus timing fixes. D-cache (`dcache_pro.v`): `data_vld` and the `ns == IDLE` term for `idx_cpu_w0/w1` are rewritten with the tag compare results entering last (same functions, checked by enumeration). EWISE: one adder for the Y segment address. | 54,184,551 (570 ms) | 95 MHz | +0.240 ns fresh clone (WHS +0.004 ns) | 5/5 PASS, −3.6% vs round 37 (591 ms), −13.2% vs main (657 ms). hw_sim 79/79 (STALL 0 and 1), STRESS_MATCH, RERUN_OK (4 runs 5/5). Not pushed. |
+| 31 | 2026-12-12 | exp/sw-overhead → main | Software overhead: model rewrite pass 7 folds the attention mask's `MUL(·, −10000)` (int8 output 127 for all 256 inputs) into a constant and removes the mask chain (CAST, SUB, QUANTIZE, RESHAPE, MUL); `AAML_UNIFORM_ATTN` computes its softmax row in Prepare when the mask is constant; GATHER in one EWISE launch (B row table); LayerNorm's seven EWISE launches set up in Prepare (`npu_binary_plan()` / `npu_binary_setup()`), shift instead of multiply in the dedup. 79 → 74 ops. | 60,348,210 (635 ms) | 95 MHz | +0.267 ns (same bitstream, no RTL change) | 5/5 PASS, −3.3% (main 657 ms). Host sim identical on 100 random inputs. |
+| 32 | 2026-12-12 | exp/sw-overhead → main | Model rewrite pass 8 removes the identity STRIDED_SLICE in front of the pooler FC (74 → 73 ops); `AAML_ATTN_PRE` builds its table in Prepare when the mask is constant (it was built in the first sample's Invoke); LayerNorm looks up r straight from the SQD row sum (MEAN tail composed with RSQRT in Prepare) inside the dedup loop. | 60,087,169 (632 ms) | 95 MHz | +0.267 ns (same bitstream, no RTL change) | 5/5 PASS, −0.4% vs round 31 (635 ms), −3.8% vs main (657 ms). Host sim identical on 100 random inputs. |
+| 33 | 2026-12-12 | exp/rowop-remap → main | ROWOP input remap (flag 5): a registered stage after the read data maps every row byte through a 256-byte table G (after E and S in the LUT read) before the row max and the buffer. `AAML_ATTN_PRE` version 2 (model rewrite pass 9) folds the SOFTMAX after it: one ROWOP softmax with the chain table as G, so the chain output is never stored. 73 → 71 ops. | 59,079,876 (621 ms) | 95 MHz | +0.153 ns fresh clone (WHS +0.008 ns) | 5/5 PASS, −1.7% vs round 32 (632 ms), −5.5% vs main (657 ms). hw_sim 49/49 (STALL 0 and 1), host sim identical on 100 random inputs, CPU fallback identical, RERUN_OK. |
+| 34 | 2026-12-12 | exp/ewise-once → main | EWISE: an input with row stride 0 (A, or B without the row table) is requested once and kept in buffer slot 0 instead of being read again for every row. | 58,719,485 (618 ms) | 95 MHz | +0.155 ns fresh clone (WHS +0.007 ns) | 5/5 PASS, −0.6% vs round 33 (621 ms). hw_sim 55/55 (STALL 0 and 1). Software unchanged. |
+| 35 | 2026-12-12 | exp/ln-fuse → main | EWISE fused LayerNorm mode (flags[8]): one launch computes x = ADD(a, b) (written, and kept on chip), m by a binary search over MEAN's step table, and the SQD row sums through the same lanes with a second requant set; each row writes {m, SQD row sum}. LayerNorm's x row sums, CPU MEAN tail and SQD pass are gone. | 57,355,621 (603 ms) | 95 MHz | +0.245 ns fresh clone (WHS +0.017 ns) | 5/5 PASS, −2.3% vs round 34 (618 ms), −8.2% vs main. hw_sim 64/64 (STALL 0 and 1), host sim identical on 100 inputs (fused, and with `-DNPU_DISABLE_LN_FUSE`). |
+| 36 | 2026-12-12 | exp/ln-fuse2 → main | Fused LayerNorm mode: the SQD row r − 1 is issued quad by quad interleaved with ADD row r (two element counters, two row accumulators, alternating priority), so the writes of x are spread instead of bursting. | 56,646,415 (596 ms) | 95 MHz | +0.093 ns fresh clone (WHS +0.010 ns) | 5/5 PASS, −1.2% vs round 35 (603 ms), −9.3% vs main. hw_sim 64/64 (STALL 0 and 1). Software unchanged. Small slack (worst paths: D-cache `idx_cpu_w1` → `dcache_data_vld_o`, NPU read data fanout; not changed logic). |
+| 37 | 2026-12-12 | exp/brow-reuse → main | EWISE B row table: a row whose table entry equals the previous row's is not loaded again; it reads the buffer slot of that load (a 4-entry FIFO gives each row its load). Helps LayerNorm `x · rg` (rows of one r are often adjacent) and GATHER. | 56,166,338 (591 ms) | 95 MHz | +0.064 ns fresh clone (WHS +0.006 ns) | 5/5 PASS, −0.8% vs round 36 (596 ms), −10.0% vs main. hw_sim 69/69 (STALL 0 and 1). Software unchanged. Small slack (worst: CPU EX_MEM → EX compare, GEMM xv fanout; not changed logic). |
+| 38 | 2026-12-12 | exp/ln-chain → main | EWISE chain mode (flags[9]): LayerNorm `xs = x · rg` and `y = xs + t` in one launch; xs stays in the on-chip x buffer, the t rows come through the row table (2R entries: rg rows, then t rows) on tag T into a 4-slot C buffer, and the ADD uses LA2/LB2 and the second requant set. | 54,188,560 (570 ms) | 95 MHz | **−0.008 ns** fresh clone (WHS +0.009 ns) | 5/5 PASS, −3.5% vs round 37 (591 ms), −13.2% vs main. hw_sim 79/79 (STALL 0 and 1); host sim identical on 100 inputs. **Fails timing** by 8 ps on one CPU D-cache path (`idx_alt` → `dcache_data_vld_o`, logic not changed; LUT 52,389 = 82.6%). Fixed in round 38b. |
+| 38b | 2026-12-12 | exp/ln-chain-t → main | Round 38 plus timing fixes. D-cache (`dcache_pro.v`): `data_vld` and the `ns == IDLE` term for `idx_cpu_w0/w1` are rewritten with the tag compare results entering last (same functions, checked by enumeration). EWISE: one adder for the Y segment address. | 54,184,551 (570 ms) | 95 MHz | +0.240 ns fresh clone (WHS +0.004 ns) | 5/5 PASS, −3.6% vs round 37 (591 ms), −13.2% vs main (657 ms). hw_sim 79/79 (STALL 0 and 1), STRESS_MATCH, RERUN_OK (4 runs 5/5). |
 
 ## Notes
 
@@ -693,7 +693,7 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
     tool's own count); the docs said 25 and 2, which were the numbers
     before uniform attention. TA_QA: the "last layer query row 0" item
     needs nothing more, because the last layer is a uniform layer.
-- Round 31 (software overhead, exp/sw-overhead, local only, not pushed).
+- Round 31 (software overhead, exp/sw-overhead, merged to main).
   - **Why this target.** Profile of main 2be6f85 (sample 1, OP_PROFILE):
     TOTAL 12.36 M; FC 7.80 M (NPU 7.67 M, compute- and weight-bound),
     LayerNorm 3.18 M (NPU 2.33 M, cache 0.16 M, CPU ≈ 0.69 M), HEAD_BMM
@@ -739,7 +739,7 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
     SOFTMAX 0.30 M, ATTN_PRE 0.19 M, UNIFORM_ATTN 0.17 M, GATHER 41 K
     (NPU 29 K), STRIDED_SLICE 20 K (2 calls), TANH 10 K, DEQUANTIZE 7 K.
     NPU busy 11.06 M; EWISE 238 calls, 0 fallbacks.
-- Round 32 (small software items, exp/sw-overhead, local only).
+- Round 32 (small software items, exp/sw-overhead, merged to main).
   - **Profile before (round 31, sample 1).** See round 31; LayerNorm steps
     (separate STEP_PROFILE run, 15 R = 125 calls, cycles per call): add with
     row sums 40.6 K (CPU 2.2 K), MEAN tail → m 4.4 K, SQD row sums 23.8 K
@@ -769,7 +769,7 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
     part is within noise).
   - Checked and dropped: on-chip B rows for `x·rg` / `xs + t` is round 24
     (block load not overlapped; writes at ≈ 2.6 B/cycle bound the passes).
-- Round 33 (ROWOP input remap, exp/rowop-remap, local only).
+- Round 33 (ROWOP input remap, exp/rowop-remap, merged to main).
   - **Why this target.** Round 31 profile (sample 1): `AAML_ATTN_PRE` 2
     calls 193 K (NPU 185 K): one EWISE table pass that reads the 1000×125
     scores and writes C, which SOFTMAX (2 calls, 299 K) then reads again.
@@ -807,7 +807,7 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
     11,790,284 / 11,863,598 / 11,949,650), **621 ms**: −0.20 M per sample,
     as estimated. `rerun_test.sh`: runs 0–3 each 5/5 PASS, 621 ms,
     `RERUN_OK`.
-- Round 34 (EWISE stride-0 input loaded once, exp/ewise-once, local only).
+- Round 34 (EWISE stride-0 input loaded once, exp/ewise-once, merged to main).
   - **Why.** Several EWISE passes broadcast one row to all rows through a
     row stride of 0: the residual ADD of the uniform-attention layers (the
     projected context is one row), `β − ms` (β for every pair row) and
@@ -821,7 +821,7 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
     51,209 (80.8%), BRAM 108.5, DSP 240 (`test-plan-before-code/bits/once95.bit`).
   - **Board.** 5/5 PASS, 58,719,485 cycles (11,705,151 / 11,643,319 /
     11,719,976 / 11,786,025 / 11,865,014), **618 ms**: −72 K per sample.
-- Round 35 (EWISE fused LayerNorm mode, exp/ln-fuse, local only).
+- Round 35 (EWISE fused LayerNorm mode, exp/ln-fuse, merged to main).
   - **Why this target.** Profile of round 33 (sample 1, 11.71 M):
     FULLY_CONNECTED 7.79 M (at its compute / weight-bandwidth limits),
     AAML_LAYER_NORM 2.94 M (NPU 2.32 M, CPU ≈ 0.48 M). Per LayerNorm with
@@ -863,7 +863,7 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
     the writer idles during the following SQD row (128 cycles): the fused op
     takes 46.8 K cycles in xsim against 33.0 K for ADD with row sums.
     Interleaving ADD and SQD quads would spread the writes.
-- Round 36 (fused LayerNorm, interleaved issue, exp/ln-fuse2, local only).
+- Round 36 (fused LayerNorm, interleaved issue, exp/ln-fuse2, merged to main).
   - **Why.** Round 35's xsim trace: an ADD row issued as a burst and waited
     on the writer (about 234 cycles for 512 bytes) while the writer idled
     during the SQD row.
@@ -883,7 +883,7 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
     margin is small.
   - **Board.** 5/5 PASS, 56,646,415 cycles (11,295,391 / 11,228,211 /
     11,312,343 / 11,371,316 / 11,439,154), **596 ms**: −0.14 M per sample.
-- Round 37 (EWISE B row reuse, exp/brow-reuse, local only).
+- Round 37 (EWISE B row reuse, exp/brow-reuse, merged to main).
   - **Why.** `x · rg` and `xs + t` read their B row through the row table
     for every output row (128 KB read per pass). Host-sim count over the 5
     samples (75 LayerNorms with R = 125): consecutive rows change their rg
@@ -905,7 +905,7 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
   - **Board.** 5/5 PASS, 56,166,338 cycles (11,190,964 / 11,118,047 /
     11,213,894 / 11,279,973 / 11,363,460), **591 ms**: −96 K per sample
     (less than the 0.2 M estimate: these passes are also bound by writes).
-- Round 38 (EWISE chain mode, exp/ln-chain, local only).
+- Round 38 (EWISE chain mode, exp/ln-chain, merged to main).
   - **Why.** Round-37 profile, LayerNorm R = 125 per call: xs 33.4 K, y
     37.2 K cycles. Both passes are bound by memory: xs writes 64 KB that y
     reads back. Estimate about 28 K per call, about 0.42 M per sample.
@@ -949,7 +949,7 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
     2. Shorten the D-cache `dcache_data_vld_o` path (CPU microarchitecture,
        allowed).
     3. Accept that it is 8 ps short and keep round 37.
-- Round 38b (timing fixes for round 38, exp/ln-chain-t, local only).
+- Round 38b (timing fixes for round 38, exp/ln-chain-t, merged to main).
   - **Rules.** The spec only requires "Your slacks must be non-negative".
     The TA answer of 12/03 (`docs/TA_QA.md`) allows CPU microarchitecture
     changes, including pipeline and cache. Neither change touches mcycle,

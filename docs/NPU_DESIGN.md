@@ -39,17 +39,20 @@ bit-exact with the golden outputs.
 | + EWISE row sums | 12.9 M | LayerNorm's squared differences summed on the fly, never written (section 2) |
 | + D-cache cleared at reset; 95 MHz | 12.9 M | repeated `make run` safe; 5% longer period for timing margin |
 | + residual ADD folded into LayerNorm (model rewrite pass 6) | 12.5 M | the ADD writes x and its row sums in one EWISE pass; no separate x row-sum pass (section 3) |
+| + software overhead, softmax folded into ATTN_PRE (ROWOP input remap), stride-0 EWISE rows loaded once | 11.7 M | rounds 31–34 |
+| + fused LayerNorm first steps (EWISE `LN_FUSE`), B row reuse | 11.2 M | ADD, m and the SQD row sums in one launch; a repeated B row is not reloaded (rounds 35–37) |
+| + chained LayerNorm last steps (EWISE `CHAIN`), D-cache timing rewrite | 10.8 M | `x·rg` and `xs + t` in one launch, xs on chip (round 38) |
 
 Full board run of the submission (8,000,000-byte arena, unmodified
-`build_SoC.tcl`, **95 MHz**, WNS +0.267 ns, built from a fresh clone with
-`make prog`; the residual-ADD fold is software only and runs on the same
-bitstream). The hardware met 100 MHz with +0.031 ns (64.3 M cycles, 0.643 s
-before the fold); 95 MHz was chosen for timing margin.
+`build_SoC.tcl`, **95 MHz**, WNS +0.240 ns / WHS +0.004 ns, built from a
+fresh clone with `make prog`). An earlier version (round 27) met 100 MHz
+with +0.031 ns (64.3 M cycles, 0.643 s); 95 MHz was chosen for timing
+margin.
 
 | Samples | Result | Cycles |
 |---|---|---|
-| 0–4 | all PASS | 12.6 M, 12.3 M, 12.4 M, 12.5 M, 12.6 M |
-| Total | 5 / 5 PASS | **62.4 M** (0.657 s at 95 MHz) |
+| 0–4 | all PASS | 10.79 M, 10.72 M, 10.80 M, 10.88 M, 10.98 M |
+| Total | 5 / 5 PASS | **54.2 M** (0.570 s at 95 MHz) |
 
 Per-round history, including failed attempts, is in [`NOTES.md`](../NOTES.md).
 The rules for which files may change are in [`CLAUDE.md`](../CLAUDE.md).
@@ -132,7 +135,23 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
 * Supports a per-input row stride and column broadcast.
 * Optional B row table (`B_ROWS`, ≤ 256 rows): B's row r starts at the r-th
   address of a table read before the first row, so output rows can share B
-  rows (LayerNorm row sharing).
+  rows (LayerNorm row sharing). When a row's entry equals the previous
+  row's, that B row is not requested again: a 4-entry FIFO gives each row
+  the buffer slot of the load it uses.
+* A stride-0 input (one row for all output rows) is loaded once.
+* Fused LayerNorm first steps (`LN_FUSE`, flag 8): x = ADD(a, b) is
+  written and kept in an on-chip x buffer (two rows); m is found from x's
+  row sum by a binary search over 255 thresholds T (the MEAN tail's exact
+  steps, loaded with the LUT: 5120 bytes = LA, LB, LA2, LB2, T); the row's
+  SQD pass `(LA2[x] + LB2[m])^2` reads x from the buffer and uses a second
+  requant set (registers 18–22), and only `{m, Σ SQD}` is written per row.
+  The SQD row r − 1 is interleaved quad by quad with the ADD row r.
+* Chain (`CHAIN`, flag 9, needs `B_ROWS`): per row, xs = the op of `mode`
+  with the first requant set stays in the x buffer, then
+  `y = requant2(LA2[xs] + LB2[c])` is written, with c the row's C row. The
+  row table holds 2M addresses (B rows, then C rows); C rows are read on tag
+  T into a 4-slot buffer. LUT = 4096 bytes (LA, LB, LA2, LB2). LayerNorm
+  runs `x·rg` and `xs + t` this way.
 * Optional row sums (`ROW_SUMS`, address in `X_OFF`): the int32 sum of
   each output row's int8 values, one 4-byte write per row; with `NO_Y` the
   values themselves are not written. LayerNorm uses it for
@@ -166,15 +185,18 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
   input C is never written (model rewrite pass 9).
 
 ### Resources and timing (post-route, 95 MHz submission)
-* The NPU uses 22.4 K LUT, 21.3 K FF, 77 RAMB36, 25 RAMB18 and 236 DSPs
-  (GEMM 14.4 K LUT / 208 DSP, EWISE 3.5 K / 20, ROWOP 3.0 K / 8); with the
-  CPU's 4 that is all 240 DSPs of the device (108.5 of 135 BRAM tiles;
-  50.9 K of 63.4 K LUTs in the whole design). Packed GEMM added about 8 K
+* The NPU uses 23.8 K LUT, 21.8 K FF, 80 RAMB36, 25 RAMB18 and 236 DSPs
+  (GEMM 14.4 K LUT / 208 DSP, EWISE 4.4 K / 20, ROWOP 3.3 K / 8); with the
+  CPU's 4 that is all 240 DSPs of the device (111.5 of 135 BRAM tiles;
+  52.4 K of 63.4 K LUTs in the whole design). Packed GEMM added about 8 K
   LUTs (wrap counters, wider row capture and drain FIFO) and 8 RAMB36
   (16 W banks).
-* The submission runs at 95 MHz: WNS +0.267 ns with the course's unmodified
+* The submission runs at 95 MHz: WNS +0.240 ns with the course's unmodified
   `build_SoC.tcl` (which must not be changed), built from a fresh clone.
-  At 100 MHz the same design gave +0.031 ns (with the D-cache reset walk),
+  Before the D-cache rewrite below, the chain-mode NPU gave −0.008 ns
+  (tag RAM → compare → `dcache_data_vld_o`), and with only `data_vld`
+  rewritten −0.199 ns (the path moved to `ns == IDLE` → `idx_cpu_w0/w1`).
+  The round-30 design gave +0.267 ns. At 100 MHz an earlier design gave +0.031 ns (with the D-cache reset walk),
   +0.188 ns before it and +0.115 ns before the EWISE row sums (placement
   noise). Packed GEMM alone
   gave +0.182 ns in the development tree but −0.428 ns from a fresh clone
@@ -239,6 +261,10 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
   - Besides golden, a temporary CPU stress test (random M-extension ops with
     edge operands; mixed-width stores and loads with evictions) matched the
     host on every checksum.
+  - Added with the EWISE chain mode (round 38, from −0.008 ns): the D-cache's
+    `data_vld` and the `ns == IDLE` term for `idx_cpu_w0/w1` are written with
+    the tag compare results entering last (same functions, checked by
+    enumerating every state and input combination).
 * Fixes that made 100 MHz fit (from −0.753 ns over builds a–i; README lists
   them per file). The wall was branch compare → mispredict → frontend
   (PC, instruction queues, I-cache FSM), ID's and EX's ~400 clear/enable
@@ -550,7 +576,7 @@ now mostly bound by reading W and X at about 3.9 B/cycle). See NOTES.md.
 
 * **Clock:** allowed in 5 MHz steps via `PLATFORM_CLOCK_HZ` in
   `Platform/sw/app/platform_config.h`. Slack must stay ≥ 0. The submission
-  runs at 95 MHz (+0.267 ns from a fresh clone); 100 MHz also met timing
-  (+0.031 ns) but with little margin, and builds vary by about ±0.3 ns
+  runs at 95 MHz (+0.240 ns from a fresh clone); an earlier version met
+  100 MHz (+0.031 ns) but with little margin, and builds vary by about ±0.3 ns
   (section 2). Any negative slack zeroes the basic score, so check a fresh
   clone (`tools/hw_build_only.sh`) before raising the clock.
