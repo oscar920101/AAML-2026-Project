@@ -665,8 +665,7 @@ static int32_t get_reciprocal(int32_t x, int x_integer_digits, int* num_bits_ove
       .raw();
 }
 
-static int gen_rowop(FILE* fc, FILE* fe, std::uniform_int_distribution<int>& b8) {
-  std::vector<RCase> cs = {
+static const std::vector<RCase> kRowopCases = {
       {false, 1000, 125, 0, 0, 0, 0, 20, false},  // BERT attention softmax
       {false,    7,  13, 4, 6, 3, 1, 23, false},  // odd sizes / alignment
       {false,    3,   1, 0, 0, 0, 2, 18, false},  // single column
@@ -681,7 +680,26 @@ static int gen_rowop(FILE* fc, FILE* fe, std::uniform_int_distribution<int>& b8)
       {false,    3,   1, 0, 0, 0, 2, 18, false, 1},  // single column
       {false,    4, 511, 0, 0, 1, 0, 22, true, 2},   // largest row
       {true,     9, 300, 7, 4, 1, 0, 0, false, 1},   // rowsum through G
-  };
+};
+
+// round 48 (front / back FSMs overlap two rows): generated after all older
+// cases, so their data and cycles stay the same
+static const std::vector<RCase> kRowopOverlapCases = {
+    {false,    1, 125, 0, 0, 0, 0, 20, false},      // one row: one hand-over
+    {false,    2, 125, 0, 0, 0, 0, 20, false},
+    {false,    3, 125, 0, 0, 0, 0, 20, false},      // slots not all used
+    {false, 4095,   1, 0, 0, 0, 0, 18, false},      // most rows (rows_done + 4), N = 1
+    {false,   50,   2, 1, 2, 1, 3, 20, false},      // one OUT pair: RECIP-bound
+    {false,   20, 511, 0, 0, 0, 0, 22, true},       // longest rows
+    {false,    5,   4, 0, 0, 0, 0, 20, false},      // one word per row
+    {true,  4095,   2, 0, 0, 0, 0,  0, false},      // ROWSUM, most rows
+    {false,  300, 125, 0, 0, 0, 0, 20, false, 2},   // remap, many rows
+    {true,    37,   5, 3, 4, 2, 1,  0, false, 1},   // ROWSUM through G, odd
+    {false, 1000, 125, 5, 7, 3, 2, 20, false},      // BERT-like, padded strides
+};
+
+static int gen_rowop(FILE* fc, FILE* fe, std::uniform_int_distribution<int>& b8,
+                     const std::vector<RCase>& cs) {
   using FixedPointScaledDiff = gemmlowp::FixedPoint<int32_t, 5>;
   for (size_t ci = 0; ci < cs.size(); ++ci) {
     const RCase& c = cs[ci];
@@ -1003,10 +1021,11 @@ int main() {
   nc += gen_ewise(fc, fe, b8);
   nc += gen_lnf(fc, fe, b8);
   nc += gen_chain(fc, fe, b8);
-  nc += gen_rowop(fc, fe, b8);
+  nc += gen_rowop(fc, fe, b8, kRowopCases);
   nc += gen_xbank(fc, fe, b8);
   nc += gen_xregb(fc, fe, b8, 200);
   nc += gen_lnd(fc, fe, b8);
+  nc += gen_rowop(fc, fe, b8, kRowopOverlapCases);
   fclose(fc);
   fclose(fe);
   FILE* fm = fopen("mem.hex", "w");

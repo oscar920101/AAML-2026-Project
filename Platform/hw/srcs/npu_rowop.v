@@ -20,8 +20,13 @@
 //   So SOFTMAX(G[X]) is computed in one pass (G: a fused elementwise chain).
 //
 // Per row: load (overlapped with the previous rows), SUM 4 elements/cycle,
-// RECIP ~45 cycles, OUT 2 elements/cycle. The reader tag 7 is used for all
-// of this engine's data (the LUT comes first, then the rows, in order).
+// RECIP ~45 cycles, OUT 2 elements/cycle. Two control FSMs: the front one
+// (WAIT, SUM, DRAIN, HAND) sums row r + 1 while the back one (RECIP, OUT, or
+// the ROWSUM write) finishes row r, so a row costs about RECIP + OUT instead
+// of SUM + RECIP + OUT. The row buffer has 4 slots (row r in slot r % 4) and
+// two copies with the same writes, one read by SUM and one by OUT. The reader
+// tag 7 is used for all of this engine's data (the LUT comes first, then the
+// rows, in order).
 // =============================================================================
 module npu_rowop (
     input             clk,
@@ -103,7 +108,7 @@ module npu_rowop (
                     RQ_ROWS: if (!rq_valid || rq_fire) begin
                         if (rq_row == M) begin
                             rqs <= RQ_DONE;
-                        end else if (rq_row < rows_done + 12'd2) begin
+                        end else if ({1'b0, rq_row} < {1'b0, rows_done} + 13'd4) begin
                             rq_valid <= 1'b1;
                             rq_addr  <= rq_px;
                             rq_len   <= {8'd0, N};
@@ -119,14 +124,14 @@ module npu_rowop (
     end
 
     // ------------------------------------------------------------------
-    // loader: LUT words, then row words into a 2-slot buffer; row max
+    // loader: LUT words, then row words into a 4-slot buffer; row max
     // ------------------------------------------------------------------
     reg [ 9:0] ll_i;             // LUT word: E 0..255, S 256..511, G 512..575
     reg        lut_ready;
     reg [ 9:0] ld_i;
     reg [11:0] ld_row;
     reg signed [7:0] lmax;
-    reg signed [7:0] rmax [0:1];
+    reg signed [7:0] rmax [0:3];
 
     // E: 2 copies (OUT lanes), S: 4 copies (SUM lanes)
     (* ram_style = "distributed" *) reg [31:0] lut_e0 [0:255];
@@ -159,15 +164,18 @@ module npu_rowop (
     end
 
     reg        buf_we;
-    reg [ 9:0] buf_wa;
+    reg [ 8:0] buf_wa;
     reg [31:0] buf_wd;
-    wire [31:0] buf_rd;
-    reg  [ 9:0] buf_ra;
-    // 2 slots x 128 words (N <= 512): slot bit and word bits [6:0] (the higher
-    // word bits are 0)
-    npu_sdp_ram #(.DEPTH(256), .AW(8)) u_buf (
-        .clk(clk), .we({4{buf_we}}), .waddr({buf_wa[9], buf_wa[6:0]}), .wdata(buf_wd),
-        .raddr({buf_ra[9], buf_ra[6:0]}), .rdata(buf_rd));
+    wire [31:0] buf_rd_s, buf_rd_o;   // read by SUM (front) / by OUT (back)
+    wire [ 8:0] buf_ra_s, buf_ra_o;
+    // 4 slots x 128 words (N <= 512): slot bits and word bits [6:0]. Two
+    // copies with the same writes, so SUM and OUT read at the same time.
+    npu_sdp_ram #(.DEPTH(512), .AW(9)) u_buf (
+        .clk(clk), .we({4{buf_we}}), .waddr(buf_wa), .wdata(buf_wd),
+        .raddr(buf_ra_s), .rdata(buf_rd_s));
+    npu_sdp_ram #(.DEPTH(512), .AW(9)) u_bufo (
+        .clk(clk), .we({4{buf_we}}), .waddr(buf_wa), .wdata(buf_wd),
+        .raddr(buf_ra_o), .rdata(buf_rd_o));
 
     // Row max, two pipeline stages (timing):
     //   stage 1: max of the valid bytes of an incoming row word -> lw_max
@@ -217,20 +225,20 @@ module npu_rowop (
     reg               lw_v;       // stage 1 holds a row word
     reg               lw_first;   // ...that is the row's first word
     reg               lw_last;    // ...that is the row's last word
-    reg               lw_slot;    // ...of buffer slot ld_row[0]
+    reg        [1:0] lw_slot;    // ...of buffer slot ld_row[1:0]
     reg  signed [7:0] lw_max;     // max of its valid bytes
     wire signed [7:0] lcur = (lw_first || lw_max > lmax) ? lw_max : lmax;
     wire              ld_word = rv_v && !start;
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            lw_v <= 1'b0; lw_first <= 1'b0; lw_last <= 1'b0; lw_slot <= 1'b0; lw_max <= 0;
-            lmax <= 0; rmax[0] <= 0; rmax[1] <= 0;
+            lw_v <= 1'b0; lw_first <= 1'b0; lw_last <= 1'b0; lw_slot <= 2'd0; lw_max <= 0;
+            lmax <= 0; rmax[0] <= 0; rmax[1] <= 0; rmax[2] <= 0; rmax[3] <= 0;
         end else begin
             lw_v     <= ld_word;
             lw_first <= (ld_i == 10'd0);
             lw_last  <= ld_last;
-            lw_slot  <= ld_row[0];
+            lw_slot  <= ld_row[1:0];
             lw_max   <= lmw;
             if (lw_v) begin
                 if (lw_last) rmax[lw_slot] <= lcur;
@@ -255,7 +263,7 @@ module npu_rowop (
                 end
                 if (ld_word) begin
                     buf_we <= 1'b1;
-                    buf_wa <= {ld_row[0], ld_i[8:0]};
+                    buf_wa <= {ld_row[1:0], ld_i[6:0]};
                     buf_wd <= rv_d;
                     if (ld_last) begin
                         ld_i <= 0;
@@ -277,25 +285,36 @@ module npu_rowop (
     end
 
     // ------------------------------------------------------------------
-    // compute control
+    // compute control: front FSM (fst) sums a row, back FSM (bst) finishes
+    // the previous one. Invariants: the front is at most one row ahead of the
+    // back (it waits in F_HAND until the back takes its sum), and the two
+    // rows are in different buffer slots (f_row[1:0] != cs_row[1:0]).
     // ------------------------------------------------------------------
-    localparam C_IDLE = 3'd0, C_WAIT = 3'd1, C_SUM = 3'd2, C_SDRAIN = 3'd3,
-               C_RSW = 3'd4, C_RECIP = 3'd5, C_OUT = 3'd6;
-    reg [ 2:0] cst;
+    localparam F_IDLE = 3'd0, F_WAIT = 3'd1, F_SUM = 3'd2, F_DRAIN = 3'd3, F_HAND = 3'd4;
+    localparam B_IDLE = 3'd0, B_RSW = 3'd4, B_RECIP = 3'd5, B_OUT = 3'd6;
+    reg [ 2:0] fst;           // front state
+    reg [11:0] f_row;         // front row
+    reg [ 2:0] bst;           // back state
     reg        cs_fin;
-    reg [11:0] cs_row;
+    reg [11:0] cs_row;        // back row
     reg [31:0] cs_rowaddr;
     reg [ 9:0] cs_w;          // SUM word index
     reg [10:0] cs_p;          // OUT pair index
-    reg signed [7:0] mx_r;
-    reg [31:0] acc;           // row sum
+    reg signed [7:0] mx_s;    // row max of the front row (SUM)
+    reg signed [7:0] mx_b;    // row max of the back row (OUT)
+    reg [31:0] acc;           // row sum (front)
+    reg [31:0] b_acc;         // row sum handed to the back (RECIP, ROWSUM)
     reg [ 3:0] seg_inflight;
 
     // SUM pipeline valid flags
     reg        su1_v, su2_v, su3_v, su4_v;
     // OUT pipeline valid flags (o1..o9)
     reg [ 9:1] ov;
-    wire out_pipe_busy = |ov;
+    wire out_pipe_busy  = |ov;
+    // RECIP takes lane 0's operand registers (o3), so it starts only when no
+    // OUT entry is in o1..o3; entries further on do not use them, and sh /
+    // scale change only at the end of RECIP
+    wire out_front_busy = ov[1] | ov[2] | ov[3];
 
     // recip state
     reg [ 1:0] r_step;        // 0: x0, 1: t, 2: v
@@ -306,16 +325,22 @@ module npu_rowop (
     reg [31:0] r_hs, r_x, r_u;
     reg [31:0] scale;
     reg [ 5:0] sh;
+    reg [ 5:0] sh_n;          // sh of the row in RECIP, applied with scale
     reg [31:0] r_a, r_b;      // operands for the shared multiplier
 
-    wire row_ready   = (ld_row_d > cs_row) && lut_ready_d;
-    wire sum_issue   = (cst == C_SUM);
+    wire row_ready   = (ld_row_d > f_row) && lut_ready_d;
+    wire sum_issue   = (fst == F_SUM);
     wire sum_last    = (cs_w == NWm1);
+    wire su_busy     = su1_v || su2_v || su3_v || su4_v;
+    wire hand        = (fst == F_HAND) && (bst == B_IDLE) && !out_front_busy;
     wire o_seg_start = (cs_p[1:0] == 2'd0);
-    wire out_issue   = (cst == C_OUT) &&
+    wire out_issue   = (bst == B_OUT) &&
                        (!o_seg_start || ({1'b0, seg_inflight} < {1'b0, seg_space}));
     wire out_last    = (cs_p == NP - 11'd1);
-    wire rs_push     = (cst == C_RSW) && ({1'b0, seg_inflight} < {1'b0, seg_space});
+    wire rs_push     = (bst == B_RSW) && ({1'b0, seg_inflight} < {1'b0, seg_space});
+
+    assign buf_ra_s = {f_row[1:0], cs_w[6:0]};
+    assign buf_ra_o = {cs_row[1:0], cs_p[7:1]};
 
     // shared multiplier result (registered SRDHM), see below
     reg  [31:0] q0;
@@ -338,52 +363,75 @@ module npu_rowop (
         end
     endfunction
 
+    // front FSM
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            fst <= F_IDLE; f_row <= 0; cs_w <= 0; mx_s <= 0;
+        end else if (start) begin
+            fst <= (cfg_m[11:0] == 12'd0) ? F_IDLE : F_WAIT;
+            f_row <= 0;
+        end else begin
+            case (fst)
+                F_WAIT: if (row_ready) begin
+                    mx_s <= rmax[f_row[1:0]];
+                    cs_w <= 0;
+                    fst  <= F_SUM;
+                end
+                F_SUM: begin
+                    cs_w <= cs_w + 10'd1;
+                    if (sum_last) fst <= F_DRAIN;
+                end
+                F_DRAIN: if (!su_busy) fst <= F_HAND;
+                F_HAND: if (hand) begin
+                    if (f_row == M - 12'd1) fst <= F_IDLE;
+                    else begin f_row <= f_row + 12'd1; fst <= F_WAIT; end
+                end
+                default: ;
+            endcase
+        end
+    end
+
+    // back FSM
     reg [4:0] r_clz;
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            cst <= C_IDLE; cs_fin <= 1'b0; cs_row <= 0; cs_rowaddr <= 0; cs_w <= 0; cs_p <= 0;
-            mx_r <= 0; rows_done <= 0;
+            bst <= B_IDLE; cs_fin <= 1'b0; cs_row <= 0; cs_rowaddr <= 0; cs_p <= 0;
+            mx_b <= 0; b_acc <= 0; rows_done <= 0;
             r_step <= 0; r_it <= 0; r_wait <= 0; r_issue <= 1'b0; r_started <= 1'b0;
-            r_hs <= 0; r_x <= 0; r_u <= 0; scale <= 0; sh <= 0; r_a <= 0; r_b <= 0; r_clz <= 0;
+            r_hs <= 0; r_x <= 0; r_u <= 0; scale <= 0; sh <= 0; sh_n <= 0;
+            r_a <= 0; r_b <= 0; r_clz <= 0;
         end else begin
             r_issue <= 1'b0;
             if (start) begin
-                cst <= (cfg_m[11:0] == 12'd0) ? C_IDLE : C_WAIT;
+                bst <= B_IDLE;
                 cs_fin <= (cfg_m[11:0] == 12'd0);
                 cs_row <= 0; rows_done <= 0; cs_rowaddr <= cfg_y_addr;
             end else begin
-                case (cst)
-                    C_WAIT: if (row_ready) begin
-                        mx_r <= rmax[cs_row[0]];
-                        cs_w <= 0;
-                        cst  <= C_SUM;
-                    end
-                    C_SUM: begin
-                        cs_w <= cs_w + 10'd1;
-                        if (sum_last) cst <= C_SDRAIN;
-                    end
-                    C_SDRAIN: if (!su1_v && !su2_v && !su3_v && !su4_v) begin
-                        if (rowsum) cst <= C_RSW;
-                        else if (!out_pipe_busy) begin
-                            cst <= C_RECIP;
+                case (bst)
+                    B_IDLE: if (hand) begin
+                        b_acc <= acc;
+                        mx_b  <= mx_s;
+                        if (rowsum) bst <= B_RSW;
+                        else begin
+                            bst <= B_RECIP;
                             r_started <= 1'b0;
                             r_clz <= clz32(acc);
                         end
                     end
-                    C_RSW: if (rs_push) begin
+                    B_RSW: if (rs_push) begin
                         rows_done  <= rows_done + 12'd1;
                         cs_row     <= cs_row + 12'd1;
                         cs_rowaddr <= cs_rowaddr + cfg_y_stride;
-                        if (cs_row == M - 12'd1) begin cs_fin <= 1'b1; cst <= C_IDLE; end
-                        else cst <= C_WAIT;
+                        if (cs_row == M - 12'd1) cs_fin <= 1'b1;
+                        bst <= B_IDLE;
                     end
-                    C_RECIP: begin
+                    B_RECIP: begin
                         if (!r_started) begin
                             // half_denominator = (sum << clz) >> 1 ; issue SRDHM(hs, -32/17)
                             r_started <= 1'b1;
-                            r_hs   <= (acc << r_clz) >> 1;
-                            sh     <= 6'd35 - {1'b0, r_clz};
-                            r_a    <= (acc << r_clz) >> 1;
+                            r_hs   <= (b_acc << r_clz) >> 1;
+                            sh_n   <= 6'd35 - {1'b0, r_clz};
+                            r_a    <= (b_acc << r_clz) >> 1;
                             r_b    <= 32'hC3C3C3C4;      // -1010580540
                             r_issue <= 1'b1;
                             r_step <= 2'd0; r_it <= 0; r_wait <= 3'd5;
@@ -405,8 +453,9 @@ module npu_rowop (
                                     r_x <= r_x + sat_shl(q0, 2'd2);
                                     if (r_it == 2'd2) begin
                                         scale <= sat_shl(r_x + sat_shl(q0, 2'd2), 2'd1);
+                                        sh    <= sh_n;
                                         cs_p  <= 0;
-                                        cst   <= C_OUT;
+                                        bst   <= B_OUT;
                                     end else begin
                                         r_it <= r_it + 2'd1;
                                         r_a <= r_hs; r_b <= r_x + sat_shl(q0, 2'd2);
@@ -416,25 +465,20 @@ module npu_rowop (
                             endcase
                         end
                     end
-                    C_OUT: if (out_issue) begin
+                    B_OUT: if (out_issue) begin
                         cs_p <= cs_p + 11'd1;
                         if (out_last) begin
                             rows_done  <= rows_done + 12'd1;
                             cs_row     <= cs_row + 12'd1;
                             cs_rowaddr <= cs_rowaddr + cfg_y_stride;
-                            if (cs_row == M - 12'd1) begin cs_fin <= 1'b1; cst <= C_IDLE; end
-                            else cst <= C_WAIT;
+                            if (cs_row == M - 12'd1) cs_fin <= 1'b1;
+                            bst <= B_IDLE;
                         end
                     end
                     default: ;
                 endcase
             end
         end
-    end
-
-    always @(*) begin
-        if (cst == C_OUT) buf_ra = {cs_row[0], cs_p[9:1]};
-        else              buf_ra = {cs_row[0], cs_w[8:0]};
     end
 
     // ------------------------------------------------------------------
@@ -450,10 +494,10 @@ module npu_rowop (
         su1_m <= sum_last ? tmask : 4'hF;
 
         su2_v  <= su1_v; su2_m <= su1_m;
-        su2_i0 <= rowsum ? byte_of(buf_rd, 2'd0) : mx_r - byte_of(buf_rd, 2'd0);
-        su2_i1 <= rowsum ? byte_of(buf_rd, 2'd1) : mx_r - byte_of(buf_rd, 2'd1);
-        su2_i2 <= rowsum ? byte_of(buf_rd, 2'd2) : mx_r - byte_of(buf_rd, 2'd2);
-        su2_i3 <= rowsum ? byte_of(buf_rd, 2'd3) : mx_r - byte_of(buf_rd, 2'd3);
+        su2_i0 <= rowsum ? byte_of(buf_rd_s, 2'd0) : mx_s - byte_of(buf_rd_s, 2'd0);
+        su2_i1 <= rowsum ? byte_of(buf_rd_s, 2'd1) : mx_s - byte_of(buf_rd_s, 2'd1);
+        su2_i2 <= rowsum ? byte_of(buf_rd_s, 2'd2) : mx_s - byte_of(buf_rd_s, 2'd2);
+        su2_i3 <= rowsum ? byte_of(buf_rd_s, 2'd3) : mx_s - byte_of(buf_rd_s, 2'd3);
 
         su3_v  <= su2_v;
         su3_s0 <= su2_m[0] ? lut_s0[su2_i0] : 32'd0;
@@ -465,7 +509,7 @@ module npu_rowop (
         su4_a <= su3_s0 + su3_s1;
         su4_b <= su3_s2 + su3_s3;
 
-        if (cst == C_WAIT) acc <= 32'd0;
+        if (fst == F_WAIT) acc <= 32'd0;
         else if (su4_v)    acc <= acc + su4_a + su4_b;
     end
 
@@ -501,11 +545,11 @@ module npu_rowop (
 
         ov[2]   <= ov[1];
         otag[2] <= {o1_v2, o1_end, o1_pos};
-        o2_d0   <= mx_r - byte_of(buf_rd, {o1_half, 1'b0});
-        o2_d1   <= mx_r - byte_of(buf_rd, {o1_half, 1'b1});
+        o2_d0   <= mx_b - byte_of(buf_rd_o, {o1_half, 1'b0});
+        o2_d1   <= mx_b - byte_of(buf_rd_o, {o1_half, 1'b1});
 
         // o3: multiplier operands (RECIP borrows lane 0)
-        if (cst == C_RECIP) begin
+        if (bst == B_RECIP) begin
             m0_a <= r_a; m0_b <= r_b;
             m0_ovf <= (r_a == 32'h80000000) && (r_b == 32'h80000000);
         end else begin
@@ -565,7 +609,7 @@ module npu_rowop (
                 seg_valid  <= 1'b1;
                 seg_addr   <= cs_rowaddr;
                 seg_nbytes <= 4'd4;
-                seg_data   <= {32'd0, acc};
+                seg_data   <= {32'd0, b_acc};
             end else if (ov[9]) begin
                 col <= col_next;
                 if (q_end) begin
