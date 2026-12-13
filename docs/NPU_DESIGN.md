@@ -176,6 +176,21 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
   SQD pass `(LA2[x] + LB2[m])^2` reads x from the buffer and uses a second
   requant set (registers 18–22), and only `{m, Σ SQD}` is written per row.
   The SQD row r − 1 is interleaved quad by quad with the ADD row r.
+* LayerNorm row dedup (`LN_DEDUP`, flag 13, with `LN_FUSE`, M ≤ 256): the
+  LUT grows to 6400 bytes (+ U, 256 int32 thresholds on the SQD row sum s,
+  and Vr, 256 bytes); per row, r = Vr[#{k : U[k] ≤ s}] (an 8-step search),
+  r gets an index in a direct 256-entry table and the key (m, r) a pair
+  index in a 512-slot linear-probing table (hash (key ^ key >> 7) & 511),
+  both in order of first appearance. A 4-entry FIFO of {m, s} sits between
+  the SQD rows and the dedup FSM (SQD row r waits for row r − 4's dedup).
+  After the last row the D block (address in K, 8-byte aligned) is written
+  in 8-byte segments, every byte: words [0, M) = A + ri·N (rg row of row i),
+  [M, 2M) = B + pi·N (t row), [2M, (3M + 2) & ~1) = A + ri(pair p)·N for
+  p < k2, else β; then ur and um (Mp = (M + 7) & ~7 bytes each, zero past
+  k1 / k2) and u32 k1, k2. A, B, β in registers 12, 23, 24 (`NPU_R_DD_B`,
+  `NPU_R_DD_BETA`). The LayerNorm tail (`TailFromTables`) launches `r·γ`,
+  the `m·rg` / `β − ms` chain and the last chain straight from these
+  tables; `-DNPU_DISABLE_LN_HWDEDUP` turns it off (round 47).
 * Chain (`CHAIN`, flag 9, needs `B_ROWS`): per row, xs = the op of `mode`
   with the first requant set stays in the x buffer, then
   `y = requant2(LA2[xs] + LB2[c])` is written, with c the row's C row. The

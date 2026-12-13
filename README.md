@@ -109,6 +109,14 @@ Please specify any additional comment you want the TAs to know when grading your
     its (`m`, `r`) pair. These are computed once per distinct value (BERT has
     4–22 distinct `r` and 11–81 pairs in 125 rows), and the two full-size
     steps read them through the NPU's B row table (EWISE flag `B_ROWS`).
+    The NPU finds the distinct values itself (EWISE flag `LN_DEDUP`, with
+    `LN_FUSE`): Prepare turns the r table into its step points (U, at most
+    255 thresholds on the SQD row sum, and the r of each step, Vr; checked
+    against the table for every reachable sum, otherwise the CPU does the
+    dedup as before), loaded with the LUT. During the fused first launch the
+    NPU numbers each row's r and (m, r) in order of first appearance and
+    writes the three row tables, the distinct values and their counts, which
+    the next launches use as they are.
     Residual ADD (pass 6): each LayerNorm's input x = ADD(a, b) is read by
     nothing else, so the op takes a and b and computes x itself with the
     ADD's stock parameters; the NPU writes the row sums of x while it writes
