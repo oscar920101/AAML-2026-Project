@@ -353,7 +353,6 @@ module npu_gemm (
     // control word presented to row 0 (registered)
     reg        c_valid, c_first, c_last;
     reg [11:0] c_xaddr;
-    reg [ 9:0] c_waddr;
     reg [ 1:0] c_sel;
 
     always @(posedge clk or negedge rst_n) begin
@@ -361,7 +360,7 @@ module npu_gemm (
             sq_run <= 1'b0; sq_fin <= 1'b0; sq_g <= 0; sq_p <= 0; sq_k <= 0;
             sq_xbase <= 0; sq_wbase <= 0; credits <= FD; g_cdone <= 0;
             c_valid <= 1'b0; c_first <= 1'b0; c_last <= 1'b0;
-            c_xaddr <= 0; c_waddr <= 0; c_sel <= 0;
+            c_xaddr <= 0; c_sel <= 0;
         end else begin
             credits <= credits - (tile_ok ? 7'd25 : 7'd0) + (pop_row ? 7'd1 : 7'd0);
             c_valid <= 1'b0; c_first <= 1'b0; c_last <= 1'b0;
@@ -373,7 +372,6 @@ module npu_gemm (
                 c_first <= (sq_k == 0);
                 c_last  <= (sq_k == K - 12'd1);
                 c_xaddr <= sq_xbase + {2'd0, sq_k[11:2]};
-                c_waddr <= sq_wbase + sq_k[11:2];
                 c_sel   <= sq_k[1:0];
                 if (sq_k == K - 12'd1) begin
                     sq_run <= 1'b0;
@@ -400,13 +398,28 @@ module npu_gemm (
     // ------------------------------------------------------------------
     // buffers
     // ------------------------------------------------------------------
+    // W read address, one copy per W bank (wa_cp[gc]).
+    // Timing (fanout): the banks sit all over the chip, and one register
+    // driving all 16 read addresses was the worst path (route only). keep
+    // stops synthesis from merging the equal registers again.
+    // The copies load sq_wbase + sq_k[11:2] every cycle, with no enable: in
+    // a cycle with c_valid = 1 it is the address of the word being issued
+    // (the same value and cycle as before the copies). In other cycles it
+    // differs, but then the W word read is never used: the rows use wreg
+    // only when v4 / f4 (c_valid delayed) is set.
+    (* keep = "true" *) reg [9:0] wa_cp [0:NB-1];
+    integer iw;
+    always @(posedge clk or negedge rst_n)
+        if (!rst_n) for (iw = 0; iw < NB; iw = iw + 1) wa_cp[iw] <= 10'd0;
+        else        for (iw = 0; iw < NB; iw = iw + 1) wa_cp[iw] <= sq_wbase + sq_k[11:2];
+
     wire [31:0] wb_rd [0:NB-1];
     genvar gc, gr;
     generate
         for (gc = 0; gc < NB; gc = gc + 1) begin : g_wb
             npu_sdp_ram #(.DEPTH(1024), .AW(10)) u_wb (
                 .clk(clk), .we(wb_we[gc]), .waddr(wb_wa), .wdata(wb_wd[gc]),
-                .raddr(c_waddr), .rdata(wb_rd[gc]));
+                .raddr(wa_cp[gc]), .rdata(wb_rd[gc]));
         end
     endgenerate
 
