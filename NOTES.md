@@ -53,6 +53,7 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
 | 40 | 2026-12-13 | exp/xv-fanout | Timing only: each GEMM row gets its own copy of `xo` and two copies of the X value `xv` (DSPs 0–3 and 4–7), with `keep` so synthesis does not merge them. Cycle behavior unchanged. | 52,970,317 (557 ms) | 95 MHz | +0.335 ns fresh clone (WHS +0.007 ns) | 5/5 PASS, same cycles as round 39 (+590, 0.001%). hw_sim 90/90 (STALL 0 and 1); RERUN_OK. Worst path back in the CPU. Merged into main 2026-12-13 (user's request; latency unchanged, more timing margin). |
 | 41 | 2026-12-13 | exp/ln-xbank | EWISE chain flag `X_BANK` (flags[11]): LayerNorm's last launch (`y = xs + t`) also writes y into the GEMM X banks in the GEMM's layout (y still goes to memory); the driver records y as the GEMM's X, so the FC after each LayerNorm (Q, V, FFN 1: 15 per inference) uses `X_KEEP`. | 51,837,369 (545 ms) | 95 MHz | +0.188 ns fresh clone (WHS +0.007 ns) | 5/5 PASS, −2.1% vs main (557 ms). hw_sim 106/106 (STALL 0 and 1); host sim 5/5, X_KEEP 10 → 25 per inference; `compare_models.sh 100` IDENTICAL (also with `-DNPU_DISABLE_LN_XBANK`); RERUN_OK (4 runs, 545 ms). Worst path in the GEMM drain, not the new path. Merged into main 2026-12-13 (user's request). |
 | 42 | 2026-12-13 | exp/gemm-timing | Timing only: GEMM drain's last-group test kept in a register (`d_lastg`, set at start from N and when a group ends) instead of the `dg == NG − 1` compare in front of `do_pop`; `xv` copied per DSP (keep); `xo` to the rows in two levels (5 copies, then one per row). | 51,838,035 (545 ms) | 95 MHz | +0.353 ns fresh clone (WHS +0.006 ns) | 5/5 PASS, cycles as round 41 (+666, 0.001%); hw_sim 106/106 (STALL 0 and 1), STALL 0 cycles identical to round 41 in all 106 cases; RERUN_OK (4 runs, 545 ms). Worst path now a GEMM row's control register → DSP CEP / OPMODE. Local experiment, not merged. |
+| 43 | 2026-12-13 | exp/bram-trim | BRAM only: EWISE row buffers a/b/x 1024 → 256 words and c 2048 → 512, ROWOP row buffer 1024 → 256, GEMM bias banks 2048 → 1024 each; limits EWISE / ROWOP cols ≤ 512, GEMM N ≤ 2048 (`npu.h`; larger shapes go to the CPU); `npu_copy_bytes` checks rows ≤ 4095. Built on round 42. | 51,846,665 (545 ms) | 95 MHz | +0.141 ns fresh clone (WHS +0.007 ns) | 5/5 PASS. BRAM 111.5 → 106 tiles. hw_sim 108/108 (STALL 0 and 1; round 42's RTL on the same tests gives the same cycles in all 108 cases); host sim 5/5, NPU launch counts unchanged; `compare_models.sh 100` IDENTICAL; RERUN_OK (4 runs, 545 ms). Cycles +8,630 vs round 42 come from the software (its build on round 42's bitstream: 51,848,113). WNS below the +0.25 ns target: worst path GEMM `c_waddr` → W bank 15 read address (route only, placement moved). Local experiment, not merged. |
 
 ## Notes
 
@@ -1145,6 +1146,43 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
     +0.47 ns). LUT 54,399 → 52,847 (GEMM 16.2 K → 14.7 K: synthesis moved
     again), FF +1,398, BRAM and DSP unchanged. Board (`bits/t1_95.bit`):
     5/5 PASS, 51,838,035 cycles, 545 ms; `rerun_test.sh` RERUN_OK.
+- Round 43 (BRAM only, exp/bram-trim, on top of round 42; frees BRAM for
+  the FFN fusion below).
+  - **Why.** Fresh clone `fc_t1` (`logs/timing_t1/util_hier.rpt`): 111.5
+    of 135 tiles. Four buffers were sized for limits the model never
+    reaches. A probe copy of the host model
+    (`t1/tools/host_sim_probe`, removed afterwards; `logs/probe_run.log`)
+    logged every launch over the 5 samples: EWISE (plain 90, LN fuse 85,
+    chain 170) at most 125 rows × 512 cols, ROWOP 1000 × 125, GEMM N and K
+    at most 2048. Unaligned rows do not need more words: the reader
+    delivers ceil(len / 4) aligned words.
+  - **Change.** EWISE `u_bufa` / `u_bufb` / `u_bufx` 1024 → 256 words,
+    `u_bufc` 2048 → 512 (slot bits and word bits [6:0] into each RAM; the
+    address registers keep their widths); ROWOP `u_buf` 1024 → 256; GEMM
+    `u_bb0/1` 2048 → 1024 (n / 2 ≤ 1023). `npu.h`: `NPU_EW_MAX_COLS` and
+    `NPU_RO_MAX_COLS` 512, `NPU_GEMM_MAX_N` 2048; every user already falls
+    back to the CPU above the limit. `npu_copy_bytes` used n / 2048 rows
+    without a rows check (needed n > 8 MB before, n > 2 MB with 512): it
+    now checks rows ≤ 4095 and uses memcpy otherwise. hw_sim: the 2048-col
+    cases are 512 now; new GEMM N = 2048 cases with bias, plain (case 21)
+    and packed (case 22). (A first version of case 21 used a transposed W,
+    which `npu_gemm_supported` rejects for N = 2048 (K would have to be ≤
+    16); it failed and was replaced.)
+  - **Checks.** hw_sim 108/108 with STALL 0 and 1, and round 42's RTL on
+    the same tests gives the same cycles in every case
+    (`logs/hwsim_r42rtl_newtests_s0.log` vs `hwsim_r43_s0.log`). Host sim
+    5/5 with 410 GEMMs, 125 X_KEEP, 170 chains, 85 C once, 75 X bank (as
+    round 42, so nothing went to the CPU); `compare_models.sh 100`
+    IDENTICAL. Fresh clone `fc_r43`: BRAM 106 tiles (74 RAMB36 + 64 RAMB18;
+    EWISE 4 + 4, ROWOP 0 + 1, bias 1 + 1), LUT 53,407, FF 52,942, DSP 240;
+    WNS +0.141 ns, WHS +0.007 ns. Worst path GEMM `c_waddr[8]` → W bank 15
+    ADDRB (no logic, 9.2 ns route; `c_waddr` drives the 16 W banks), then
+    CPU EX/MEM +0.230, GEMM control → `wreg` +0.301, jtag_axi +0.350,
+    control → DSP CEP +0.364. Board (`bits/r43_95.bit`): 5/5 PASS,
+    51,846,665 cycles, 545 ms; RERUN_OK. The +8,630 cycles vs round 42 are
+    the software build (the same build on round 42's bitstream: 51,848,113).
+  - **Next.** Copy `c_waddr` (for example one copy per 4 W banks) to take
+    the W bank address out of the worst paths; not done in this round.
 - Findings 2026-12-13 (not implemented): FFN 1 → FFN 2 on chip.
   - **Gain (estimate, from the GEMM trace of fd7f430,
     `logs/runs/final_gdbg_fd7f.log`).** No op sits between the two FFN FCs:
@@ -1158,7 +1196,8 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
     samples (545 → about 518 ms, −5%). Not measured; re-profile `main`
     first.
   - **Why BRAM blocks it.** Fresh clone `fc_xb`: 111.5 of 135 BRAM tiles
-    used, 23.5 free; the 25 X banks use 62.5 (2.5 each, 2560 words).
+    used, 23.5 free (round 43: 106 used, 29 free, enough for one RAMB36 per
+    row, option B' below); the 25 X banks use 62.5 (2.5 each, 2560 words).
     FFN 1's output (125×2048 = 256 KB) fits the X banks exactly. The
     problem is FFN 1's own input (125×512 = 64 KB, 640 words per bank): the
     GEMM runs group-outer, so every group reads all of X, and X must stay
@@ -1173,6 +1212,9 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
       with a byte select to one read per 4 cycles into a register.
     - B: one RAMB18 per row plus 128 words of LUTRAM: 12.5 tiles and about
       1.6 K LUT (LUT 85.8% → about 88–89%).
+    - B' (after round 43): one RAMB36 per row, 25 tiles of the 29 free
+      (BRAM about 97%); no change to how rows read X, so less timing risk
+      than A.
     - C: take BRAM from the CPU caches. Slows the CPU and touches CPU
       timing; not recommended.
   - **Other changes.** GEMM drain also writes FFN 1's int8 output into the

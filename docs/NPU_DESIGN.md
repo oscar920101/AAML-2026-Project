@@ -46,7 +46,7 @@ bit-exact with the golden outputs.
 | + LayerNorm output also written into the GEMM X banks (EWISE `X_BANK`) | 10.4 M | the FC after each LayerNorm (Q, V, FFN 1) skips reading X (round 41) |
 
 Full board run of the submission (8,000,000-byte arena, unmodified
-`build_SoC.tcl`, **95 MHz**, WNS +0.353 ns / WHS +0.006 ns, built from a
+`build_SoC.tcl`, **95 MHz**, WNS +0.141 ns / WHS +0.007 ns, built from a
 fresh clone with `make prog`). An earlier version (round 27) met 100 MHz
 with +0.031 ns (64.3 M cycles, 0.643 s); 95 MHz was chosen for timing
 margin.
@@ -136,7 +136,8 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
 * Board (100 MHz, cycles): 125×512×512 181.9 K → 101.1 K, 125×2048×512
   724 K → 401 K, 125×512×2048 675 K → 348 K. M = 1 is bound by the W
   stream (3.9 B/cycle) and unchanged.
-* Limits: M ≤ 125, 25 ≤ K ≤ 2048, N ≤ 4096.
+* Limits: M ≤ 125, 25 ≤ K ≤ 2048, N ≤ 2048 (bias banks 1024 words each since
+  round 43; the model's largest N is 2048).
 
 ### EWISE (op 2)
 `v = LA[a] op LB[b]` (ADD, MUL, or SQD = `(LA+LB)^2`), followed by requant.
@@ -209,16 +210,21 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
   input C is never written (model rewrite pass 9).
 
 ### Resources and timing (post-route, 95 MHz submission)
-* The NPU uses 25.8 K LUT, 20.6 K FF, 80 RAMB36, 25 RAMB18 and 236 DSPs
-  (GEMM 16.2 K LUT / 208 DSP, EWISE 4.5 K / 20, ROWOP 3.3 K / 8); with the
-  CPU's 4 that is all 240 DSPs of the device (111.5 of 135 BRAM tiles;
-  52.8 K of 63.4 K LUTs in the whole design). Packed GEMM added about 8 K
+* The NPU uses 24.7 K LUT, 22.0 K FF, 72 RAMB36, 30 RAMB18 and 236 DSPs
+  (GEMM 15.1 K LUT / 208 DSP, EWISE 4.6 K / 20, ROWOP 3.3 K / 8); with the
+  CPU's 4 that is all 240 DSPs of the device (106 of 135 BRAM tiles;
+  53.4 K of 63.4 K LUTs in the whole design). Round 43 sized the EWISE and
+  ROWOP row buffers for 512 columns (128 words per slot; the model's widest
+  EWISE / ROWOP row is 512 / 125) and the GEMM bias banks for N ≤ 2048:
+  −5.5 tiles (111.5 → 106), no cycle changes. Larger shapes go to the CPU. Packed GEMM added about 8 K
   LUTs (wrap counters, wider row capture and drain FIFO) and 8 RAMB36
   (16 W banks).
-* The submission runs at 95 MHz: WNS +0.353 ns with the course's unmodified
+* The submission runs at 95 MHz: WNS +0.141 ns with the course's unmodified
   `build_SoC.tcl` (which must not be changed), built from a fresh clone;
-  the worst path is a GEMM row's control register → its DSPs' CEP / OPMODE
-  (route only). Round 42 (timing only) took the two tightest places out of
+  the worst path is GEMM `c_waddr` → W bank 15's read address (route only,
+  9.2 ns; `c_waddr` drives all 16 W banks). Round 43's smaller buffers moved
+  the placement; that logic did not change. Round 42 gave +0.353 ns (worst
+  path a GEMM row's control register → its DSPs' CEP / OPMODE). Round 42 (timing only) took the two tightest places out of
   the list: the drain's last-group test is a register (`d_lastg`) instead
   of a `dg == NG − 1` compare in front of `do_pop` (+0.188 → +0.931 ns),
   `xv` is copied per DSP (its sign bit drove 10 B inputs of 4 DSPs, fanout
@@ -621,7 +627,7 @@ and the CPU alone about 0.55 M.
 
 * **Clock:** allowed in 5 MHz steps via `PLATFORM_CLOCK_HZ` in
   `Platform/sw/app/platform_config.h`. Slack must stay ≥ 0. The submission
-  runs at 95 MHz (+0.353 ns from a fresh clone); an earlier version met
+  runs at 95 MHz (+0.141 ns from a fresh clone); an earlier version met
   100 MHz (+0.031 ns) but with little margin, and builds vary by about ±0.3 ns
   (section 2). Any negative slack zeroes the basic score, so check a fresh
   clone (`tools/hw_build_only.sh`) before raising the clock.
