@@ -52,6 +52,7 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
 | 39 | 2026-12-12 | exp/ln-qkv | GEMM `X_KEEP` (flag 4: X not read again when the previous GEMM read the same X, M and K and nothing wrote memory since) with model rewrite pass 10 (the V projection moved next to Q and K in the two non-uniform layers); EWISE chain `C_ONCE` (flag 10) and LayerNorm `t = β − m·rg` as one chained launch (ms on chip, β read once); LayerNorm dedup with one load less per row and static row tables. | 52,969,727 (557 ms) | 95 MHz | +0.151 ns fresh clone (WHS +0.007 ns) | 5/5 PASS, −2.2% vs main (570 ms). hw_sim 90/90 (STALL 0 and 1); host sim 5/5, `compare_models.sh 100` IDENTICAL (also with `-DNPU_DISABLE_LN_CHAIN_T`); RERUN_OK (4 runs, 557 ms). Merged into main 2026-12-12 (user's request). |
 | 40 | 2026-12-13 | exp/xv-fanout | Timing only: each GEMM row gets its own copy of `xo` and two copies of the X value `xv` (DSPs 0–3 and 4–7), with `keep` so synthesis does not merge them. Cycle behavior unchanged. | 52,970,317 (557 ms) | 95 MHz | +0.335 ns fresh clone (WHS +0.007 ns) | 5/5 PASS, same cycles as round 39 (+590, 0.001%). hw_sim 90/90 (STALL 0 and 1); RERUN_OK. Worst path back in the CPU. Merged into main 2026-12-13 (user's request; latency unchanged, more timing margin). |
 | 41 | 2026-12-13 | exp/ln-xbank | EWISE chain flag `X_BANK` (flags[11]): LayerNorm's last launch (`y = xs + t`) also writes y into the GEMM X banks in the GEMM's layout (y still goes to memory); the driver records y as the GEMM's X, so the FC after each LayerNorm (Q, V, FFN 1: 15 per inference) uses `X_KEEP`. | 51,837,369 (545 ms) | 95 MHz | +0.188 ns fresh clone (WHS +0.007 ns) | 5/5 PASS, −2.1% vs main (557 ms). hw_sim 106/106 (STALL 0 and 1); host sim 5/5, X_KEEP 10 → 25 per inference; `compare_models.sh 100` IDENTICAL (also with `-DNPU_DISABLE_LN_XBANK`); RERUN_OK (4 runs, 545 ms). Worst path in the GEMM drain, not the new path. Merged into main 2026-12-13 (user's request). |
+| 42 | 2026-12-13 | exp/gemm-timing | Timing only: GEMM drain's last-group test kept in a register (`d_lastg`, set at start from N and when a group ends) instead of the `dg == NG − 1` compare in front of `do_pop`; `xv` copied per DSP (keep); `xo` to the rows in two levels (5 copies, then one per row). | 51,838,035 (545 ms) | 95 MHz | +0.353 ns fresh clone (WHS +0.006 ns) | 5/5 PASS, cycles as round 41 (+666, 0.001%); hw_sim 106/106 (STALL 0 and 1), STALL 0 cycles identical to round 41 in all 106 cases; RERUN_OK (4 runs, 545 ms). Worst path now a GEMM row's control register → DSP CEP / OPMODE. Local experiment, not merged. |
 
 ## Notes
 
@@ -1117,6 +1118,33 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
     (−244 K), LN 1,814,449 (+9 K). The saving per inference (about 0.23 M)
     is below the 0.30 M estimate (the estimate came from the X load time;
     probably part of it overlapped the first W group's load, not measured).
+- Round 42 (timing only, exp/gemm-timing; for the FFN fusion below, which
+  changes both places).
+  - **Why (fresh clone `fc_xb` = round 41, 300 worst paths,
+    `logs/timing_xb/paths300.rpt`).** Under +0.35 ns: the drain (+0.188
+    `d_gaddr` CE, 32 paths; `hold_addr` +0.227, `hold` +0.253 (117), `dt`
+    +0.293, `hold_g` +0.315, `d_rowaddr` +0.344), DSP B inputs +0.264 (26)
+    and CPU → NPU `regs` +0.326. The drain path is `NG` → `dg == NG − 1`
+    (CARRY4) → `d_nb` → `d_two` → `d_nseg` → `inflight + d_nseg <=
+    seg_space` → `do_pop` → CE of about 200 FFs (10 levels, 9.76 ns). The
+    DSP path is `xv_lo[8]` → `B[9]`: no logic, 9.31 ns of route; the sign
+    bit drives B[8..17] of 4 DSPs plus 4 XORs (fanout 44).
+  - **Change (`npu_gemm.v` only).** `d_lastg` holds `dg == NG − 1`: at
+    start `ng_in == 1` (`ng_in` is NG's own formula), when a group ends
+    `dg == NG − 2` (10-bit, as before; NG = 1 and dg = NG after the last
+    group give the same value as the compare). `xv` is one register per
+    DSP (`keep`), `xo` goes through 5 copies (`xo_g`, one per 5 rows) to
+    each row's `xo_r` (X is first used long after start, as in round 40).
+  - **Checks.** hw_sim 106/106 with STALL 0 and 1; with STALL 0 every
+    case's cycle count equals round 41's (`logs/hwsim_t1_s0.log` vs
+    `hwsim_xb_s0.log`). Fresh clone (`fc_t1`): WNS +0.353 ns, WHS +0.006
+    ns. Drain `d_gaddr` +0.931 ns, the other drain registers and `xo_r`
+    above +1.046 ns (not in the 300 worst), `xv` → B +2.455 ns. New worst:
+    a row's control register (`creg[16]`, v4/f4) → its 8 DSPs' CEP / OPMODE,
+    route only (33 of the 300); next ROWOP LUT RAMs and the CPU (+0.40 to
+    +0.47 ns). LUT 54,399 → 52,847 (GEMM 16.2 K → 14.7 K: synthesis moved
+    again), FF +1,398, BRAM and DSP unchanged. Board (`bits/t1_95.bit`):
+    5/5 PASS, 51,838,035 cycles, 545 ms; `rerun_test.sh` RERUN_OK.
 - Findings 2026-12-13 (not implemented): FFN 1 → FFN 2 on chip.
   - **Gain (estimate, from the GEMM trace of fd7f430,
     `logs/runs/final_gdbg_fd7f.log`).** No op sits between the two FFN FCs:
@@ -1150,9 +1178,9 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
   - **Other changes.** GEMM drain also writes FFN 1's int8 output into the
     X banks (it still goes to memory, as in round 41); LayerNorm 2's
     `X_BANK` targets the new buffer; driver, C model, hw_sim cases.
-  - **Risk.** It changes the two tightest places: the X bank → DSP path
-    (round 40) and the GEMM drain, where the worst path is now (WNS +0.188
-    ns). First improve the timing margin of those paths.
+  - **Risk.** It changes the two tightest places of round 41: the X bank →
+    DSP path (round 40) and the GEMM drain (WNS +0.188 ns then). Round 42
+    raised both (+2.455 and +0.931 ns; WNS +0.353 ns).
 - Findings 2026-12-09 night (not implemented):
   - **Padding skip is not exact for this model.** SUB(1, mask) has scale
     39.2 / zp 127, so mask 0 and mask 1 quantize to the same value (127). The

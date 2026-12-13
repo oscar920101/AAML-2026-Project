@@ -46,7 +46,7 @@
 | 效能 ≥ baseline | ✅ 545 ms，baseline 約 4,049 s（快約 7,400 倍） |
 | 所有輸出驗證通過（hidden test 誤差 0.01%） | ✅ 5/5 bit-exact；改寫後的模型在 100–200 筆隨機輸入上和原模型逐 byte 相同 |
 | 時脈是 5 MHz 的倍數 | ✅ 95 MHz |
-| slack 不為負 | ✅ WNS +0.188 ns、WHS +0.007 ns（乾淨 clone） |
+| slack 不為負 | ✅ WNS +0.353 ns、WHS +0.006 ns（乾淨 clone） |
 | 自訂模型／memory layout 要在 README 說明並上傳 | ✅ README 開頭已說明，`.tflite` 已 commit |
 
 另外也驗證過：燒一次連跑 4 次 `make run` 都 PASS、CPU 壓力測試通過、從 GitHub clone
@@ -59,7 +59,7 @@
 | 正確性 | 5 / 5 golden PASS（輸出與 golden 完全一致） |
 | Latency（5 筆總和） | **545 ms**（51,837,369 cycles） |
 | Clock | 95 MHz |
-| WNS / WHS | +0.188 ns / +0.007 ns（從乾淨 clone、未修改的 `build_SoC.tcl` 建出） |
+| WNS / WHS | +0.353 ns / +0.006 ns（從乾淨 clone、未修改的 `build_SoC.tcl` 建出） |
 | 對 baseline | baseline 263.17 G cycles @ 65 MHz ≈ 4,049 s → 約 7,400 倍 |
 
 95 MHz 是刻意留的餘裕：較早的版本（round 27）在 100 MHz 也過（WNS +0.031 ns、643 ms），但每次 build 的
@@ -521,7 +521,7 @@ git push origin main
 
 | 投影片 | 內容 | 數據來源 |
 |---|---|---|
-| 1. 分工與成果 | 分工表；5/5 PASS、545 ms（baseline 約 4,049 s）、95 MHz、WNS +0.188 ns | 第 0 節 |
+| 1. 分工與成果 | 分工表；5/5 PASS、545 ms（baseline 約 4,049 s）、95 MHz、WNS +0.353 ns | 第 0 節 |
 | 2. Profiling 與系統架構 | 怎麼找瓶頸（`OP_PROFILE` 每個 op 的 cycles）；第 2 節的架構圖 | 第 2、6 節 |
 | 3. NPU 硬體 | GEMM（一個 DSP 算兩個 channel）、EWISE（查表）、ROWOP（softmax）、硬體 cache coherence、CPU 時序修正到 95 MHz | 第 2 節、README |
 | 4. 軟體與模型優化 | 模型改寫 358 → 71 個 op、uniform attention、LayerNorm 融合（含 residual ADD）、只算 [CLS] 列、Prepare 預先算表 | 第 3 節 |
@@ -552,16 +552,16 @@ GATHER 複製（EWISE 引擎）；SOFTMAX、MEAN（ROWOP 引擎）；LayerNorm�
 | + Q/K/V 共用輸入（GEMM `X_KEEP`）、LayerNorm `β − m·rg` chain、dedup 加速 | 10.6 M（5 筆 557 ms） |
 | + LayerNorm 輸出直接寫進 GEMM 的 X bank（EWISE `X_BANK`，交件版，95 MHz） | 10.4 M（5 筆 545 ms） |
 
-**HW utilization（95 MHz 交件版 round 41，post-route）：**
+**HW utilization（95 MHz 交件版 round 42，post-route）：**
 
 | | LUT | FF | BRAM tile | DSP |
 |---|---|---|---|---|
-| 整個設計 | 54,399 / 63,400（86%） | 51,551（41%） | 111.5 / 135（83%） | 240 / 240（100%） |
-| NPU 合計 | 25,821 | 20,642 | 80 RAMB36 + 25 RAMB18 | 236 |
-| └ GEMM | 16,248 | 14,232 | 70 + 25 | 208 |
-| └ EWISE | 4,534 | 3,240 | 9 | 20 |
-| └ ROWOP | 3,262 | 1,615 | 1 | 8 |
-| └ AXI 讀/寫 | 512 / 513 | 348 / 481 | 0 | 0 |
+| 整個設計 | 52,847 / 63,400（83%） | 52,949（42%） | 111.5 / 135（83%） | 240 / 240（100%） |
+| NPU 合計 | 24,211 | 22,040 | 80 RAMB36 + 25 RAMB18 | 236 |
+| └ GEMM | 14,684 | 15,629 | 70 + 25 | 208 |
+| └ EWISE | 4,496 | 3,240 | 9 | 20 |
+| └ ROWOP | 3,264 | 1,616 | 1 | 8 |
+| └ AXI 讀/寫 | 517 / 498 | 348 / 481 | 0 | 0 |
 
 **Profile（570 ms 版本 = main ddd3589、sample 1，10.74 M cycles；545 ms 交件版的 sample 1 為 10.29 M，LayerNorm 約 1.81 M、FC 約 7.49 M，比例差不多；`OP_PROFILE`，log `logs/runs/final_prof_main_ddd3589.log`）：**
 

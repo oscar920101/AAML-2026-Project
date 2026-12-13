@@ -46,7 +46,7 @@ bit-exact with the golden outputs.
 | + LayerNorm output also written into the GEMM X banks (EWISE `X_BANK`) | 10.4 M | the FC after each LayerNorm (Q, V, FFN 1) skips reading X (round 41) |
 
 Full board run of the submission (8,000,000-byte arena, unmodified
-`build_SoC.tcl`, **95 MHz**, WNS +0.188 ns / WHS +0.007 ns, built from a
+`build_SoC.tcl`, **95 MHz**, WNS +0.353 ns / WHS +0.006 ns, built from a
 fresh clone with `make prog`). An earlier version (round 27) met 100 MHz
 with +0.031 ns (64.3 M cycles, 0.643 s); 95 MHz was chosen for timing
 margin.
@@ -212,13 +212,19 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
 * The NPU uses 25.8 K LUT, 20.6 K FF, 80 RAMB36, 25 RAMB18 and 236 DSPs
   (GEMM 16.2 K LUT / 208 DSP, EWISE 4.5 K / 20, ROWOP 3.3 K / 8); with the
   CPU's 4 that is all 240 DSPs of the device (111.5 of 135 BRAM tiles;
-  54.4 K of 63.4 K LUTs in the whole design). Packed GEMM added about 8 K
+  52.8 K of 63.4 K LUTs in the whole design). Packed GEMM added about 8 K
   LUTs (wrap counters, wider row capture and drain FIFO) and 8 RAMB36
   (16 W banks).
-* The submission runs at 95 MHz: WNS +0.188 ns with the course's unmodified
+* The submission runs at 95 MHz: WNS +0.353 ns with the course's unmodified
   `build_SoC.tcl` (which must not be changed), built from a fresh clone;
-  the worst path is in the GEMM drain (`NG` → `d_gaddr` enable, 10 logic
-  levels; not touched by round 41's X bank write). Round 40 gave
+  the worst path is a GEMM row's control register → its DSPs' CEP / OPMODE
+  (route only). Round 42 (timing only) took the two tightest places out of
+  the list: the drain's last-group test is a register (`d_lastg`) instead
+  of a `dg == NG − 1` compare in front of `do_pop` (+0.188 → +0.931 ns),
+  `xv` is copied per DSP (its sign bit drove 10 B inputs of 4 DSPs, fanout
+  44; +0.264 → +2.455 ns) and `xo` reaches the rows in two levels; +1.4 K
+  FF, no cycle changes. Round 41 gave +0.188 ns (worst path the drain,
+  `NG` → `d_gaddr` enable, 10 logic levels). Round 40 gave
   +0.335 ns (worst path in the CPU). Round 39 gave +0.151 ns (worst: GEMM
   `xv` → DSP B input, 9.4 ns of route and no logic; second `xo` → `xv`),
   round 38b +0.240 ns. The fix (round 40) gives each GEMM row its own copy
@@ -615,7 +621,7 @@ and the CPU alone about 0.55 M.
 
 * **Clock:** allowed in 5 MHz steps via `PLATFORM_CLOCK_HZ` in
   `Platform/sw/app/platform_config.h`. Slack must stay ≥ 0. The submission
-  runs at 95 MHz (+0.188 ns from a fresh clone); an earlier version met
+  runs at 95 MHz (+0.353 ns from a fresh clone); an earlier version met
   100 MHz (+0.031 ns) but with little margin, and builds vary by about ±0.3 ns
   (section 2). Any negative slack zeroes the basic score, so check a fresh
   clone (`tools/hw_build_only.sh`) before raising the clock.
