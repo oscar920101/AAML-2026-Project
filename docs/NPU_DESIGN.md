@@ -234,6 +234,17 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
     32x32 multiplier.
   - It writes 2 outputs per cycle.
   - Rows must have ≤ 511 elements so the sum stays below 2^28.
+  - Two control FSMs (round 48): the front one sums row r + 1 (wait for the
+    row, SUM, drain the SUM pipeline, hand the sum over) while the back one
+    finishes row r (reciprocal, then OUT; for ROWSUM the int32 write). The
+    front waits in its hand-over state until the back is idle and lane 0's
+    operand stages (o1–o3) are empty; the reciprocal's `sh` is applied with
+    `scale` at its end, so the previous row's outputs still in the pipeline
+    keep theirs. The row buffer has 4 slots (row r in slot r % 4, rows
+    fetched up to rows_done + 4) and two copies with the same writes, one
+    read by SUM and one by OUT. A 125-column softmax row costs about 111
+    cycles instead of 145 (SUM 32 + drain 5 + reciprocal 43 + OUT 63 in
+    series before); ATTN_PRE 296 K → 228 K cycles per inference.
 * ROWSUM writes one int32 sum per row. MEAN uses it; its float tail stays on
   the CPU.
 * Input remap (flag 5): the table read grows by 256 bytes G after E and S,
@@ -244,11 +255,12 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
   input C is never written (model rewrite pass 9).
 
 ### Resources and timing (post-route, 95 MHz submission)
-* The NPU uses 25.0 K LUT, 25.1 K FF, 97 RAMB36, 30 RAMB18 and 236 DSPs
-  (GEMM 15.5 K LUT / 208 DSP, EWISE 4.5 K / 20, ROWOP 3.3 K / 8); with the
-  CPU's 4 that is all 240 DSPs of the device (131 of 135 BRAM tiles;
-  53.7 K of 63.4 K LUTs in the whole design). Round 45 added X bank region
-  B (25 RAMB36). Round 43 sized the EWISE and
+* The NPU uses 27.8 K LUT, 26.4 K FF, 97 RAMB36, 31 RAMB18 and 236 DSPs
+  (GEMM 15.4 K LUT / 208 DSP, EWISE 7.2 K / 20, ROWOP 3.3 K / 8); with the
+  CPU's 4 that is all 240 DSPs of the device (131.5 of 135 BRAM tiles;
+  56.4 K of 63.4 K LUTs in the whole design). Round 48 added the ROWOP
+  row buffer's second copy (1 RAMB18), round 47 the EWISE dedup tables
+  (about 2.7 K LUT, mostly LUTRAM), round 45 X bank region B (25 RAMB36). Round 43 sized the EWISE and
   ROWOP row buffers for 512 columns (128 words per slot; the model's widest
   EWISE / ROWOP row is 512 / 125) and the GEMM bias banks for N ≤ 2048:
   −5.5 tiles (111.5 → 106), no cycle changes. Larger shapes go to the CPU. Packed GEMM added about 8 K

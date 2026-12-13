@@ -58,6 +58,7 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
 | 45 | 2026-12-13 | exp/ffn-xbank | FFN 1 → FFN 2 on chip: X bank region B (one RAMB36 per row, words 3072–4095; reset-and-OR read); GEMM `X_REGB` (flags[3]) reads X from region B, `Y_XBANK` (flags[4], with X_REGB, packed) also writes each output segment into region A; EWISE chain `X_BANK_B` (flags[12]). Driver: two X records (A, B); LayerNorm's X bank output goes to B, an FC on B puts its Y into A, FFN 2 uses X_KEEP. | 49,544,555 (521 ms) | 95 MHz | +0.275 ns fresh clone (WHS +0.007 ns) | 5/5 PASS, −4.4% (main 545 ms). FFN 2 401,013 → 336,951 cycles (7 per inference). BRAM 106 → 131 (97%), LUT 53,746. hw_sim 125/125 (STALL 0 and 1); host sim X_KEEP 125 → 160; `compare_models.sh 100` IDENTICAL; on / off (`NPU_DISABLE_FFN_XBANK`) identical on 100 random inputs; RERUN_OK. Merged into main 2026-12-13 (user's request). |
 | 46 | 2026-12-13 | exp/ln-rest | Software only: LayerNorm dedup loop remembers the previous row's key, r and row table entries; a row with the same (m, r) reuses them, a row with the same r skips the r lookup (tables unchanged). | 49,529,395 (521 ms) | 95 MHz | round 45 bitstream (+0.275 ns) | 5/5 PASS, no change in ms (−15,160 cycles, within code-placement noise). Dedup per R = 125 call 16.1 K → 14.7 K. A probe shows the loop is instruction-bound (10.8 K with its data warm). Not merged on its own; reached main with round 47, which is built on it (2026-12-14). |
 | 47 | 2026-12-14 | exp/ln-hwdedup | LayerNorm row dedup in the NPU: EWISE `LN_DEDUP` (flags[13], with `LN_FUSE`, M ≤ 256). The LUT adds U (255 thresholds on the SQD row sum) and Vr (the r of each step), built in Prepare from the r table and checked against it; per row an 8-step search gives r, a direct table numbers r and a 512-slot linear-probing table numbers (m, r), in order of first appearance; after the last row the NPU writes the row tables, ur / um and k1 / k2 (the D block). The LayerNorm tail runs its three launches from these tables (`TailFromTables`). Built on round 46. | 48,222,162 (507 ms) | 95 MHz | +0.136 ns fresh clone, twice (WHS +0.008 ns) | 5/5 PASS, −2.7% (main 521 ms); RERUN_OK (4 runs, 507 ms). LayerNorm R = 125 per call 118.2 K → 104.5 K (CPU 21.1 K → 9.9 K). hw_sim 138/138 STALL 0 (the 125 old cases with the same cycles as round 45) and STALL 1 (138/138); host sim 5/5, `compare_models.sh 100` IDENTICAL with and without `NPU_DISABLE_LN_HWDEDUP`. LUT 53,746 → 56,601 (89%; EWISE +2,704), BRAM 131, DSP 240. Worst path now in the smartconnect (route 9.1 ns), not in the NPU. Merged into main 2026-12-14 (user's request). |
+| 48 | 2026-12-14 | exp/rowop-overlap | ROWOP: front FSM (WAIT, SUM, DRAIN, HAND) sums row r + 1 while back FSM (RECIP, OUT or the ROWSUM write) finishes row r; row buffer 4 slots and a second copy (SUM and OUT read separately); `sh` applied with `scale` at the end of RECIP; RECIP waits only for o1–o3 to be empty. | 47,880,246 (504 ms) | 95 MHz | +0.315 ns fresh clone, twice (WHS +0.012 ns) | 5/5 PASS, −0.7% (main 507 ms); RERUN_OK (4 runs, 504 ms). ATTN_PRE 296,410 → 228,176 cycles per inference; softmax 1000×125 in hw_sim 144,578 → 110,613. hw_sim 149/149 with STALL 0 and 1 (the 125 non-rowop cases with the same cycles as round 47). LUT 56,412, BRAM 131.5, DSP 240. Worst path now ROWOP `ll_i` → G LUTRAM write address (route 9.4 ns). Not merged. |
 
 ## Notes
 
@@ -1364,6 +1365,56 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
     9,891, cache 6,584 → 3,438, NPU 90.5 K → 91.1 K.
   - **Risk.** WNS halves (+0.275 → +0.136 ns). Builds of the same commit
     reproduce it, but any later RTL change may move it by ±0.3 ns.
+- Round 48 (ROWOP: two rows overlapped, exp/rowop-overlap, on main d66e45d).
+  - **Profile first (main d66e45d, `bits/r47_95.bit`).** OP_PROFILE sample 1
+    (`logs/runs/final_prof_main_a3f0.log`): 9.59 M; HEAD_BMM 0.45 M, ATTN_PRE
+    0.30 M (NPU 0.29 M). Split (hw_sim probe on a throwaway copy,
+    `probe_attn`, and a board probe, `logs/runs/final_hbprobe.log`):
+    - ATTN_PRE = one ROWOP softmax of 1000×125 per call, 145 cycles a row
+      on the board and in hw_sim alike: WAIT 1.6, SUM 32, SUM drain 5,
+      RECIP 43, OUT 63, all in series.
+    - HEAD_BMM Q·Kᵀ (125×64×125, plain mode since w_off ≠ 0): 15.5 K on
+      the board, 10.4 K in hw_sim; X load 2.1 K, then 780 cycles per
+      8-channel group on the board against 515 in hw_sim (drain at 2
+      values/cycle): every 8-byte segment is its own burst and its own
+      coherence line, about 6.2 cycles each. A contiguous Y gives the same.
+    - HEAD_BMM P·V (125×125×64, W transposed): 12.1 K; loading X and W
+      6.3 K (52%), compute 5 K.
+    - Options: ROWOP SUM / OUT overlap (about −74 K, no DSP), RECIP
+      overlap too (another −50 K, needs a 32×32 multiplier: DSP 240/240),
+      Q·Kᵀ write-back (up to −67 K, needs a new GEMM output order), P·V
+      load / compute overlap (−29 K). Only the first was done.
+  - **Change (`npu_rowop.v`).** The compute control is split into a front
+    FSM (F_WAIT: row loaded, acc = 0; F_SUM; F_DRAIN: SUM pipeline empty;
+    F_HAND: wait for the back) and a back FSM (B_IDLE: take acc, the row max
+    and clz; B_RECIP: unchanged steps on the handed-over sum; B_OUT; B_RSW
+    for ROWSUM). The front is at most one row ahead. Row buffer: 4 slots of
+    128 words (row r in slot r % 4, prefetch while row < rows_done + 4,
+    compared in 13 bits so M = 4095 cannot wrap) in two RAMB18 copies with
+    the same writes; SUM reads one, OUT the other. The row max is kept per
+    slot and per FSM (`mx_s`, `mx_b`). RECIP borrows lane 0's operand
+    registers, so it starts only when OUT entries have left o1–o3; `sh` is
+    now set together with `scale` at the end of RECIP, so the previous
+    row's outputs still in o4–o9 keep their shift.
+  - **Checks.** hw_sim: 11 new rowop cases generated after all older ones
+    (so their data and cycles stay the same): M = 1, 2, 3; M = 4095 with
+    N = 1 (softmax) and N = 2 (ROWSUM); N = 2 (one OUT pair), 4, 511;
+    remap with 300 rows; ROWSUM through G; a 1000×125 softmax with padded
+    strides. The 24 rowop cases alone: PASS with STALL 0 and 1. Full runs (`logs/hwsim_r48_s{0,1}.log`, 112
+    and 114 min): 149/149 with STALL 0 and 1; with STALL 0 every non-rowop
+    case takes the same cycles as round 47, and the 13 old rowop cases fewer
+    (1000×125 144,578 → 110,613; 250×125 remap 36,641 → 28,176).
+    Software, driver and C model are unchanged (same flags and results).
+  - **Timing and resources** (`logs/timing_r48/`). Fresh clone `fc_r48`:
+    WNS +0.315 ns, WHS +0.012 ns (round 47: +0.136 ns; its worst path in
+    the smartconnect is gone after this placement). Worst path ROWOP
+    `ll_i` → `lut_g3` LUTRAM write address, route 9.4 ns. A second fresh clone (`fc_r48b`) gives the same WNS / WHS. LUT
+    56,412 (−189), FF 57,265, BRAM 131.5 (ROWOP 2 RAMB18), DSP 240.
+  - **Board** (`bits/r48_95.bit`). 5/5 PASS, 47,880,246 cycles (9,546,424 /
+    9,495,241 / 9,555,018 / 9,605,591 / 9,677,972), **504 ms** (main 507
+    ms, −0.7%); RERUN_OK (4 runs, 504 ms). OP_PROFILE sample 1
+    (`logs/runs/final_prof_r48.log`): 9.53 M; ATTN_PRE 228,176 (NPU
+    221,872), every other op as before.
 - Findings 2026-12-13 (implemented in round 45, option B'): FFN 1 → FFN 2
   on chip.
   - **Gain (estimate, from the GEMM trace of fd7f430,
