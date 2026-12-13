@@ -229,6 +229,8 @@ module NPU (
         .cfg_act_min(regs[16]), .cfg_act_max(regs[17]),
         .cfg_mult2(regs[18]), .cfg_shift2(regs[19]), .cfg_zp2(regs[20]),
         .cfg_act_min2(regs[21]), .cfg_act_max2(regs[22]),
+        .cfg_dd_a(regs[12]),           // W_OFF register: unused by EWISE otherwise
+        .cfg_dd_b(regs[23]), .cfg_dd_beta(regs[24]),
         .rq_valid(e_rq_valid), .rq_ready(rq_ready), .rq_addr(e_rq_addr), .rq_len(e_rq_len), .rq_tag(e_rq_tag),
         .rd_valid(rd_valid), .rd_data(rd_data), .rd_tag(rd_tag), .rd_idle(rd_idle),
         .seg_valid(e_seg_valid), .seg_addr(e_seg_addr), .seg_nbytes(e_seg_nbytes), .seg_data(e_seg_data),

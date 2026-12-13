@@ -20,17 +20,17 @@ CfuWord regs[NPU_NUM_REGS + 1];
 uint64_t g_ops = 0;
 // launch counts, printed at exit when NPU_MODEL_STATS is set
 uint64_t g_gemms = 0, g_gemm_keeps = 0, g_chains = 0, g_chain_c_once = 0, g_chain_xbank = 0;
-uint64_t g_gemm_keeps_b = 0, g_gemm_yxbank = 0;
+uint64_t g_gemm_keeps_b = 0, g_gemm_yxbank = 0, g_ln_dedup = 0;
 struct StatsAtExit {
   ~StatsAtExit() {
     if (getenv("NPU_MODEL_STATS"))
       fprintf(stderr,
               "NPU model: %llu GEMMs (%llu X_KEEP), %llu chains (%llu C once, %llu X bank)"
-              ", X_KEEP from region B %llu, Y_XBANK %llu\n",
+              ", X_KEEP from region B %llu, Y_XBANK %llu, LN dedup %llu\n",
               (unsigned long long)g_gemms, (unsigned long long)g_gemm_keeps,
               (unsigned long long)g_chains, (unsigned long long)g_chain_c_once,
               (unsigned long long)g_chain_xbank, (unsigned long long)g_gemm_keeps_b,
-              (unsigned long long)g_gemm_yxbank);
+              (unsigned long long)g_gemm_yxbank, (unsigned long long)g_ln_dedup);
   }
 } g_stats_at_exit;
 
@@ -117,7 +117,7 @@ void run_gemm() {
 
 // The engine's LA/LB copies: loaded from the LUT address unless KEEP_LUT is
 // set, in which case the previous op's tables are used.
-int32_t g_ew_lut[1280];
+int32_t g_ew_lut[1600];
 
 void run_ewise() {
   const int8_t* a = (const int8_t*)regs[NPU_R_X_ADDR];
@@ -129,9 +129,10 @@ void run_ewise() {
   const uint32_t flags = (uint32_t)regs[NPU_R_FLAGS];
   const bool lnf = flags & NPU_EW_LN_FUSE;
   const bool lnc = flags & NPU_EW_CHAIN;
+  const bool lnd = lnf && (flags & NPU_EW_LN_DEDUP);
   if (!(flags & NPU_EW_KEEP_LUT))
     memcpy(g_ew_lut, (const int32_t*)regs[NPU_R_B_ADDR],
-           (lnf ? 1280 : (lnc ? 1024 : 512)) * sizeof(int32_t));
+           (lnf ? (lnd ? 1600 : 1280) : (lnc ? 1024 : 512)) * sizeof(int32_t));
   const int32_t* lut = g_ew_lut;
   const int rows = R32(NPU_R_M), cols = R32(NPU_R_N);
   const int32_t mult = R32(NPU_R_MULT), shift = R32(NPU_R_SHIFT);
@@ -148,6 +149,8 @@ void run_ewise() {
       (lnf && (mode != NPU_EW_MODE_ADD || b_rows || no_y || (flags & NPU_EW_ROW_SUMS))) ||
       (lnc && (lnf || !b_rows || bcb || no_y || (flags & (NPU_EW_ROW_SUMS | NPU_EW_KEEP_LUT)))) ||
       ((flags & NPU_EW_C_ONCE) && !lnc) ||
+      ((flags & NPU_EW_LN_DEDUP) && (!lnf || rows > NPU_EW_MAX_TABLE_ROWS ||
+                                     (regs[NPU_R_K] & 7) != 0)) ||
       ((flags & NPU_EW_X_BANK) && (!lnc || rows > NPU_GEMM_MAX_M || cols % 8 != 0 ||
                                    cols < NPU_GEMM_MIN_K))) {
     fprintf(stderr, "NPU model: unsupported EWISE rows=%d cols=%d flags=%u\n", rows, cols, flags);
@@ -165,6 +168,11 @@ void run_ewise() {
     }
     return v;
   };
+  // LN_DEDUP: r index of each r value, pair index of each key (m, r), and the
+  // per-row / per-pair results, numbered in order of first appearance
+  std::vector<int> r_idx(lnd ? 256 : 0, -1), p_idx(lnd ? 65536 : 0, -1);
+  std::vector<int> row_ri, row_pi, pair_ri;
+  std::vector<uint8_t> ur, um;
   for (int r = 0; r < rows; ++r) {
     const int8_t* br = b_rows ? (const int8_t*)b_rows[r] : b + (size_t)r * bs;
     int32_t row_sum = 0;
@@ -211,9 +219,51 @@ void run_ewise() {
         sq += o;
       }
       sums[r] = (int32_t)(((uint32_t)m << 24) | ((uint32_t)sq & 0xFFFFFFu));
+      if (lnd) {  // r: the hardware's 8-step search over U, then Vr
+        const int32_t* U = lut + 1280;
+        const uint8_t* Vr = (const uint8_t*)(lut + 1536);
+        int pos = 0;
+        for (int i = 7; i >= 0; --i) {
+          const int bit = 1 << i;
+          if (U[pos | (bit - 1)] <= sq) pos |= bit;
+        }
+        const uint8_t rv = Vr[pos];
+        if (r_idx[rv] < 0) {
+          r_idx[rv] = (int)ur.size();
+          ur.push_back(rv);
+        }
+        const int key = (m << 8) | rv;
+        if (p_idx[key] < 0) {
+          p_idx[key] = (int)um.size();
+          um.push_back(m);
+          pair_ri.push_back(r_idx[rv]);
+        }
+        row_ri.push_back(r_idx[rv]);
+        row_pi.push_back(p_idx[key]);
+      }
     } else if (sums) {
       sums[r] = row_sum;
     }
+  }
+  if (lnd) {  // the D block (npu.h, npu_ewise.v)
+    uint8_t* d = (uint8_t*)regs[NPU_R_K];
+    const uintptr_t A = (uintptr_t)regs[NPU_R_W_OFF], B = (uintptr_t)regs[NPU_R_DD_B];
+    const uintptr_t beta = (uintptr_t)regs[NPU_R_DD_BETA];
+    uintptr_t* w = (uintptr_t*)d;
+    const int wp = npu_ew_dd_words(rows), mp = npu_ew_dd_mp(rows);
+    const int k1 = (int)ur.size(), k2 = (int)um.size();
+    for (int i = 0; i < rows; ++i) {
+      w[i] = A + (uintptr_t)row_ri[i] * cols;
+      w[rows + i] = B + (uintptr_t)row_pi[i] * cols;
+    }
+    for (int p = 0; p < wp - 2 * rows; ++p) w[2 * rows + p] = p < k2 ? A + (uintptr_t)pair_ri[p] * cols : beta;
+    for (int j = 0; j < mp; ++j) {
+      d[npu_ew_dd_ur(rows) + j] = j < k1 ? ur[j] : 0;
+      d[npu_ew_dd_um(rows) + j] = j < k2 ? um[j] : 0;
+    }
+    const uint32_t cnt[2] = {(uint32_t)k1, (uint32_t)k2};
+    memcpy(d + npu_ew_dd_cnt(rows), cnt, 8);
+    ++g_ln_dedup;
   }
   if (flags & NPU_EW_X_BANK)  // y also into the GEMM X banks (M = rows, K = cols)
     xregion_put((flags & NPU_EW_X_BANK_B) ? 1 : 0, y, ys, rows, cols);

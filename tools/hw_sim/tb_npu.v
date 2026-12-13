@@ -51,7 +51,7 @@ module tb_npu;
     );
 
     reg [7:0]  mem [0:MEM_SIZE-1];
-    reg [31:0] cfg [0:NCASES*27-1];
+    reg [31:0] cfg [0:NCASES*35-1];
     reg [7:0]  expv [0:EXP_SIZE-1];
     integer errors = 0;
 
@@ -170,13 +170,13 @@ module tb_npu;
         repeat (5) @(posedge clk);
         eoff = 0;
         for (c = 0; c < NCASES; c = c + 1) begin
-            for (r = 0; r < 24; r = r + 2)
-                cmd(0, r, cfg[c*27 + r], cfg[c*27 + r + 1], res);
+            for (r = 0; r < 32; r = r + 2)
+                cmd(0, r, cfg[c*35 + r], cfg[c*35 + r + 1], res);
             for (i = 0; i < NLINES; i = i + 1) inv_done[i] = 1'b0;
             coh_reqs = 0;
-            cmd(1, cfg[c*27 + 26], 0, 0, res);
+            cmd(1, cfg[c*35 + 34], 0, 0, res);
             cmd(2, 0, 0, 0, res);
-            yoff = cfg[c*27 + 24]; ylen = cfg[c*27 + 25];
+            yoff = cfg[c*35 + 32]; ylen = cfg[c*35 + 33];
             bad = 0;
             for (i = 0; i < ylen; i = i + 1)
                 if (mem[yoff + i] !== expv[eoff + i]) begin
@@ -184,7 +184,7 @@ module tb_npu;
                     bad = bad + 1;
                 end
             $display("case %0d: op=%0d M=%0d K=%0d N=%0d flags=%0d cycles=%0d mismatches=%0d coh_lines=%0d",
-                     c, cfg[c*27+26], cfg[c*27+8], cfg[c*27+9], cfg[c*27+10], cfg[c*27+7], res, bad,
+                     c, cfg[c*35+34], cfg[c*35+8], cfg[c*35+9], cfg[c*35+10], cfg[c*35+7], res, bad,
                      coh_reqs);
             errors = errors + bad;
             eoff = eoff + ylen;

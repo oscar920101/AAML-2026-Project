@@ -48,6 +48,20 @@
 //   driver uses it only with N % 8 == 0, N <= 512 and rows <= 125.
 //   X_BANK_B (flags[12], with flags[11]): to region B of the X banks (from
 //   word 3072, read by a GEMM with X_REGB) instead of region A (from word 0).
+// LN_DEDUP (flags[13], with the fused mode, M <= 256): also the row dedup
+//   of the LayerNorm tail (layer_norm.cc). For each row in order, r =
+//   Vr[#{k : U[k] <= s}] with s = the row's SQD sum, U = LUT words
+//   1280..1535 (int32) and Vr = the 256 bytes of words 1536..1599; the
+//   key (m, r) gets a pair index pi and r an r index ri, both numbered in
+//   order of first appearance. After the last row, the D block at D =
+//   cfg_btab_addr (8-byte aligned) is written, every byte of it
+//   (Wp = (3M + 2) & ~1 words, Mp = (M + 7) & ~7):
+//     words [0, M): A + ri(i) * N; [M, 2M): B + pi(i) * N; [2M, Wp): for
+//     p < k2, A + ri(first row of pair p) * N, else beta;
+//     then bytes ur[0, Mp) (the r of index j, 0 for j >= k1), um[0, Mp) (the
+//     m of pair j, 0 for j >= k2), and u32 k1, u32 k2.
+//   A = cfg_dd_a, B = cfg_dd_b, beta = cfg_dd_beta. SQD row r only starts
+//   when row r - 4 has been through the dedup (4-entry row FIFO).
 // Throughput: 4 elements / cycle (one buffer word of A and B, four LUT and
 //   requant lanes) when the memory keeps up.
 // =============================================================================
@@ -66,7 +80,7 @@ module npu_ewise (
     input      [31:0] cfg_flags,     // [0] bcastA [1] bcastB [3:2] mode [4] keep LUT [5] B row table
                                      // [6] row sums [7] no Y [8] fused LayerNorm
                                      // [9] chain [10] C once [11] X bank write
-                                     // [12] X bank region B
+                                     // [12] X bank region B [13] LN dedup
     input      [31:0] cfg_btab_addr,
     input      [31:0] cfg_sum_addr,
     input      [31:0] cfg_m,
@@ -81,6 +95,9 @@ module npu_ewise (
     input      [31:0] cfg_zp2,
     input      [31:0] cfg_act_min2,
     input      [31:0] cfg_act_max2,
+    input      [31:0] cfg_dd_a,      // LN_DEDUP: base of the rg rows
+    input      [31:0] cfg_dd_b,      // LN_DEDUP: base of the t rows
+    input      [31:0] cfg_dd_beta,   // LN_DEDUP: address of the beta row
     // read engine
     output reg        rq_valid,
     input             rq_ready,
@@ -114,6 +131,7 @@ module npu_ewise (
     reg        c_once;          // chain mode: one C row for all rows (flags[10])
     reg        lnf;             // fused LayerNorm mode
     reg        lnc;             // chain mode
+    reg        lnd;             // LN dedup (flags[13], with the fused mode)
     reg        xbw;             // chain mode: y also into the GEMM X banks (flags[11])
     reg [ 5:0] ls2, rs2;        // its SQD requant shifts
     reg [ 1:0] mode;
@@ -173,7 +191,8 @@ module npu_ewise (
                 if (!cfg_flags[4]) begin
                     rqs <= RQ_LUT;
                     rq_valid <= 1'b1; rq_addr <= cfg_lut_addr; rq_tag <= TAG_L;
-                rq_len <= cfg_flags[8] ? 20'd5120 : (cfg_flags[9] ? 20'd4096 : 20'd2048);
+                rq_len <= cfg_flags[8] ? (cfg_flags[13] ? 20'd6400 : 20'd5120) :
+                          (cfg_flags[9] ? 20'd4096 : 20'd2048);
                 end else begin
                     rqs <= cfg_flags[5] ? RQ_TAB : RQ_ROWS;
                 end
@@ -308,7 +327,7 @@ module npu_ewise (
     npu_sdp_ram #(.DEPTH(512), .AW(9)) u_bufc (
         .clk(clk), .we({4{bufc_we}}), .waddr({bufc_wa[10:9], bufc_wa[6:0]}), .wdata(buf_wd),
         .raddr({buf_ra_c[10:9], buf_ra_c[6:0]}), .rdata(bufc_rd));
-    always @(posedge clk) if (lw_v && lw_a[10]) th_ram[lw_a[7:0]] <= lw_d;
+    always @(posedge clk) if (lw_v && lw_a[10:8] == 3'b100) th_ram[lw_a[7:0]] <= lw_d;
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -332,7 +351,8 @@ module npu_ewise (
                 case (rd_tag)
                     TAG_L: begin
                         ll_i <= ll_i + 11'd1;
-                        if (ll_i == (lnf ? 11'd1279 : (lnc ? 11'd1023 : 11'd511))) lut_ready <= 1'b1;
+                        if (ll_i == (lnf ? (lnd ? 11'd1599 : 11'd1279) : (lnc ? 11'd1023 : 11'd511)))
+                            lut_ready <= 1'b1;
                     end
                     TAG_A: begin
                         bufa_we <= 1'b1;
@@ -404,8 +424,16 @@ module npu_ewise (
     wire sq_last    = (sq_left <= 12'd4);
     wire sq_seg_start = (sq_e[2:0] == 3'd0);
     wire sq_seg_end = sq_e[2] || sq_last;
-    // second step: fused mode needs m, chain mode the xs row and the C row
+    // LN_DEDUP state used here and by the collector (logic at the end)
+    reg  [ 8:0] dd_done;      // rows through the dedup
+    wire        wo_fire;      // the D block writer sends a segment this cycle
+    reg  [31:0] wo_addr;
+    wire [63:0] wo_data;
+    reg         wo_done;      // D block written
+    // second step: fused mode needs m, chain mode the xs row and the C row;
+    // LN_DEDUP: row r - 4 through the dedup (its row FIFO has 4 entries)
     wire sq_rdy     = (sq_row != M) &&
+                      (!lnd || ({1'b0, sq_row} < {4'd0, dd_done} + 13'd4)) &&
                       ((lnf && (m_cnt > sq_row)) || (lnc && (xr_cnt > sq_row) &&
                         (c_once ? (lc_row_d != 12'd0) : (lc_row_d > sq_row))));
     // Writer room: a data segment is counted when it starts, a row sum when
@@ -710,6 +738,7 @@ module npu_ewise (
             seg_valid <= 1'b0;
             seg_inflight <= seg_inflight + (data_seg_issue ? 4'd1 : 4'd0)
                                          + (sum_seg_issue ? 4'd1 : 4'd0)
+                                         + (wo_fire ? 4'd1 : 4'd0)
                                          - (seg_valid ? 4'd1 : 4'd0);
             if (data_seg_issue) mq_wp <= mq_wp + 3'd1;
             if (q_v && (q_ph == lnc)) col <= col_next;
@@ -726,6 +755,11 @@ module npu_ewise (
                 seg_data   <= {32'd0, sum_word};
                 sum_ptr    <= sum_ptr + 32'd4;
                 sum_pend   <= 1'b0;
+            end else if (wo_fire) begin   // D block (LN_DEDUP), after the data
+                seg_valid  <= 1'b1;
+                seg_addr   <= wo_addr;
+                seg_nbytes <= 4'd8;
+                seg_data   <= wo_data;
             end
             if (qa_v) begin
                 if (qa_ph) sq_acc  <= qa_rl ? 20'sd0 : sq_total;
@@ -746,6 +780,223 @@ module npu_ewise (
     end
 
     // ------------------------------------------------------------------
+    // LN_DEDUP (flags[13]): r search, row dedup and the D block writer
+    // ------------------------------------------------------------------
+    (* ram_style = "distributed" *) reg [31:0] u_ram [0:255];   // U: r thresholds
+    (* ram_style = "distributed" *) reg [31:0] vr_ram [0:63];   // Vr: r values, 4 a word
+    always @(posedge clk) if (lw_v && lw_a[10:8] == 3'b101) u_ram[lw_a[7:0]] <= lw_d;
+    always @(posedge clk) if (lw_v && lw_a[10:6] == 5'b11000) vr_ram[lw_a[5:0]] <= lw_d;
+
+    // row FIFO: {m, SQD row sum} of each finished SQD row (the same values
+    // as its row sum word)
+    reg  [27:0] df_q [0:3];
+    reg  [ 1:0] df_wp, df_rp;
+    reg  [ 2:0] df_n;
+    wire        dd_push = lnd && qa_v && qa_rl && qa_ph;
+    wire [27:0] df_head = df_q[df_rp];
+    always @(posedge clk) if (dd_push) df_q[df_wp] <= {sq_opar ? m_buf1 : m_buf0, sq_total};
+
+    // dedup FSM, one row at a time: DD_SRCH finds r (8 steps of read +
+    // compare, as the m search), DD_RV reads it, DD_RL looks up / adds r,
+    // DD_PR probes the pair table (linear probing), DD_ST stores the row.
+    localparam DD_IDLE = 3'd0, DD_SRCH = 3'd1, DD_RV = 3'd2, DD_RL = 3'd3,
+               DD_PR = 3'd4, DD_ST = 3'd5;
+    reg  [ 2:0] dd_st;
+    reg  [31:0] sd_s, sd_th;
+    reg  [ 7:0] sd_m, sd_pos, sd_rv;
+    reg  [ 2:0] sd_i;
+    reg         sd_cmp;
+    reg  [15:0] sd_key;
+    reg  [ 8:0] sd_h;
+    reg  [16:0] cur_roff, cur_toff;    // the row's rg / t row offsets (index * N)
+    reg  [ 8:0] k1, k2;                // distinct r, distinct pairs
+    reg  [17:0] r_next, p_next;        // offset of the next new r / pair
+    reg  [255:0] r_val;                // r seen in this op
+    reg  [511:0] p_val;                // pair table slot used in this op
+    (* ram_style = "distributed" *) reg [16:0] r_off [0:255];      // r -> rg offset
+    (* ram_style = "distributed" *) reg [15:0] p_key [0:511];      // slot -> key (m, r)
+    (* ram_style = "distributed" *) reg [16:0] p_off [0:511];      // slot -> t offset
+    (* ram_style = "distributed" *) reg [16:0] row_roff [0:255];   // row -> rg offset
+    (* ram_style = "distributed" *) reg [16:0] row_toff [0:255];   // row -> t offset
+    (* ram_style = "distributed" *) reg [16:0] pr_roff [0:255];    // pair -> rg offset
+    wire [ 7:0] sd_bit   = 8'd1 << sd_i;
+    wire [ 7:0] sd_probe = sd_pos | (sd_bit - 8'd1);
+    wire [ 7:0] sd_next  = ($signed(sd_th) <= $signed(sd_s)) ? (sd_pos | sd_bit) : sd_pos;
+    wire [31:0] vr_w     = vr_ram[sd_pos[7:2]];
+    wire        r_hit    = r_val[sd_rv];
+    wire [16:0] r_off_q  = r_off[sd_rv];
+    wire        p_used   = p_val[sd_h];
+    wire [15:0] p_key_q  = p_key[sd_h];
+    wire [16:0] p_off_q  = p_off[sd_h];
+    wire [15:0] key_rl   = {sd_m, sd_rv};
+    wire        dd_new_r = (dd_st == DD_RL) && !r_hit;
+    wire        dd_new_p = (dd_st == DD_PR) && !p_used;
+    always @(posedge clk) begin
+        if (dd_new_r) r_off[sd_rv] <= r_next[16:0];
+        if (dd_new_p) begin
+            p_key[sd_h] <= sd_key;
+            p_off[sd_h] <= p_next[16:0];
+            pr_roff[k2[7:0]] <= cur_roff;
+        end
+        if (dd_st == DD_ST) begin
+            row_roff[dd_done[7:0]] <= cur_roff;
+            row_toff[dd_done[7:0]] <= cur_toff;
+        end
+    end
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            dd_st <= DD_IDLE; dd_done <= 0; df_wp <= 0; df_rp <= 0; df_n <= 0;
+            k1 <= 0; k2 <= 0; r_next <= 0; p_next <= 0; r_val <= 0; p_val <= 0;
+            sd_s <= 0; sd_th <= 0; sd_m <= 0; sd_pos <= 0; sd_rv <= 0; sd_i <= 0; sd_cmp <= 1'b0;
+            sd_key <= 0; sd_h <= 0; cur_roff <= 0; cur_toff <= 0;
+        end else if (start) begin
+            dd_st <= DD_IDLE; dd_done <= 0; df_wp <= 0; df_rp <= 0; df_n <= 0;
+            k1 <= 0; k2 <= 0; r_next <= 0; p_next <= 0; r_val <= 0; p_val <= 0;
+        end else begin
+            if (dd_push) df_wp <= df_wp + 2'd1;
+            df_n <= df_n + (dd_push ? 3'd1 : 3'd0) - ((dd_st == DD_ST) ? 3'd1 : 3'd0);
+            case (dd_st)
+                DD_IDLE: if (df_n != 3'd0) begin
+                    sd_m <= df_head[27:20];
+                    sd_s <= {{12{df_head[19]}}, df_head[19:0]};
+                    sd_pos <= 8'd0; sd_i <= 3'd7; sd_cmp <= 1'b0;
+                    dd_st <= DD_SRCH;
+                end
+                DD_SRCH: if (!sd_cmp) begin
+                    sd_th <= u_ram[sd_probe];
+                    sd_cmp <= 1'b1;
+                end else begin
+                    sd_pos <= sd_next;
+                    sd_cmp <= 1'b0;
+                    if (sd_i == 3'd0) dd_st <= DD_RV;
+                    else sd_i <= sd_i - 3'd1;
+                end
+                DD_RV: begin
+                    sd_rv <= vr_w[8 * sd_pos[1:0] +: 8];
+                    dd_st <= DD_RL;
+                end
+                DD_RL: begin
+                    if (r_hit) begin
+                        cur_roff <= r_off_q;
+                    end else begin
+                        r_val[sd_rv] <= 1'b1;
+                        cur_roff <= r_next[16:0];
+                        r_next <= r_next + {6'd0, N};
+                        k1 <= k1 + 9'd1;
+                    end
+                    sd_key <= key_rl;
+                    sd_h <= key_rl[8:0] ^ key_rl[15:7];   // (key ^ key >> 7) & 511
+                    dd_st <= DD_PR;
+                end
+                DD_PR: if (p_used && p_key_q == sd_key) begin
+                    cur_toff <= p_off_q;
+                    dd_st <= DD_ST;
+                end else if (!p_used) begin
+                    p_val[sd_h] <= 1'b1;
+                    cur_toff <= p_next[16:0];
+                    p_next <= p_next + {6'd0, N};
+                    k2 <= k2 + 9'd1;
+                    dd_st <= DD_ST;
+                end else begin
+                    sd_h <= sd_h + 9'd1;
+                end
+                DD_ST: begin
+                    dd_done <= dd_done + 9'd1;
+                    df_rp <= df_rp + 2'd1;
+                    dd_st <= DD_IDLE;
+                end
+                default: dd_st <= DD_IDLE;
+            endcase
+        end
+    end
+
+    // ur / um bytes: 8 banks of 32 so one 8-byte segment reads all 8 at once
+    reg  [ 4:0] wo_b;                  // byte segment index
+    wire [63:0] ur_word, um_word;
+    genvar ub;
+    generate for (ub = 0; ub < 8; ub = ub + 1) begin : g_ub
+        (* ram_style = "distributed" *) reg [7:0] urb [0:31];
+        (* ram_style = "distributed" *) reg [7:0] umb [0:31];
+        always @(posedge clk) begin
+            if (dd_new_r && k1[2:0] == ub) urb[k1[7:3]] <= sd_rv;
+            if (dd_new_p && k2[2:0] == ub) umb[k2[7:3]] <= sd_m;
+        end
+        wire [8:0] bi = {1'b0, wo_b, 3'b000} + ub;
+        assign ur_word[8*ub +: 8] = (bi < k1) ? urb[wo_b] : 8'd0;
+        assign um_word[8*ub +: 8] = (bi < k2) ? umb[wo_b] : 8'd0;
+    end endgenerate
+
+    // D block writer: after the last data / sum segment and the last row's
+    // dedup. Table words two at a time (WO_LO, WO_HI, then WO_EM sends), then
+    // the ur, um and count segments (WO_BYTES). A segment goes only when the
+    // previous cycle sent none and the writer has room for two.
+    localparam WO_IDLE = 3'd0, WO_LO = 3'd1, WO_HI = 3'd2, WO_EM = 3'd3,
+               WO_BYTES = 3'd4, WO_DONE = 3'd5;
+    reg  [ 2:0] wo_st;
+    reg  [ 1:0] wo_reg;                // table region: 0 row_rg, 1 row_t, 2 pairs
+    reg  [ 8:0] wo_i;                  // word in the region
+    reg  [ 9:0] wo_left;               // table words left
+    reg  [31:0] wo_lo, wo_hi;
+    reg  [ 1:0] wo_bp;                 // byte part: 0 ur, 1 um, 2 counts
+    wire [11:0] wo_m3  = {M[10:0], 1'b0} + M;
+    wire [ 9:0] wo_wp  = (wo_m3[9:0] + 10'd2) & 10'h3FE;   // Wp
+    wire [ 5:0] wo_mp8 = (M[8:0] + 9'd7) >> 3;            // Mp / 8
+    wire [16:0] wo_off = (wo_reg == 2'd0) ? row_roff[wo_i[7:0]] :
+                         (wo_reg == 2'd1) ? row_toff[wo_i[7:0]] : pr_roff[wo_i[7:0]];
+    wire [31:0] wo_word = (wo_reg == 2'd2 && wo_i >= k2) ? cfg_dd_beta :
+                          (((wo_reg == 2'd1) ? cfg_dd_b : cfg_dd_a) + {15'd0, wo_off});
+    wire        wo_can = !seg_valid && (seg_space >= 4'd2) && !data_emit && !sum_pend;
+    assign wo_fire = (wo_st == WO_EM || wo_st == WO_BYTES) && wo_can;
+    assign wo_data = (wo_st == WO_EM) ? {wo_hi, wo_lo} :
+                     (wo_bp == 2'd0) ? ur_word : (wo_bp == 2'd1) ? um_word :
+                     {23'd0, k2, 23'd0, k1};
+    wire        wo_last_i = (wo_reg != 2'd2) && (wo_i == M[8:0] - 9'd1);
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            wo_st <= WO_IDLE; wo_done <= 1'b0; wo_addr <= 0; wo_reg <= 0; wo_i <= 0; wo_left <= 0;
+            wo_lo <= 0; wo_hi <= 0; wo_bp <= 0; wo_b <= 0;
+        end else if (start) begin
+            wo_st <= WO_IDLE; wo_done <= 1'b0;
+        end else begin
+            case (wo_st)
+                WO_IDLE: if (lnd && cs_fin && seg_inflight == 4'd0 && !seg_valid &&
+                             {3'd0, dd_done} == M) begin
+                    wo_reg <= 2'd0; wo_i <= 9'd0; wo_left <= wo_wp;
+                    wo_addr <= cfg_btab_addr;
+                    wo_st <= WO_LO;
+                end
+                WO_LO, WO_HI: begin
+                    if (wo_st == WO_LO) wo_lo <= wo_word; else wo_hi <= wo_word;
+                    wo_left <= wo_left - 10'd1;
+                    if (wo_last_i) begin wo_reg <= wo_reg + 2'd1; wo_i <= 9'd0; end
+                    else wo_i <= wo_i + 9'd1;
+                    wo_st <= (wo_st == WO_LO) ? WO_HI : WO_EM;
+                end
+                WO_EM: if (wo_can) begin
+                    wo_addr <= wo_addr + 32'd8;
+                    if (wo_left == 10'd0) begin
+                        wo_st <= WO_BYTES; wo_b <= 5'd0;
+                        wo_bp <= (wo_mp8 == 6'd0) ? 2'd2 : 2'd0;
+                    end else begin
+                        wo_st <= WO_LO;
+                    end
+                end
+                WO_BYTES: if (wo_can) begin
+                    wo_addr <= wo_addr + 32'd8;
+                    if (wo_bp == 2'd2) begin
+                        wo_st <= WO_DONE; wo_done <= 1'b1;
+                    end else if ({1'b0, wo_b} == wo_mp8 - 6'd1) begin
+                        wo_b <= 5'd0; wo_bp <= wo_bp + 2'd1;
+                    end else begin
+                        wo_b <= wo_b + 5'd1;
+                    end
+                end
+                default: ;
+            endcase
+        end
+    end
+
+    // ------------------------------------------------------------------
     // op control
     // ------------------------------------------------------------------
     reg [3:0] fin_cnt;
@@ -754,6 +1005,7 @@ module npu_ewise (
             busy <= 1'b0; done <= 1'b0; fin_cnt <= 0;
             bca <= 0; bcb <= 0; keep_lut <= 0; btab <= 0; mode <= 0; M <= 0; N <= 0; NW <= 0; ls <= 0; rs <= 0;
             rsum <= 0; noy <= 0; a_once <= 0; b_once <= 0; c_once <= 0; lnf <= 0; lnc <= 0; xbw <= 0; ls2 <= 0; rs2 <= 0;
+            lnd <= 0;
         end else begin
             done <= 1'b0;
             if (start) begin
@@ -767,13 +1019,14 @@ module npu_ewise (
                 b_once <= (cfg_b_stride == 32'd0) && !cfg_flags[5];
                 c_once <= cfg_flags[10] && cfg_flags[9];
                 xbw    <= cfg_flags[11] && cfg_flags[9];
+                lnd    <= cfg_flags[13] && cfg_flags[8];
                 M <= cfg_m[11:0]; N <= cfg_n[11:0];
                 NW <= (cfg_n[11:0] + 12'd3) >> 2;
                 ls <= $signed(cfg_shift) > 0 ? cfg_shift[5:0] : 6'd0;
                 rs <= $signed(cfg_shift) > 0 ? 6'd0 : (6'd0 - cfg_shift[5:0]);
             end else if (busy) begin
                 if (cs_fin && seg_inflight == 0 && !seg_valid && wr_idle && rd_idle &&
-                    rqs == RQ_DONE && !rq_valid) begin
+                    rqs == RQ_DONE && !rq_valid && (!lnd || wo_done)) begin
                     fin_cnt <= fin_cnt + 4'd1;
                     if (fin_cnt == 4'd3) begin busy <= 1'b0; done <= 1'b1; end
                 end else fin_cnt <= 0;

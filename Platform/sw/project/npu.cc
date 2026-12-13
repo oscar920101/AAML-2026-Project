@@ -317,6 +317,7 @@ void ewise_write_regs(const NpuEwise& e) {
                          (e.no_y ? NPU_EW_NO_Y : 0u) | (e.chain ? NPU_EW_CHAIN : 0u) |
                          (e.chain && e.c_once ? NPU_EW_C_ONCE : 0u) |
                          (npu_ewise_x_bank_ok(e) ? NPU_EW_X_BANK | NPU_EW_X_BANK_B : 0u) |
+                         (e.ln_fuse && e.ln_dedup ? NPU_EW_LN_DEDUP : 0u) |
                          e.mode;
   NPU_REGW(0, e.a, e.a_stride);
   NPU_REGW(2, e.b, e.b_stride);
@@ -332,6 +333,11 @@ void ewise_write_regs(const NpuEwise& e) {
     NPU_REGW(NPU_R_MULT2, e.mult2, e.shift2);
     NPU_REGW(NPU_R_ZP2, e.zp2, e.act_min2);
     NPU_REGW(NPU_R_ACT_MAX2, e.act_max2, 0);
+  }
+  if (e.ln_fuse && e.ln_dedup) {  // after the writes above (they clear 23)
+    NPU_REGW(8, e.rows, e.dd_out);
+    NPU_REGW(11, e.row_sums, e.dd_a);
+    NPU_REGW(NPU_R_DD_B, e.dd_b, e.dd_beta);
   }
   g_npu_node_npu_only = true;
 }
@@ -358,6 +364,8 @@ void npu_ewise(const NpuEwise& e) {
   const bool inval_after =
       y_len ? npu_prepare_output(e.y, y_len, e.y_stride == (uint32_t)e.cols) : false;
   const bool s_inval_after = s_len ? npu_prepare_output(e.row_sums, s_len, true) : false;
+  const size_t d_len = (e.ln_fuse && e.ln_dedup) ? npu_ew_dd_bytes(e.rows) : 0;
+  const bool d_inval_after = d_len ? npu_prepare_output(e.dd_out, d_len, true) : false;
   uint64_t t1 = perf_get_mcycle64();
 
   ewise_write_regs(e);
@@ -377,6 +385,10 @@ void npu_ewise(const NpuEwise& e) {
   if (s_len) {
     if (s_inval_after) npu_cache_inval(e.row_sums, s_len);
     else add_clean(e.row_sums, s_len);
+  }
+  if (d_len) {
+    if (d_inval_after) npu_cache_inval(e.dd_out, d_len);
+    else add_clean(e.dd_out, d_len);
   }
   uint64_t t3 = perf_get_mcycle64();
   g_npu_busy_cycles += t2 - t1;

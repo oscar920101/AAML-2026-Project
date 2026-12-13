@@ -55,6 +55,8 @@
 #define NPU_R_ZP2 20
 #define NPU_R_ACT_MIN2 21
 #define NPU_R_ACT_MAX2 22
+#define NPU_R_DD_B 23       // EWISE LN_DEDUP: base of the t rows (A base: W_OFF, D: K)
+#define NPU_R_DD_BETA 24    // EWISE LN_DEDUP: beta row address
 #define NPU_NUM_REGS 32
 
 #define NPU_F_BIAS 1u
@@ -105,6 +107,7 @@ inline int npu_xb_words(int m, int k) { return ((m + 24) / 25) * ((k + 3) / 4); 
 #define NPU_EW_C_ONCE 1024u  // chain: row 0's C row for every row, read once
 #define NPU_EW_X_BANK 2048u  // chain: y also into the GEMM X banks (see NpuEwise::x_bank)
 #define NPU_EW_X_BANK_B 4096u  // with X_BANK: into region B (the driver always sets it)
+#define NPU_EW_LN_DEDUP 8192u  // with LN_FUSE: also the row dedup (see NpuEwise::ln_dedup)
 #define NPU_EW_MIN_COLS_SUMS_AND_Y 5
 #define NPU_EW_MAX_ROWS 4095
 #define NPU_EW_MAX_COLS 512   // row buffers: 128 words per slot (round 43)
@@ -192,7 +195,28 @@ struct NpuEwise {
   // row stride) skips reading X (X_KEEP + X_REGB). Used only when
   // npu_ewise_x_bank_ok().
   bool x_bank = false;
+  // fused LayerNorm with NPU_EW_LN_DEDUP (rows <= 256): lut has 1600 entries
+  // (+ 256 r thresholds U and 256 r values Vr), and the NPU also numbers the
+  // distinct r (ri) and (m, r) pairs (pi) of the rows in order of first
+  // appearance and writes the D block (npu_ew_dd_bytes(rows) bytes, 8-byte
+  // aligned) to dd_out: row_rg[i] = dd_a + ri(i) * cols, row_t[i] = dd_b +
+  // pi(i) * cols, pair_rg[p] = dd_a + ri(pair p) * cols (dd_beta from p =
+  // k2 on), ur, um, k1, k2.
+  bool ln_dedup = false;
+  void* dd_out = nullptr;
+  const int8_t* dd_a = nullptr;
+  const int8_t* dd_b = nullptr;
+  const int8_t* dd_beta = nullptr;
 };
+// LN_DEDUP's D block for M rows (npu_ewise.v): Wp address words (uintptr_t,
+// 32-bit on the board) of row and pair tables (row_rg[M], row_t[M],
+// pair_rg[Wp - 2M]), then ur[Mp], um[Mp] bytes and u32 k1, k2.
+constexpr int npu_ew_dd_words(int m) { return (3 * m + 2) & ~1; }
+constexpr int npu_ew_dd_mp(int m) { return (m + 7) & ~7; }
+constexpr size_t npu_ew_dd_ur(int m) { return sizeof(uintptr_t) * (size_t)npu_ew_dd_words(m); }
+constexpr size_t npu_ew_dd_um(int m) { return npu_ew_dd_ur(m) + (size_t)npu_ew_dd_mp(m); }
+constexpr size_t npu_ew_dd_cnt(int m) { return npu_ew_dd_um(m) + (size_t)npu_ew_dd_mp(m); }
+constexpr size_t npu_ew_dd_bytes(int m) { return npu_ew_dd_cnt(m) + 8u; }
 // The conditions for NpuEwise::x_bank (chain, Y written, rows <= the GEMM's
 // M, cols a multiple of 8 within the GEMM's K range).
 inline bool npu_ewise_x_bank_ok(const NpuEwise& e) {

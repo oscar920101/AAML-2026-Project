@@ -30,6 +30,13 @@
 // distinct value, and x * rg and xs + t read their rows through the NPU's B
 // row table. Every element is still the same op on the same operands.
 //
+// Row sharing on the NPU (LN_DEDUP): with the fused first launch, the NPU
+// also finds r from each SQD row sum (a step table U / Vr built here from
+// r_direct and checked against it for every row sum), numbers the distinct r
+// and (m, r) pairs as the loop below does, and writes the row tables, ur and
+// um itself (npu_ewise.v), so the CPU loop and the write-back of its tables
+// are gone. -DNPU_DISABLE_LN_HWDEDUP keeps the CPU loop.
+//
 // Residual ADD (version 2): when x = ADD(a, b) is used only by the LayerNorm,
 // the model rewrite folds that ADD in too. The op then computes x itself, and
 // the NPU writes the row sums of x while it writes x (EWISE row sums), so the
@@ -44,6 +51,8 @@
 #include "layer_norm.h"
 
 #include <string.h>
+
+#include <initializer_list>
 
 #include "fast_reduce.h"
 #include "npu.h"
@@ -101,6 +110,9 @@ struct OpData {
   // ADD and SQD on the NPU, row sharing and r_direct.
   bool fuse;
   NpuEwise ew_fuse;
+  // fuse with the row dedup on the NPU (NPU_EW_LN_DEDUP): ew_fuse's lut has
+  // U (r thresholds) and Vr (r values) appended
+  bool hw_dedup;
   // Chained last steps (NPU_EW_CHAIN): y = ADD(MUL(x, rg), t) in one launch,
   // xs stays on chip. LUT: LA, LB of the MUL; LA2, LB2 of the ADD.
   bool chain;
@@ -152,6 +164,42 @@ TfLiteStatus MeanTable(TfLiteContext* context, int inner, const Quant& in, const
 }
 
 inline size_t AlignUp(size_t n) { return (n + 31) & ~(size_t)31; }
+
+// r of an SQD row sum s as the NPU's LN_DEDUP finds it: an 8-step search for
+// pos = #{k : U[k] <= s} (U sorted), then Vr[pos].
+inline uint8_t RFromSteps(const int32_t* U, const uint8_t* Vr, int32_t s) {
+  int pos = 0;
+  for (int i = 7; i >= 0; --i) {
+    const int bit = 1 << i;
+    if (U[pos | (bit - 1)] <= s) pos |= bit;
+  }
+  return Vr[pos];
+}
+
+// U, Vr for LN_DEDUP from r_direct (r of s = rd[clamp(s, lo, hi) - lo]): U
+// holds the sums where r changes (at most 255), Vr the r from each of them
+// on. Returns false (no NPU dedup) if r changes more than 255 times or the
+// table disagrees with rd for any row sum the NPU can produce (20-bit signed).
+bool BuildRSteps(const MeanTailTable& t, const int8_t* rd, int32_t* U, uint8_t* Vr) {
+  const int32_t lo = t.lo, hi = t.hi;
+  if (t.direct_len != hi - lo + 1) return false;
+  int nb = 0;
+  Vr[0] = (uint8_t)rd[0];
+  for (int32_t s = lo + 1; s <= hi; ++s) {
+    if (rd[s - lo] == rd[s - 1 - lo]) continue;
+    if (nb == 255) return false;
+    U[nb] = s;
+    Vr[++nb] = (uint8_t)rd[s - lo];
+  }
+  for (int k = nb; k < 256; ++k) U[k] = INT32_MAX;
+  for (int k = nb + 1; k < 256; ++k) Vr[k] = Vr[nb];
+  const int32_t smin = -(1 << 19), smax = (1 << 19) - 1;
+  for (int32_t s : {smin, smax, lo - 1, hi + 1})
+    if (RFromSteps(U, Vr, s) != (uint8_t)rd[(s < lo ? lo : (s > hi ? hi : s)) - lo]) return false;
+  for (int32_t s = lo; s <= hi; ++s)
+    if (RFromSteps(U, Vr, s) != (uint8_t)rd[s - lo]) return false;
+  return true;
+}
 
 TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
   auto* d = static_cast<OpData*>(node->user_data);
@@ -258,21 +306,27 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
                   npu_binary_supported(kStepOp[kAddY], d->p[kAddY]);
 
   d->fuse = false;
+  d->hw_dedup = false;
 #ifndef NPU_DISABLE_LN_FUSE
   if (d->add && d->ew_add_ok && d->ew_ok[kSqd] && d->share_rows && d->r_direct != nullptr &&
       d->ew_add.mode == NPU_EW_MODE_ADD && d->ew_add.b_rows == nullptr &&
       d->ew_add.rows == R && d->ew_add.cols == C && d->ew_add.y_stride == (uint32_t)C &&
       C >= NPU_EW_MIN_COLS_SUMS_AND_Y && C <= NPU_EW_MAX_COLS) {
     // LUT: LA, LB of the ADD; LA2, LB2 of the SQD; T[k] = steps[k + 1] of
-    // MEAN(x) (T[255] = INT32_MAX)
-    uint8_t* raw = static_cast<uint8_t*>(mc->AllocatePersistentBuffer(1280 * 4 + 32));
+    // MEAN(x) (T[255] = INT32_MAX); with the NPU dedup also U and Vr
+    uint8_t* raw = static_cast<uint8_t*>(mc->AllocatePersistentBuffer(1600 * 4 + 32));
     TF_LITE_ENSURE(context, raw != nullptr);
     int32_t* lut = reinterpret_cast<int32_t*>(((uintptr_t)raw + 31) & ~(uintptr_t)31);
     memcpy(lut, d->ew_add.lut, 512 * sizeof(int32_t));
     memcpy(lut + 512, d->ew[kSqd].lut, 512 * sizeof(int32_t));
     for (int k = 0; k < 255; ++k) lut[1024 + k] = d->mean_x->steps[k + 1];
     lut[1024 + 255] = INT32_MAX;
-    npu_cache_clean(lut, 1280 * sizeof(int32_t));
+#ifndef NPU_DISABLE_LN_HWDEDUP
+    d->hw_dedup = R <= NPU_EW_MAX_TABLE_ROWS &&
+                  BuildRSteps(*d->mean_sq, d->r_direct, lut + 1280,
+                              reinterpret_cast<uint8_t*>(lut + 1536));
+#endif
+    npu_cache_clean(lut, (d->hw_dedup ? 1600 : 1280) * sizeof(int32_t));
     NpuEwise& e = d->ew_fuse;
     e = d->ew_add;
     e.lut = lut;
@@ -406,6 +460,16 @@ static_assert(NPU_EW_MAX_TABLE_ROWS <= 256, "dedup indices are 8 bits");
 // followed by the chained t launch's C entries.
 alignas(32) uintptr_t g_ln_tabs[4 * NPU_EW_MAX_TABLE_ROWS];
 
+TfLiteStatus TailFromTables(const OpData& d, const int8_t* x, const int8_t* gamma,
+                            const int8_t* beta, const int8_t* ur, const int8_t* um,
+                            const uintptr_t* row_rg, const uintptr_t* row_t,
+                            const uintptr_t* pair_rg, int k1, int k2, int8_t* a, int8_t* b,
+                            int8_t* c, int8_t* y);
+
+// The LN_DEDUP D block of the fused launch (npu.h): written by the NPU,
+// read by the CPU (k1, k2) and by the launches after it.
+alignas(32) uint8_t g_ln_dd[(npu_ew_dd_bytes(NPU_EW_MAX_TABLE_ROWS) + 31) & ~(size_t)31];
+
 // rg, xs, ms, t and y with row sharing (see the header comment). m, r: [R];
 // a, b, c: [R, C] buffers.
 // r: [R], or nullptr to compute it here from the row sums of sq (d.r_direct).
@@ -506,7 +570,18 @@ TfLiteStatus SharedRowsTail(const OpData& d, uint8_t* scratch, const int8_t* x,
   npu_note_cpu_write(g_ln_tabs, (size_t)(d.chain_t ? 2 * R + 2 * k2 : 3 * R) * sizeof(uintptr_t));
   STEP_INFO(g_ln_steps, "k1", k1);
   STEP_INFO(g_ln_steps, "k2", k2);
+  return TailFromTables(d, x, gamma, beta, ur, um, row_rg, row_t, pair_rg, k1, k2, a, b, c, y);
+}
 
+// rg, t and y from the row-sharing tables (ur, um: k1 / k2 values; row_rg,
+// row_t: R entries each, row_t right after row_rg; pair_rg: k2 entries, then
+// beta at [k2] for the chained t launch).
+TfLiteStatus TailFromTables(const OpData& d, const int8_t* x, const int8_t* gamma,
+                            const int8_t* beta, const int8_t* ur, const int8_t* um,
+                            const uintptr_t* row_rg, const uintptr_t* row_t,
+                            const uintptr_t* pair_rg, int k1, int k2, int8_t* a, int8_t* b,
+                            int8_t* c, int8_t* y) {
+  const int R = d.rows, C = d.cols;
   const int32_t k1_dims[2] = {k1, C}, k1_col[2] = {k1, 1};
   const int32_t k2_dims[2] = {k2, C}, vec_dims[1] = {C};
   const RuntimeShape rg_shape(2, k1_dims), ur_shape(2, k1_col);
@@ -602,6 +677,10 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
     e.a = x; e.a_const = npu_is_model_const(x);
     e.b = bd; e.b_const = npu_is_model_const(bd);
     e.y = xb; e.row_sums = sums;
+    if (d.hw_dedup) {  // the NPU also does the row dedup: D block in g_ln_dd
+      e.ln_dedup = true;
+      e.dd_out = g_ln_dd; e.dd_a = a; e.dd_b = b; e.dd_beta = beta;
+    }
     npu_ewise_counted(e);
     STEP_INFO(g_ln_steps, "fb", 0);
     STEP_MARK(g_ln_steps);  // 1: x = ADD(a, b), m and the SQD row sums
@@ -609,6 +688,19 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
     STEP_MARK(g_ln_steps);  // 3
     STEP_MARK(g_ln_steps);  // 4
     STEP_INFO(g_ln_steps, "sh", 1);
+    if (d.hw_dedup) {
+      uint32_t cnt[2];
+      memcpy(cnt, g_ln_dd + npu_ew_dd_cnt(R), sizeof(cnt));
+      const int k1 = (int)cnt[0], k2 = (int)cnt[1];
+      STEP_INFO(g_ln_steps, "k1", k1);
+      STEP_INFO(g_ln_steps, "k2", k2);
+      STEP_MARK(g_ln_steps);  // 5: dedup (k1, k2 from the D block)
+      const uintptr_t* tabs = reinterpret_cast<const uintptr_t*>(g_ln_dd);
+      return TailFromTables(d, xb, gamma, beta,
+                            reinterpret_cast<const int8_t*>(g_ln_dd + npu_ew_dd_ur(R)),
+                            reinterpret_cast<const int8_t*>(g_ln_dd + npu_ew_dd_um(R)), tabs,
+                            tabs + R, tabs + 2 * R, k1, k2, a, b, c, y);
+    }
     return SharedRowsTail<true>(d, scratch, xb, gamma, beta, m, nullptr, sums, a, b, c, y);
   }
   if (d.add) {
