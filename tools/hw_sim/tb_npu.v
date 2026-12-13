@@ -98,7 +98,7 @@ module tb_npu;
     always @(posedge clk) begin
         coh_ack <= coh_req && !coh_ack && (STALL ? (($random & 3) == 0) : 1);
         if (coh_req && coh_ack) begin
-            inv_done[coh_line[17:0]] = 1'b1;   // NLINES = 2^18
+            inv_done[coh_line & (NLINES - 1)] = 1'b1;   // line within MEM_SIZE
             coh_reqs = coh_reqs + 1;
         end
     end

@@ -55,6 +55,7 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
 | 42 | 2026-12-13 | exp/gemm-timing | Timing only: GEMM drain's last-group test kept in a register (`d_lastg`, set at start from N and when a group ends) instead of the `dg == NG − 1` compare in front of `do_pop`; `xv` copied per DSP (keep); `xo` to the rows in two levels (5 copies, then one per row). | 51,838,035 (545 ms) | 95 MHz | +0.353 ns fresh clone (WHS +0.006 ns) | 5/5 PASS, cycles as round 41 (+666, 0.001%); hw_sim 106/106 (STALL 0 and 1), STALL 0 cycles identical to round 41 in all 106 cases; RERUN_OK (4 runs, 545 ms). Worst path now a GEMM row's control register → DSP CEP / OPMODE. Merged into main 2026-12-13 (user's request). |
 | 43 | 2026-12-13 | exp/bram-trim | BRAM only: EWISE row buffers a/b/x 1024 → 256 words and c 2048 → 512, ROWOP row buffer 1024 → 256, GEMM bias banks 2048 → 1024 each; limits EWISE / ROWOP cols ≤ 512, GEMM N ≤ 2048 (`npu.h`; larger shapes go to the CPU); `npu_copy_bytes` checks rows ≤ 4095. Built on round 42. | 51,846,665 (545 ms) | 95 MHz | +0.141 ns fresh clone (WHS +0.007 ns) | 5/5 PASS. BRAM 111.5 → 106 tiles. hw_sim 108/108 (STALL 0 and 1; round 42's RTL on the same tests gives the same cycles in all 108 cases); host sim 5/5, NPU launch counts unchanged; `compare_models.sh 100` IDENTICAL; RERUN_OK (4 runs, 545 ms). Cycles +8,630 vs round 42 come from the software (its build on round 42's bitstream: 51,848,113). WNS below the +0.25 ns target: worst path GEMM `c_waddr` → W bank 15 read address (route only, placement moved). Merged into main 2026-12-13 (user's request). |
 | 44 | 2026-12-13 | exp/waddr-fanout | Timing only: GEMM W bank read address copied per bank (`wa_cp[0..15]`, keep), each loaded with `sq_wbase + sq_k[11:2]` every cycle without an enable (a W word read while `c_valid` = 0 is never used); `c_waddr` removed. Built on round 43. | 51,845,866 (545 ms) | 95 MHz | +0.297 ns fresh clone (WHS +0.008 ns) | 5/5 PASS, cycles as round 43 (−799, software layout noise). `wa_cp` → W bank +6.652 ns, into `wa_cp` +2.235 ns (round 43: `c_waddr` → bank 15 +0.141 ns); new worst path CPU `npu_funct7_r` → NPU `regs`. hw_sim 108/108 (STALL 0 and 1, cycles equal to round 43 in every case); RERUN_OK (4 runs, 545 ms). LUT +1,444 (GEMM row capture, synthesis moved; `wa_cp` itself 10 LUTs), FF +625, BRAM 106 and DSP 240 unchanged. Merged into main 2026-12-13 (user's request). |
+| 45 | 2026-12-13 | exp/ffn-xbank | FFN 1 → FFN 2 on chip: X bank region B (one RAMB36 per row, words 3072–4095; reset-and-OR read); GEMM `X_REGB` (flags[3]) reads X from region B, `Y_XBANK` (flags[4], with X_REGB, packed) also writes each output segment into region A; EWISE chain `X_BANK_B` (flags[12]). Driver: two X records (A, B); LayerNorm's X bank output goes to B, an FC on B puts its Y into A, FFN 2 uses X_KEEP. | 49,544,555 (521 ms) | 95 MHz | +0.275 ns fresh clone (WHS +0.007 ns) | 5/5 PASS, −4.4% (main 545 ms). FFN 2 401,013 → 336,951 cycles (7 per inference). BRAM 106 → 131 (97%), LUT 53,746. hw_sim 125/125 (STALL 0 and 1); host sim X_KEEP 125 → 160; `compare_models.sh 100` IDENTICAL; on / off (`NPU_DISABLE_FFN_XBANK`) identical on 100 random inputs; RERUN_OK. Local experiment, not merged. |
 
 ## Notes
 
@@ -1213,7 +1214,65 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
     16.2 K → 14.7 K for no logic change). BRAM 106, DSP 240. Board
     (`bits/r44_95.bit`): 5/5 PASS, 51,845,866 cycles (round 43 51,846,665),
     545 ms; RERUN_OK (4 runs, 545 ms).
-- Findings 2026-12-13 (not implemented): FFN 1 → FFN 2 on chip.
+- Round 45 (FFN 1 → FFN 2 on chip, exp/ffn-xbank, on top of round 44;
+  option B' of the findings below).
+  - **Profile first (main 6d13fb4, `bits/r44_95.bit`).** OP_PROFILE sample
+    1 (`logs/runs/final_prof_main_6d13.log`): 10.29 M; FULLY_CONNECTED 38
+    calls 7.49 M (72.7%, NPU 7.36 M), LayerNorm 1.82 M. GEMM trace
+    (`logs/h8_gemm_trace.diff` on a throwaway copy,
+    `logs/runs/final_gdbg_6d13.log`): FFN 2 (125×2048×512) 401,013 cycles,
+    7 per inference; compute alone 160 tiles × 2048 = 327,680; its W stream
+    about 266 K (the M = 1 2048×512 FC: 266,026). So about −0.49 M per
+    inference if X stays on chip.
+  - **X banks.** Each row's X bank gets region B (words 3072..4095, one
+    RAMB36) next to region A (0..2559). The read word is the OR of the
+    three RAMs, each RAM's output latch reset to 0 when the address selects
+    another one (block RAM synchronous output reset; a prototype synthesized
+    to 3 RAMB36 + 1 RAMB18, 34 LUTs, no FF, `proto_xbank/`), so the read
+    path is no deeper than the old 2 to 1 mux: X bank → `xv` +0.702 ns
+    (round 44) → +0.700 ns.
+  - **GEMM.** `X_REGB` (flags[3], only with X_KEEP): the tile sequencer's X
+    base is 3072. `Y_XBANK` (flags[4], only with X_REGB, packed): the drain
+    keeps each row's bank (dr) and word (slot dp·ceil(N/4) + 4g, + 2 for
+    the second segment) with the segment metadata, and at each segment
+    writes word 0, then word 1 in the next cycle if the segment has more
+    than 4 bytes (no write past the slot for any N). The X bank write port
+    takes it as a third source (no X load with X_KEEP; EWISE only while the
+    GEMM is idle). The op waits for the last word before `done`.
+  - **EWISE.** Chain `X_BANK_B` (flags[12]): the X bank writes start at
+    3072.
+  - **Driver (`npu.cc`).** `g_gemm_x[2]`: region A (X loads, Y_XBANK) and
+    B (EWISE x_bank, which now always sets X_BANK_B). A GEMM keeps X from B
+    if that record matches, else from A. With X from B, packed, N in the K
+    range and ceil(M/25)·ceil(N/4) ≤ 2560 it sets Y_XBANK and records Y as
+    region A's X. A GEMM's Y now drops every record whose X memory it
+    overlaps (both regions). Q / K / V / FFN 1 all read B and set Y_XBANK;
+    only FFN 2 reuses it. `-DNPU_DISABLE_FFN_XBANK` turns Y_XBANK off.
+  - **Checks.** Host sim 5/5: X_KEEP 125 → 160 (+7 per inference), 95 from
+    region B, 95 Y_XBANK (`logs/r45_host_stats.log`); `compare_models.sh
+    100` IDENTICAL; the same model with and without
+    `NPU_DISABLE_FFN_XBANK` gives identical outputs on 100 random inputs
+    (X_KEEP 3200 vs 2500). hw_sim: 17 new cases (`gen_xregb`, 200–216:
+    region A holding another X; chain into B → FFN 1-like with N = 2048
+    (all 2560 words) → K = 2048 X_KEEP on A; B untouched by A writes; a
+    load then X_KEEP; Y_XBANK ignored in plain mode and without X_REGB; M =
+    37 / 50 with N = 1001 / 1006), 125 in all, test memory 8 → 16 MB. The
+    first run reported false coherence errors above 8 MB: the TB indexed
+    its line table with `coh_line[17:0]` (written for 8 MB); fixed to
+    `coh_line & (NLINES - 1)` and rerun: 125/125 with STALL 0 and 1
+    (`logs/hwsim_r45_s{0,1}.log`, 110 min each); with STALL 0 the 108
+    old cases take the same cycles as round 44, case 110 (the N = 2048
+    Y_XBANK) 332,048.
+    Fresh clone `fc_r45` (`logs/timing_r45/`): WNS +0.275 ns, WHS +0.007
+    ns; worst CPU EX `pc_valid` → I-cache FSM, then a row's `upd3` → DSP
+    CEP +0.331; X bank → `xv` +0.700, X bank write port +1.092, drain words
+    `dx_*` +1.843. BRAM 131 / 135, LUT 53,746 (84.8%), FF 55,970. Board
+    (`bits/r45_95.bit`): 5/5 PASS, 49,544,555 cycles, **521 ms** (main 545
+    ms, −4.4%); RERUN_OK (4 runs, 521 ms). GEMM trace
+    (`logs/runs/final_gdbg_r45.log`): FFN 2 336,951 cycles (−64 K each),
+    FFN 1 and Q / K / V unchanged.
+- Findings 2026-12-13 (implemented in round 45, option B'): FFN 1 → FFN 2
+  on chip.
   - **Gain (estimate, from the GEMM trace of fd7f430,
     `logs/runs/final_gdbg_fd7f.log`).** No op sits between the two FFN FCs:
     FFN 1's output is FFN 2's input. Per inference, 7 FFNs have M = 125.

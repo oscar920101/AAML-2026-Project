@@ -44,9 +44,10 @@ bit-exact with the golden outputs.
 | + chained LayerNorm last steps (EWISE `CHAIN`), D-cache timing rewrite | 10.8 M | `x·rg` and `xs + t` in one launch, xs on chip (round 38) |
 | + GEMM `X_KEEP` (Q/K/V FCs adjacent, model pass 10), `β − m·rg` as one chain (`C_ONCE`), faster dedup | 10.6 M | X loaded once for the three projections; ms on chip (round 39) |
 | + LayerNorm output also written into the GEMM X banks (EWISE `X_BANK`) | 10.4 M | the FC after each LayerNorm (Q, V, FFN 1) skips reading X (round 41) |
+| + FFN 1 output also written into the X banks (GEMM `Y_XBANK`, new region B) | 9.9 M | FFN 2 skips reading its 256 KB X: 401 K → 337 K cycles each, 7 per inference (round 45) |
 
 Full board run of the submission (8,000,000-byte arena, unmodified
-`build_SoC.tcl`, **95 MHz**, WNS +0.297 ns / WHS +0.008 ns, built from a
+`build_SoC.tcl`, **95 MHz**, WNS +0.275 ns / WHS +0.007 ns, built from a
 fresh clone with `make prog`). An earlier version (round 27) met 100 MHz
 with +0.031 ns (64.3 M cycles, 0.643 s); 95 MHz was chosen for timing
 margin.
@@ -97,7 +98,7 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
 | `npu_requant.v` | Bit-exact TFLM `MultiplyByQuantizedMultiplier` + zero point + clamp (9 stages) |
 | `npu_axi_rd.v` | Read requests {addr, len, tag} → AXI bursts (≤256 beats, no 4 KB crossing); unaligned starts are re-packed |
 | `npu_axi_wr.v` | Byte segments {addr, ≤8 bytes} → AXI writes with strobes. Consecutive segments of one 32-byte line are merged into one burst (≤8 beats; flushed when the line is full, the next segment does not continue it, or after 15 idle cycles). Asks the D-cache to invalidate each line before writing it |
-| `npu_ram.v` | BRAM wrappers, X bank (2048+512 words), GEMM DSP cell (`npu_mac2`, a DSP48E1 instance) |
+| `npu_ram.v` | BRAM wrappers, X bank (region A 2048+512 words, region B 1024 words), GEMM DSP cell (`npu_mac2`, a DSP48E1 instance) |
 
 ### GEMM (op 1)
 `Y = clamp(MBQM(sum_k (X+x_off)(W+w_off) + bias) + zp)`, with W either
@@ -124,9 +125,26 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
   cycle, as before. Channel c of a group sits in W bank 2c.
 * Normal W is double-buffered per group (16 banks); transposed W is loaded
   once.
+* X bank regions: each of the 25 X banks has region A (words 0..2559,
+  2048 + 512 words; X loads go here) and region B (words 3072..4095, one
+  RAMB36; written by EWISE `X_BANK`). An M×K X takes ceil(M/25)·ceil(K/4)
+  words of a region. The three RAMs' output latches are reset to 0 when a
+  read selects another RAM (the block RAM's own synchronous reset), so the
+  read word is their OR: no wider mux than the old 2 to 1 (X bank → `xv`
+  stayed at +0.70 ns).
 * X_KEEP (flag 4): X is not read; the X banks still hold the X of the last
-  GEMM that read it, or the y of the last EWISE launch with `X_BANK` (see
-  below), which must have had the same M and K. The driver sets it when that GEMM had the same X address, row
+  GEMM that read it, the y of the last EWISE launch with `X_BANK` (see
+  below) or the Y of a GEMM with `Y_XBANK`, which must have had the same M
+  and K. X_REGB (flag 8, with X_KEEP): X from region B.
+* Y_XBANK (flag 16, with X_REGB, packed mode): each output segment also goes
+  into region A, row t in bank t % 25 at (t / 25)·ceil(N/4) + 4g + 2h (h =
+  the row's first or second segment of group g), one word per cycle; the
+  second word only if the segment has more than 4 bytes, so no N writes
+  past its slot. The X bank write port is free then (X_KEEP: no X load;
+  EWISE only writes while the GEMM is idle). The driver sets it for an FC
+  whose X comes from region B when ceil(M/25)·ceil(N/4) ≤ 2560, and then
+  records Y as region A's X (M = M, K = N): FFN 2 uses X_KEEP on it. Q / K /
+  V also get it (their Y is not reused, but it costs nothing). The driver sets it when that GEMM had the same X address, row
   stride, M and K and nothing that may have written memory ran since (a CPU
   kernel, a declared CPU store, an EWISE / ROWOP launch, a raw GEMM launch,
   or a GEMM whose output overlaps its X). Used by the Q / K / V projections
@@ -210,19 +228,22 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
   input C is never written (model rewrite pass 9).
 
 ### Resources and timing (post-route, 95 MHz submission)
-* The NPU uses 24.7 K LUT, 22.0 K FF, 72 RAMB36, 30 RAMB18 and 236 DSPs
-  (GEMM 15.1 K LUT / 208 DSP, EWISE 4.6 K / 20, ROWOP 3.3 K / 8); with the
-  CPU's 4 that is all 240 DSPs of the device (106 of 135 BRAM tiles;
-  53.4 K of 63.4 K LUTs in the whole design). Round 43 sized the EWISE and
+* The NPU uses 25.0 K LUT, 25.1 K FF, 97 RAMB36, 30 RAMB18 and 236 DSPs
+  (GEMM 15.5 K LUT / 208 DSP, EWISE 4.5 K / 20, ROWOP 3.3 K / 8); with the
+  CPU's 4 that is all 240 DSPs of the device (131 of 135 BRAM tiles;
+  53.7 K of 63.4 K LUTs in the whole design). Round 45 added X bank region
+  B (25 RAMB36). Round 43 sized the EWISE and
   ROWOP row buffers for 512 columns (128 words per slot; the model's widest
   EWISE / ROWOP row is 512 / 125) and the GEMM bias banks for N ≤ 2048:
   −5.5 tiles (111.5 → 106), no cycle changes. Larger shapes go to the CPU. Packed GEMM added about 8 K
   LUTs (wrap counters, wider row capture and drain FIFO) and 8 RAMB36
   (16 W banks).
-* The submission runs at 95 MHz: WNS +0.297 ns with the course's unmodified
+* The submission runs at 95 MHz: WNS +0.275 ns with the course's unmodified
   `build_SoC.tcl` (which must not be changed), built from a fresh clone;
-  the worst path is the CPU's NPU command register → the NPU register file
-  (`npu_funct7_r` → `regs`), then the CPU D-cache (+0.321 ns). Round 44
+  the worst path is in the CPU (EX `pc_valid` → I-cache FSM), then a GEMM
+  row's `upd3` → DSP CEP (+0.331 ns). Round 45 (X bank region B, BRAM 97%)
+  kept X bank → `xv` at +0.70 ns. Round 44 had +0.297 ns (worst path the
+  CPU's NPU command register → the NPU register file). Round 44
   (timing only) gave each of the 16 W banks its own copy of the read
   address (`wa_cp`, keep, loaded every cycle without an enable): round 43's
   worst path was the single `c_waddr` register driving all 16 banks, spread
@@ -632,7 +653,7 @@ and the CPU alone about 0.55 M.
 
 * **Clock:** allowed in 5 MHz steps via `PLATFORM_CLOCK_HZ` in
   `Platform/sw/app/platform_config.h`. Slack must stay ≥ 0. The submission
-  runs at 95 MHz (+0.297 ns from a fresh clone); an earlier version met
+  runs at 95 MHz (+0.275 ns from a fresh clone); an earlier version met
   100 MHz (+0.031 ns) but with little margin, and builds vary by about ±0.3 ns
   (section 2). Any negative slack zeroes the basic score, so check a fresh
   clone (`tools/hw_build_only.sh`) before raising the clock.
