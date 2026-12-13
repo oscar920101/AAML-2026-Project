@@ -328,7 +328,7 @@ void npu_copy_bytes(void* dst, const void* src, size_t n) {
 #ifndef NPU_DISABLE_EWISE
   const int kCols = NPU_EW_MAX_COLS;
   const size_t rows = n / kCols;
-  if (n >= 8192) {
+  if (n >= 8192 && rows <= NPU_EW_MAX_ROWS) {  // larger copies: memcpy below
     ensure_copy_lut();
     NpuEwise e;
     e.a = (const int8_t*)src; e.a_stride = kCols; e.a_bcast = false;

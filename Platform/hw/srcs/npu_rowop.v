@@ -2,7 +2,8 @@
 // =============================================================================
 // npu_rowop.v -- row-wise int8 engine: SOFTMAX and ROWSUM (op 3)
 //
-// Input X[r*xs + c], r < M (<= 4095), c < N (1..2048). Tables loaded from
+// Input X[r*xs + c], r < M (<= 4095), c < N (1..512; the row buffer holds
+// 128 words per slot). Tables loaded from
 // LUT_ADDR: E = words 0..255, S = words 256..511 (int32).
 //
 // mode 0 SOFTMAX (TFLM int8 softmax, bit-exact with fast_softmax.cc):
@@ -59,7 +60,7 @@ module npu_rowop (
     reg        rowsum;
     reg        remap;      // input bytes go through G
     reg [11:0] M;          // rows
-    reg [11:0] N;          // cols (1..2048)
+    reg [11:0] N;          // cols (1..512)
     reg [ 9:0] NW;         // words per row  = ceil(N/4)
     reg [ 9:0] NWm1;       // NW - 1
     reg [10:0] NP;         // pairs per row  = ceil(N/2)
@@ -162,8 +163,11 @@ module npu_rowop (
     reg [31:0] buf_wd;
     wire [31:0] buf_rd;
     reg  [ 9:0] buf_ra;
-    npu_sdp_ram #(.DEPTH(1024), .AW(10)) u_buf (
-        .clk(clk), .we({4{buf_we}}), .waddr(buf_wa), .wdata(buf_wd), .raddr(buf_ra), .rdata(buf_rd));
+    // 2 slots x 128 words (N <= 512): slot bit and word bits [6:0] (the higher
+    // word bits are 0)
+    npu_sdp_ram #(.DEPTH(256), .AW(8)) u_buf (
+        .clk(clk), .we({4{buf_we}}), .waddr({buf_wa[9], buf_wa[6:0]}), .wdata(buf_wd),
+        .raddr({buf_ra[9], buf_ra[6:0]}), .rdata(buf_rd));
 
     // Row max, two pipeline stages (timing):
     //   stage 1: max of the valid bytes of an incoming row word -> lw_max

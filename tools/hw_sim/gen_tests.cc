@@ -211,7 +211,7 @@ static int gen_lnf(FILE* fc, FILE* fe, std::uniform_int_distribution<int>& b8) {
       {  1, 512, -1, 0, 0, 0, 0, 1},   // one row
       {  2,   5, -1, 0, 0, 0, 0, 0},   // shortest rows
       {300,   8, -1, 0, 0, 1, 0, 4},   // many short rows (search back to back)
-      {  3, 2048, -1, 0, 0, 0, 1, 0},  // longest rows
+      {  3,  512, -1, 0, 0, 0, 1, 0},  // longest rows (NPU_EW_MAX_COLS)
       { 40,  64, -1, 0, 0, 0, 0, 2},   // m = 127 everywhere
       { 40,  64, -1, 0, 0, 0, 0, 3},   // m = -128 everywhere
   };
@@ -407,14 +407,14 @@ static int gen_chain(FILE* fc, FILE* fe, std::uniform_int_distribution<int>& b8)
       {1,   1, 512, false, -1, 0, 0, 0, 0, 0, 1, 0, 1, 0},     // one row
       {0, 256,  64, false, -1, 0, 0, 0, 1, 0, 5, 0, 256, 1},   // max rows
       {1, 256,   5, false, -1, 0, 0, 0, 0, 0, 7, 1, 9, 0},   // shortest rows
-      {1,   3, 2048, false, -1, 0, 0, 1, 2, 0, 2, 0, 3, 1},    // longest rows
+      {1,   3,  512, false, -1, 0, 0, 1, 2, 0, 2, 0, 3, 1},    // longest rows (NPU_EW_MAX_COLS)
       {1,  40,   1, false, -1, 0, 0, 0, 0, 0, 2, 0, 2, 0},     // one column
       // C once: LayerNorm t = beta - m * rg (A = m per row, broadcast)
       {1,  50, 512, true,   1, 0, 0, 0, 0, 0, 10, 0, 3, 0, 1},
       {0,   7,  13, false, 17, 3, 1, 2, 3, 1, 3, 0, 4, 0, 1},  // odd sizes and alignment
       {1, 256,   5, false, -1, 0, 0, 0, 1, 0, 7, 1, 9, 0, 1},  // shortest rows, most rows
       {2,   1, 512, true,   1, 0, 0, 0, 0, 0, 1, 0, 2, 0, 1},  // one row, sqd
-      {1,  30, 2048, true,  1, 0, 0, 0, 2, 0, 4, 2, 2, 1, 1},  // longest rows
+      {1,  30,  512, true,  1, 0, 0, 0, 2, 0, 4, 2, 2, 1, 1},  // longest rows (NPU_EW_MAX_COLS)
   };
   for (size_t ci = 0; ci < cs.size(); ++ci) emit_chain(cs[ci], ci, fc, fe, b8, false, nullptr);
   return (int)cs.size();
@@ -452,7 +452,7 @@ static int gen_rowop(FILE* fc, FILE* fe, std::uniform_int_distribution<int>& b8)
       {false,    4, 511, 0, 0, 1, 0, 22, true},   // largest row (sh = 31)
       {false,    6, 300, 5, 3, 2, 3, 16, false},
       {true,   125, 512, 0, 0, 0, 0, 0, false},   // MEAN row sums
-      {true,     9, 2048, 7, 4, 1, 0, 0, false},  // max cols, padded
+      {true,     9,  512, 7, 4, 1, 0, 0, false},  // max cols (NPU_RO_MAX_COLS), padded
       {true,     5,   3, 2, 8, 3, 2, 0, false},
       // input remap
       {false,  250, 125, 0, 0, 0, 0, 20, false, 2},  // BERT ATTN_PRE + softmax
@@ -589,8 +589,10 @@ static void emit_gemm(const Case& c, size_t ci, FILE* fc, FILE* fe,
     // w_off = 0 (packed mode unless transposed) in the even cases and in all
     // cases from 8 on
     const int32_t xo = c.ext ? -127 : std::uniform_int_distribution<int>(-127, 128)(rng);
-    // case 20: X_KEEP in plain mode (w_off != 0, not transposed)
-    const bool plain = force_plain >= 0 ? force_plain != 0 : ((ci % 2 && ci < 8) || ci == 20);
+    // case 20: X_KEEP in plain mode (w_off != 0, not transposed); case 21:
+    // N = 2048 in plain mode (bias address 4g + j up to 1023)
+    const bool plain = force_plain >= 0 ? force_plain != 0
+                                        : ((ci % 2 && ci < 8) || ci == 20 || ci == 21);
     const int32_t wo = plain ? std::uniform_int_distribution<int>(-127, 128)(rng) : 0;
     const int32_t mult = std::uniform_int_distribution<int32_t>(1 << 30, 0x7FFFFFFF)(rng);
     // ext 1 sums are ~6.7e7: scale them into the int8 range
@@ -650,9 +652,10 @@ static int gen_xbank(FILE* fc, FILE* fe, std::uniform_int_distribution<int>& b8)
   // LayerNorm-like (xs + t), then a packed FC (Q / V / FFN1)
   chain({1, 125, 512, false, -1, 0, 0, 0, 0, 0, 3, 40, 10, 0}, true, &y);
   gemm({125, 512, 64, false, true, 0, 0, 0, 0, 0, 0, 0, 1}, &y, 0);
-  // longest rows: the last slot ends at the last word of the banks (2559)
-  chain({1, 125, 2048, false, -1, 0, 0, 1, 2, 0, 2, 0, 3, 0}, true, &y);
-  gemm({125, 2048, 16, false, true, 0, 0, 0, 0, 0, 0, 0, 1}, &y, 0);
+  // longest rows (NPU_EW_MAX_COLS = 512), misaligned A and B. The last X
+  // bank word (2559) is covered by the K = 2048 GEMM cases.
+  chain({1, 125, 512, false, -1, 0, 0, 1, 2, 0, 2, 0, 3, 0}, true, &y);
+  gemm({125, 512, 16, false, true, 0, 0, 0, 0, 0, 0, 0, 1}, &y, 0);
   // rows not a multiple of 25, padded / misaligned Y, odd output channels
   chain({0, 37, 512, false, -1, 3, 1, 2, 3, 1, 3, 0, 4, 0}, true, &y);
   gemm({37, 512, 21, false, false, 1, 0, 2, 3, 0, 1, 0, 1}, &y, 0);
@@ -700,6 +703,11 @@ int main() {
       { 37,  50,  13, false, true,  1, 3, 2, 3, 1, 5},
       { 37,  50,  30, true,  true,  3, 2, 1, 1, 2, 3, 0, 1},
       { 37,  50,  21, false, false, 0, 0, 0, 0, 0, 0, 2, 1},
+      // N = NPU_GEMM_MAX_N (2048) with bias: last bias address 1023 in both
+      // banks, plain (case 21: w_off != 0; a transposed W with N = 2048 would
+      // need K <= 16, see npu_gemm_supported) and packed (case 22)
+      { 25,  32, 2048, false, true,  1, 2, 3, 0, 0, 0},
+      {125,  64, 2048, false, true,  0, 0, 0, 0, 0, 0},
   };
   FILE* fc = fopen("cfg.hex", "w");
   FILE* fe = fopen("exp.hex", "w");

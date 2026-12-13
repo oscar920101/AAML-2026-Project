@@ -95,12 +95,12 @@
 #define NPU_EW_X_BANK 2048u  // chain: y also into the GEMM X banks (see NpuEwise::x_bank)
 #define NPU_EW_MIN_COLS_SUMS_AND_Y 5
 #define NPU_EW_MAX_ROWS 4095
-#define NPU_EW_MAX_COLS 2048
+#define NPU_EW_MAX_COLS 512   // row buffers: 128 words per slot (round 43)
 #define NPU_EW_MAX_TABLE_ROWS 256
 
 #define NPU_OP_ROWOP 3
 
-// ROWOP (op 3), rows r < M (<= 4095) of X[r*xs + c], c < N (1..2048).
+// ROWOP (op 3), rows r < M (<= 4095) of X[r*xs + c], c < N (1..512).
 // lut = 512 int32: E = lut[0..255], S = lut[256..511].
 //   SOFTMAX (flags 0): mx = max_c x; d = mx - x; sum = sum_c S[d];
 //     scale, nbits = GetReciprocal(sum, 12); sh = nbits + 23 (needs sum < 2^28)
@@ -112,13 +112,13 @@
 #define NPU_RO_ROWSUM 1u
 #define NPU_RO_REMAP 32u  // flag: input bytes through G (256 bytes after the 512 table words)
 #define NPU_RO_MAX_ROWS 4095
-#define NPU_RO_MAX_COLS 2048
+#define NPU_RO_MAX_COLS 512   // row buffer: 128 words per slot (round 43)
 #define NPU_RO_SOFTMAX_MAX_COLS 511  // keeps sum < 2^28 when S <= 2^19
 
 #define NPU_GEMM_MAX_M 125
 #define NPU_GEMM_MIN_K 25
 #define NPU_GEMM_MAX_K 2048
-#define NPU_GEMM_MAX_N 4096
+#define NPU_GEMM_MAX_N 2048   // bias banks: 1024 words each (round 43)
 
 // two registers per instruction: reg[idx] = a, reg[idx+1] = b
 #define NPU_REGW(idx, a, b) cfu_raw_op(0, idx, (CfuWord)(a), (CfuWord)(b))

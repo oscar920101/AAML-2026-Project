@@ -2,7 +2,8 @@
 // =============================================================================
 // npu_ewise.v -- int8 elementwise engine (ADD / SUB / MUL / SQUARED_DIFFERENCE)
 //
-// Output is [rows][cols]; Y[r*ys + c] for r < M, c < N (N <= 2048).
+// Output is [rows][cols]; Y[r*ys + c] for r < M, c < N (N <= 512: the row
+// buffers hold 128 words per row slot; the driver checks NPU_EW_MAX_COLS).
 //   a = A[r*as + (bcastA ? 0 : c)],  b = B[r*bs + (bcastB ? 0 : c)]
 //   LA, LB : 256-entry int32 tables loaded from LUT_ADDR (LA = words 0..255,
 //            LB = words 256..511), indexed by the raw int8 value (as uint8)
@@ -44,7 +45,7 @@
 //   to the GEMM X banks in the GEMM's own layout (row r in bank r % 25, slot
 //   r / 25 at (r / 25) * NW, word i of the row at +i), so a following GEMM
 //   with K = N and M = rows can use X_KEEP. Y is still written as usual. The
-//   driver uses it only with N % 8 == 0, N <= 2048 and rows <= 125.
+//   driver uses it only with N % 8 == 0, N <= 512 and rows <= 125.
 // Throughput: 4 elements / cycle (one buffer word of A and B, four LUT and
 //   requant lanes) when the memory keeps up.
 // =============================================================================
@@ -114,7 +115,7 @@ module npu_ewise (
     reg [ 5:0] ls2, rs2;        // its SQD requant shifts
     reg [ 1:0] mode;
     reg [11:0] M;          // rows (up to 4095)
-    reg [11:0] N;          // cols (1..2048)
+    reg [11:0] N;          // cols (1..512)
     reg [ 9:0] NW;         // words per full row = ceil(N/4)
     reg [ 5:0] ls, rs;
 
@@ -270,16 +271,20 @@ module npu_ewise (
         lw_d <= rd_data;
     end
 
-    // row buffers: 2 slots x 512 words
+    // row buffers: 2 slots x 128 words (N <= 512). The address registers keep
+    // their old widths; each RAM takes the slot bit(s) and word bits [6:0]
+    // (the higher word bits are 0 for N <= 512).
     reg        bufa_we, bufb_we;
     reg [ 9:0] bufa_wa, bufb_wa;
     reg [31:0] buf_wd;
     wire [31:0] bufa_rd, bufb_rd;
     reg  [ 9:0] buf_ra_a, buf_ra_b;
-    npu_sdp_ram #(.DEPTH(1024), .AW(10)) u_bufa (
-        .clk(clk), .we({4{bufa_we}}), .waddr(bufa_wa), .wdata(buf_wd), .raddr(buf_ra_a), .rdata(bufa_rd));
-    npu_sdp_ram #(.DEPTH(1024), .AW(10)) u_bufb (
-        .clk(clk), .we({4{bufb_we}}), .waddr(bufb_wa), .wdata(buf_wd), .raddr(buf_ra_b), .rdata(bufb_rd));
+    npu_sdp_ram #(.DEPTH(256), .AW(8)) u_bufa (
+        .clk(clk), .we({4{bufa_we}}), .waddr({bufa_wa[9], bufa_wa[6:0]}), .wdata(buf_wd),
+        .raddr({buf_ra_a[9], buf_ra_a[6:0]}), .rdata(bufa_rd));
+    npu_sdp_ram #(.DEPTH(256), .AW(8)) u_bufb (
+        .clk(clk), .we({4{bufb_we}}), .waddr({bufb_wa[9], bufb_wa[6:0]}), .wdata(buf_wd),
+        .raddr({buf_ra_b[9], buf_ra_b[6:0]}), .rdata(bufb_rd));
 
     // fused LayerNorm: rows of x (2 slots, written by the collector, read by
     // the SQD rows) and the MEAN thresholds T
@@ -288,16 +293,18 @@ module npu_ewise (
     reg [31:0] xb_wd;
     wire [31:0] xb_rd;
     reg  [ 9:0] xb_ra;
-    npu_sdp_ram #(.DEPTH(1024), .AW(10)) u_bufx (
-        .clk(clk), .we({4{xb_we}}), .waddr(xb_wa), .wdata(xb_wd), .raddr(xb_ra), .rdata(xb_rd));
+    npu_sdp_ram #(.DEPTH(256), .AW(8)) u_bufx (
+        .clk(clk), .we({4{xb_we}}), .waddr({xb_wa[9], xb_wa[6:0]}), .wdata(xb_wd),
+        .raddr({xb_ra[9], xb_ra[6:0]}), .rdata(xb_rd));
     (* ram_style = "distributed" *) reg [31:0] th_ram [0:255];
     // chain mode: C rows, 4 slots (row r in slot r % 4)
     reg        bufc_we;
     reg [10:0] bufc_wa;
     wire [31:0] bufc_rd;
     reg  [10:0] buf_ra_c;
-    npu_sdp_ram #(.DEPTH(2048), .AW(11)) u_bufc (
-        .clk(clk), .we({4{bufc_we}}), .waddr(bufc_wa), .wdata(buf_wd), .raddr(buf_ra_c), .rdata(bufc_rd));
+    npu_sdp_ram #(.DEPTH(512), .AW(9)) u_bufc (
+        .clk(clk), .we({4{bufc_we}}), .waddr({bufc_wa[10:9], bufc_wa[6:0]}), .wdata(buf_wd),
+        .raddr({buf_ra_c[10:9], buf_ra_c[6:0]}), .rdata(bufc_rd));
     always @(posedge clk) if (lw_v && lw_a[10]) th_ram[lw_a[7:0]] <= lw_d;
 
     always @(posedge clk or negedge rst_n) begin

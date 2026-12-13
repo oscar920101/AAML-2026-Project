@@ -28,7 +28,7 @@
 //        channel n%8 in bank 2*(n%8) (plain; odd banks unused)
 //          normal : group g at (g%2)*512, double-buffered, streamed per group
 //          trans  : group g at g*KW, whole matrix loaded up front (plain only)
-//   B  : bias, 2 banks (n%2), 2048 deep each
+//   B  : bias, 2 banks (n%2), 1024 deep each (N <= 2048)
 //
 // Systolic skew: W values flow down the rows with one register per row; row r
 // reads its X bank r cycles later, so rows finish on consecutive cycles. Each
@@ -99,7 +99,7 @@ module npu_gemm (
     reg        pk;         // packed mode (two channels per DSP)
     reg [ 6:0] M;          // 1..125
     reg [11:0] K;          // 25..2048
-    reg [12:0] N;          // 1..4096
+    reg [12:0] N;          // 1..2048
     reg [ 9:0] KW;         // ceil(K/4)  (<= 512)
     reg [ 9:0] NG;         // ceil(N/GW) (<= 512)
     reg [10:0] NWT;        // ceil(N/4)  words per transposed W row
@@ -412,10 +412,11 @@ module npu_gemm (
 
     wire [31:0] bb_rd0, bb_rd1;
     reg  [10:0] bb_ra;
-    npu_sdp_ram #(.DEPTH(2048), .AW(11)) u_bb0 (
-        .clk(clk), .we({4{bb_we0}}), .waddr(bb_wa), .wdata(bb_wd), .raddr(bb_ra), .rdata(bb_rd0));
-    npu_sdp_ram #(.DEPTH(2048), .AW(11)) u_bb1 (
-        .clk(clk), .we({4{bb_we1}}), .waddr(bb_wa), .wdata(bb_wd), .raddr(bb_ra), .rdata(bb_rd1));
+    // N <= 2048: n/2 <= 1023, so address bit 10 is always 0
+    npu_sdp_ram #(.DEPTH(1024), .AW(10)) u_bb0 (
+        .clk(clk), .we({4{bb_we0}}), .waddr(bb_wa[9:0]), .wdata(bb_wd), .raddr(bb_ra[9:0]), .rdata(bb_rd0));
+    npu_sdp_ram #(.DEPTH(1024), .AW(10)) u_bb1 (
+        .clk(clk), .we({4{bb_we1}}), .waddr(bb_wa[9:0]), .wdata(bb_wd), .raddr(bb_ra[9:0]), .rdata(bb_rd1));
 
     // ------------------------------------------------------------------
     // W path: bank read (S+1) -> byte select + offset (S+2) -> down the rows
