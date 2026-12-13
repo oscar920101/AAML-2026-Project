@@ -54,6 +54,7 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
 | 41 | 2026-12-13 | exp/ln-xbank | EWISE chain flag `X_BANK` (flags[11]): LayerNorm's last launch (`y = xs + t`) also writes y into the GEMM X banks in the GEMM's layout (y still goes to memory); the driver records y as the GEMM's X, so the FC after each LayerNorm (Q, V, FFN 1: 15 per inference) uses `X_KEEP`. | 51,837,369 (545 ms) | 95 MHz | +0.188 ns fresh clone (WHS +0.007 ns) | 5/5 PASS, −2.1% vs main (557 ms). hw_sim 106/106 (STALL 0 and 1); host sim 5/5, X_KEEP 10 → 25 per inference; `compare_models.sh 100` IDENTICAL (also with `-DNPU_DISABLE_LN_XBANK`); RERUN_OK (4 runs, 545 ms). Worst path in the GEMM drain, not the new path. Merged into main 2026-12-13 (user's request). |
 | 42 | 2026-12-13 | exp/gemm-timing | Timing only: GEMM drain's last-group test kept in a register (`d_lastg`, set at start from N and when a group ends) instead of the `dg == NG − 1` compare in front of `do_pop`; `xv` copied per DSP (keep); `xo` to the rows in two levels (5 copies, then one per row). | 51,838,035 (545 ms) | 95 MHz | +0.353 ns fresh clone (WHS +0.006 ns) | 5/5 PASS, cycles as round 41 (+666, 0.001%); hw_sim 106/106 (STALL 0 and 1), STALL 0 cycles identical to round 41 in all 106 cases; RERUN_OK (4 runs, 545 ms). Worst path now a GEMM row's control register → DSP CEP / OPMODE. Local experiment, not merged. |
 | 43 | 2026-12-13 | exp/bram-trim | BRAM only: EWISE row buffers a/b/x 1024 → 256 words and c 2048 → 512, ROWOP row buffer 1024 → 256, GEMM bias banks 2048 → 1024 each; limits EWISE / ROWOP cols ≤ 512, GEMM N ≤ 2048 (`npu.h`; larger shapes go to the CPU); `npu_copy_bytes` checks rows ≤ 4095. Built on round 42. | 51,846,665 (545 ms) | 95 MHz | +0.141 ns fresh clone (WHS +0.007 ns) | 5/5 PASS. BRAM 111.5 → 106 tiles. hw_sim 108/108 (STALL 0 and 1; round 42's RTL on the same tests gives the same cycles in all 108 cases); host sim 5/5, NPU launch counts unchanged; `compare_models.sh 100` IDENTICAL; RERUN_OK (4 runs, 545 ms). Cycles +8,630 vs round 42 come from the software (its build on round 42's bitstream: 51,848,113). WNS below the +0.25 ns target: worst path GEMM `c_waddr` → W bank 15 read address (route only, placement moved). Local experiment, not merged. |
+| 44 | 2026-12-13 | exp/waddr-fanout | Timing only: GEMM W bank read address copied per bank (`wa_cp[0..15]`, keep), each loaded with `sq_wbase + sq_k[11:2]` every cycle without an enable (a W word read while `c_valid` = 0 is never used); `c_waddr` removed. Built on round 43. | 51,845,866 (545 ms) | 95 MHz | +0.297 ns fresh clone (WHS +0.008 ns) | 5/5 PASS, cycles as round 43 (−799, software layout noise). `wa_cp` → W bank +6.652 ns, into `wa_cp` +2.235 ns (round 43: `c_waddr` → bank 15 +0.141 ns); new worst path CPU `npu_funct7_r` → NPU `regs`. hw_sim 108/108 (STALL 0 and 1, cycles equal to round 43 in every case); RERUN_OK (4 runs, 545 ms). LUT +1,444 (GEMM row capture, synthesis moved; `wa_cp` itself 10 LUTs), FF +625, BRAM 106 and DSP 240 unchanged. Local experiment, not merged. |
 
 ## Notes
 
@@ -1182,7 +1183,36 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
     51,846,665 cycles, 545 ms; RERUN_OK. The +8,630 cycles vs round 42 are
     the software build (the same build on round 42's bitstream: 51,848,113).
   - **Next.** Copy `c_waddr` (for example one copy per 4 W banks) to take
-    the W bank address out of the worst paths; not done in this round.
+    the W bank address out of the worst paths; done in round 44 (one copy
+    per bank).
+- Round 44 (timing only, exp/waddr-fanout, on top of round 43).
+  - **Why.** Round 43's fresh clone (`fc_r43`; reports from its routed
+    checkpoint in `logs/timing_r43/`): worst path `c_waddr[8]` → W bank 15
+    ADDRB, no logic, 9.205 ns route, +0.141 ns; 9 of the 300 worst paths
+    were `c_waddr` (banks 15, 14, 12, 2, 3, 10, 0, 5: +0.141 to +0.942 ns).
+    The register sat at SLICE_X12Y85–87 and the 16 W banks all over the
+    chip (RAMB36 X0–X3, Y4–Y37; neighbouring bank numbers are not near each
+    other, so one copy per 4 banks would not group close banks).
+  - **Change (`npu_gemm.v`).** `c_waddr` removed; 16 copies `wa_cp[gc]`
+    (keep, async reset 0), one per W bank's `.raddr`, each loaded with
+    `sq_wbase + sq_k[11:2]` every cycle. No enable: in a cycle with
+    `c_valid` = 1 the value and cycle are those of the old `c_waddr`; in
+    other cycles the W word read is never used (the rows use `wreg` only
+    under `v4` / `f4`, `c_valid` delayed). Dropping the enable also takes
+    the copies off the `tile_ok` enable path (9 levels, +1.949 ns).
+  - **Checks.** hw_sim 108/108 with STALL 0 and 1; STALL 0 cycles equal
+    round 43's in all 108 cases (`logs/hwsim_r44_s0.log` vs
+    `hwsim_r43_s0.log`). Fresh clone `fc_r44` (`logs/timing_r44/`): WNS
+    +0.297 ns, WHS +0.008 ns; no `wa_cp` path in the 300 worst; `wa_cp` →
+    bank +6.652 ns, into `wa_cp` +2.235 ns (hold +0.191 ns). New worst: CPU
+    `npu_funct7_r` → NPU `regs` +0.297, CPU D-cache +0.321, AXI reader →
+    `wb_wd` +0.412, a row's `f4` → DSP OPMODE +0.430. LUT 53,407 → 54,851,
+    FF 52,942 → 53,567; already in synthesis (+1,356 LUT): the GEMM row
+    capture (`g_cap`, about 8.9 K → 10.6 K LUTs) mapped differently, the
+    copies themselves are 10 LUTs and 160 FFs (as round 42, where GEMM went
+    16.2 K → 14.7 K for no logic change). BRAM 106, DSP 240. Board
+    (`bits/r44_95.bit`): 5/5 PASS, 51,845,866 cycles (round 43 51,846,665),
+    545 ms; RERUN_OK (4 runs, 545 ms).
 - Findings 2026-12-13 (not implemented): FFN 1 → FFN 2 on chip.
   - **Gain (estimate, from the GEMM trace of fd7f430,
     `logs/runs/final_gdbg_fd7f.log`).** No op sits between the two FFN FCs:

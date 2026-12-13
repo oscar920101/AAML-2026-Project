@@ -46,7 +46,7 @@ bit-exact with the golden outputs.
 | + LayerNorm output also written into the GEMM X banks (EWISE `X_BANK`) | 10.4 M | the FC after each LayerNorm (Q, V, FFN 1) skips reading X (round 41) |
 
 Full board run of the submission (8,000,000-byte arena, unmodified
-`build_SoC.tcl`, **95 MHz**, WNS +0.141 ns / WHS +0.007 ns, built from a
+`build_SoC.tcl`, **95 MHz**, WNS +0.297 ns / WHS +0.008 ns, built from a
 fresh clone with `make prog`). An earlier version (round 27) met 100 MHz
 with +0.031 ns (64.3 M cycles, 0.643 s); 95 MHz was chosen for timing
 margin.
@@ -219,11 +219,16 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
   −5.5 tiles (111.5 → 106), no cycle changes. Larger shapes go to the CPU. Packed GEMM added about 8 K
   LUTs (wrap counters, wider row capture and drain FIFO) and 8 RAMB36
   (16 W banks).
-* The submission runs at 95 MHz: WNS +0.141 ns with the course's unmodified
+* The submission runs at 95 MHz: WNS +0.297 ns with the course's unmodified
   `build_SoC.tcl` (which must not be changed), built from a fresh clone;
-  the worst path is GEMM `c_waddr` → W bank 15's read address (route only,
-  9.2 ns; `c_waddr` drives all 16 W banks). Round 43's smaller buffers moved
-  the placement; that logic did not change. Round 42 gave +0.353 ns (worst
+  the worst path is the CPU's NPU command register → the NPU register file
+  (`npu_funct7_r` → `regs`), then the CPU D-cache (+0.321 ns). Round 44
+  (timing only) gave each of the 16 W banks its own copy of the read
+  address (`wa_cp`, keep, loaded every cycle without an enable): round 43's
+  worst path was the single `c_waddr` register driving all 16 banks, spread
+  over the chip (route only, 9.2 ns, +0.141 ns); the copies' outputs now
+  have +6.65 ns and their inputs +2.24 ns, no cycle changes. Round 43's
+  smaller buffers had moved the placement. Round 42 gave +0.353 ns (worst
   path a GEMM row's control register → its DSPs' CEP / OPMODE). Round 42 (timing only) took the two tightest places out of
   the list: the drain's last-group test is a register (`d_lastg`) instead
   of a `dg == NG − 1` compare in front of `do_pop` (+0.188 → +0.931 ns),
@@ -627,7 +632,7 @@ and the CPU alone about 0.55 M.
 
 * **Clock:** allowed in 5 MHz steps via `PLATFORM_CLOCK_HZ` in
   `Platform/sw/app/platform_config.h`. Slack must stay ≥ 0. The submission
-  runs at 95 MHz (+0.141 ns from a fresh clone); an earlier version met
+  runs at 95 MHz (+0.297 ns from a fresh clone); an earlier version met
   100 MHz (+0.031 ns) but with little margin, and builds vary by about ±0.3 ns
   (section 2). Any negative slack zeroes the basic score, so check a fresh
   clone (`tools/hw_build_only.sh`) before raising the clock.
