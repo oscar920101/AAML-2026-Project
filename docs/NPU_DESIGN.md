@@ -634,22 +634,23 @@ When you change the RTL, add a case to `tools/hw_sim/gen_tests.cc`. When you
 change an op's semantics, update the C model in
 `tools/host_sim/npu_model.cc` and `npu.h` too.
 
-## 6. Where the time goes (submission, main ddd3589)
+## 6. Where the time goes (submission, main 083b5da)
 
-`OP_PROFILE` on the board, 95 MHz, sample 1: 10.74 M cycles. Earlier
-profiles are in NOTES.md (one per round).
+`OP_PROFILE` on the board, 95 MHz, sample 1: 9.84 M cycles
+(`logs/runs/final_prof_main_083b.log`). Earlier profiles are in NOTES.md
+(one per round).
 
 | Op | Cycles | Share | Notes |
 |---|---|---|---|
-| FULLY_CONNECTED (38) | 7.79 M | 73% | NPU 7.67 M. Packed GEMM at 400 MACs/cycle; the m = 1 layers are bound by the W stream (about 3.9 B/cycle). More speed needs a higher clock or fewer bytes read (e.g. FFN fusion keeping X on chip). |
-| AAML_LAYER_NORM (17, with the residual ADD) | 1.96 M | 18% | NPU 1.47 M, cache 0.11 M, CPU about 0.38 M (row dedup, driver). Left: the small `r·γ`, `m·rg`, `β − m·rg` passes and the CPU dedup. |
-| AAML_HEAD_BMM (4) | 0.45 M | 4% | |
+| FULLY_CONNECTED (38) | 7.04 M | 72% | NPU 6.92 M. The m = 125 layers run at 96–99% of 400 MACs/cycle (FFN 1 and FFN 2 332 K / 337 K cycles each against 328 K); the m = 1 layers (1.0 M) are bound by the W stream (about 3.9 B/cycle). More speed needs a higher clock. |
+| AAML_LAYER_NORM (17, with the residual ADD) | 1.81 M | 18% | NPU 1.37 M, cache 0.11 M, CPU about 0.33 M (row dedup, MEAN tail, driver). Left: the small `r·γ` pass and the CPU part. |
+| AAML_HEAD_BMM (4) | 0.45 M | 4.5% | NPU 0.43 M at 21–33% DSP use (requant 2 values/cycle, per-head latency). |
 | AAML_ATTN_PRE (2, softmax folded in) | 0.30 M | 3% | one ROWOP softmax with the input remap |
-| AAML_UNIFORM_ATTN (6) | 0.17 M | 2% | |
-| GATHER, STRIDED_SLICE, TANH, DEQUANTIZE | 0.07 M | 1% | |
+| AAML_UNIFORM_ATTN (6) | 0.18 M | 2% | NPU 0.15 M: twelve 1×125×256 GEMMs, mostly fixed cost |
+| GATHER, STRIDED_SLICE, TANH, DEQUANTIZE | 0.07 M | 0.7% | |
 
-The NPU is busy for 10.04 M cycles (93%); cache maintenance takes 0.16 M
-and the CPU alone about 0.55 M.
+The NPU is busy for 9.18 M cycles (93%); cache maintenance takes 0.15 M
+and the CPU alone about 0.50 M.
 
 * **Clock:** allowed in 5 MHz steps via `PLATFORM_CLOCK_HZ` in
   `Platform/sw/app/platform_config.h`. Slack must stay ≥ 0. The submission
