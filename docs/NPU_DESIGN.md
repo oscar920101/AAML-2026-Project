@@ -55,8 +55,8 @@ margin.
 
 | Samples | Result | Cycles |
 |---|---|---|
-| 0–4 | all PASS | 10.33 M, 10.28 M, 10.34 M, 10.41 M, 10.47 M |
-| Total | 5 / 5 PASS | **51.8 M** (0.545 s at 95 MHz) |
+| 0–4 | all PASS | 9.61 M, 9.56 M, 9.62 M, 9.67 M, 9.75 M |
+| Total | 5 / 5 PASS | **48.2 M** (0.507 s at 95 MHz) |
 
 Per-round history, including failed attempts, is in [`NOTES.md`](../NOTES.md).
 The rules for which files may change are in [`CLAUDE.md`](../CLAUDE.md).
@@ -653,23 +653,23 @@ When you change the RTL, add a case to `tools/hw_sim/gen_tests.cc`. When you
 change an op's semantics, update the C model in
 `tools/host_sim/npu_model.cc` and `npu.h` too.
 
-## 6. Where the time goes (submission, main 083b5da)
+## 6. Where the time goes (submission, main a3f08f5)
 
-`OP_PROFILE` on the board, 95 MHz, sample 1: 9.84 M cycles
-(`logs/runs/final_prof_main_083b.log`). Earlier profiles are in NOTES.md
+`OP_PROFILE` on the board, 95 MHz, sample 1: 9.59 M cycles
+(`logs/runs/final_prof_main_a3f0.log`). Earlier profiles are in NOTES.md
 (one per round).
 
 | Op | Cycles | Share | Notes |
 |---|---|---|---|
-| FULLY_CONNECTED (38) | 7.04 M | 72% | NPU 6.92 M. The m = 125 layers run at 96–99% of 400 MACs/cycle (FFN 1 and FFN 2 332 K / 337 K cycles each against 328 K); the m = 1 layers (1.0 M) are bound by the W stream (about 3.9 B/cycle). More speed needs a higher clock. |
-| AAML_LAYER_NORM (17, with the residual ADD) | 1.81 M | 18% | NPU 1.37 M, cache 0.11 M, CPU about 0.33 M (row dedup, MEAN tail, driver). Left: the small `r·γ` pass and the CPU part. |
-| AAML_HEAD_BMM (4) | 0.45 M | 4.5% | NPU 0.43 M at 21–33% DSP use (requant 2 values/cycle, per-head latency). |
-| AAML_ATTN_PRE (2, softmax folded in) | 0.30 M | 3% | one ROWOP softmax with the input remap |
-| AAML_UNIFORM_ATTN (6) | 0.18 M | 2% | NPU 0.15 M: twelve 1×125×256 GEMMs, mostly fixed cost |
+| FULLY_CONNECTED (38) | 7.04 M | 73% | NPU 6.92 M. The m = 125 layers run at 96–99% of 400 MACs/cycle (FFN 1 and FFN 2 332 K / 337 K cycles each against 328 K); the m = 1 layers (1.0 M) are bound by the W stream (about 3.9 B/cycle). More speed needs a higher clock. |
+| AAML_LAYER_NORM (17, with the residual ADD) | 1.57 M | 16% | NPU 1.38 M, cache 0.05 M, CPU about 0.14 M (MEAN tail, driver; the row dedup runs on the NPU since round 47, which took the op from 1.81 M). Left: the small `r·γ` pass and the CPU part. |
+| AAML_HEAD_BMM (4) | 0.45 M | 4.6% | NPU 0.43 M at 21–33% DSP use (requant 2 values/cycle, per-head latency). |
+| AAML_ATTN_PRE (2, softmax folded in) | 0.30 M | 3.1% | one ROWOP softmax with the input remap |
+| AAML_UNIFORM_ATTN (6) | 0.17 M | 1.8% | NPU 0.15 M: twelve 1×125×256 GEMMs, mostly fixed cost |
 | GATHER, STRIDED_SLICE, TANH, DEQUANTIZE | 0.07 M | 0.7% | |
 
-The NPU is busy for 9.18 M cycles (93%); cache maintenance takes 0.15 M
-and the CPU alone about 0.50 M.
+The NPU is busy for 9.20 M cycles (96%); cache maintenance takes 0.10 M
+and the CPU alone about 0.30 M.
 
 * **Clock:** allowed in 5 MHz steps via `PLATFORM_CLOCK_HZ` in
   `Platform/sw/app/platform_config.h`. Slack must stay ≥ 0. The submission

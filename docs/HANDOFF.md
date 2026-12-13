@@ -343,23 +343,23 @@ BERT 可能剛好沒用到，golden 照樣 PASS，換了 hidden test 才出錯�
 DEFS="-DOP_PROFILE -DMODEL_SAMPLE_LIMIT=2" UNTIL="npu_ewise calls" tools/board/run_eval.sh prof
 ```
 
-（`MODEL_SAMPLE_LIMIT=2` 只跑 2 筆，比較快。印出的是最後一筆的 profile。）輸出範例（521 ms 版，main 083b5da）：
+（`MODEL_SAMPLE_LIMIT=2` 只跑 2 筆，比較快。印出的是最後一筆的 profile。）輸出範例（507 ms 版，main a3f08f5）：
 
 ```
 [PROF] op calls cycles permille npu cache
-[PROF] GATHER 1 39706 4 27186 2389
-[PROF] AAML_LAYER_NORM 17 1809280 183 1367107 112818
-[PROF] FULLY_CONNECTED 38 7040834 715 6916164 22018
+[PROF] GATHER 1 39510 4 27281 2615
+[PROF] AAML_LAYER_NORM 17 1571908 163 1383276 52018
+[PROF] FULLY_CONNECTED 38 7040466 733 6918374 27560
 ...
-[PROF] TOTAL - 9838221
-[PROF] npu_busy - 9180723
+[PROF] TOTAL - 9594848
+[PROF] npu_busy - 9199225
 ```
 
 | 欄位 | 意思 |
 |---|---|
 | calls | 這個 op 一筆推論中跑幾次 |
 | cycles | 總共花的 cycles |
-| permille | 佔全部的千分比（715 = 71.5%） |
+| permille | 佔全部的千分比（733 = 73.3%） |
 | npu | 其中 NPU 在算的 cycles |
 | cache | 其中 cache 維護（clean）花的 cycles |
 
@@ -567,20 +567,20 @@ GATHER 複製（EWISE 引擎）；SOFTMAX、MEAN（ROWOP 引擎）；LayerNorm�
 | └ ROWOP | 3,264 | 1,614 | 0 + 1 | 8 |
 | └ AXI 讀/寫 | 529 / 506 | 348 / 481 | 0 | 0 |
 
-**Profile（521 ms 版 = main 083b5da、sample 1，9.84 M cycles；`OP_PROFILE`，log `logs/runs/final_prof_main_083b.log`。round 47（507 ms）把 LayerNorm 每筆再減約 0.2 M，主要是 CPU dedup，見 NOTES round 47）：**
+**Profile（507 ms 交件版 = main a3f08f5、sample 1，9.59 M cycles；`OP_PROFILE`，log `logs/runs/final_prof_main_a3f0.log`）：**
 
 | Op | Cycles | 佔比 | 說明 |
 |---|---|---|---|
-| FULLY_CONNECTED（38 次） | 7.04 M | 72% | NPU 6.92 M；M = 125 的層到了 400 MAC/cycle 的 96–99%，M = 1 的層卡在讀 W 的頻寬（約 3.9 B/cycle），見下表 |
-| AAML_LAYER_NORM（17 次，含 residual ADD） | 1.81 M | 18% | NPU 1.37 M、cache 0.11 M、CPU 約 0.33 M（dedup、MEAN tail、driver） |
-| AAML_HEAD_BMM（4 次） | 0.45 M | 4.5% | NPU 0.43 M；DSP 效率 21–33% |
-| AAML_ATTN_PRE（2 次，含 softmax） | 0.30 M | 3% | SOFTMAX 已併進來（ROWOP 輸入 remap） |
-| AAML_UNIFORM_ATTN（6 次） | 0.18 M | 2% | NPU 0.15 M：12 個 1×125×256 的小 GEMM，大部分是固定開銷 |
+| FULLY_CONNECTED（38 次） | 7.04 M | 73% | NPU 6.92 M；M = 125 的層到了 400 MAC/cycle 的 96–99%，M = 1 的層卡在讀 W 的頻寬（約 3.9 B/cycle），見下表 |
+| AAML_LAYER_NORM（17 次，含 residual ADD） | 1.57 M | 16% | NPU 1.38 M、cache 0.05 M、CPU 約 0.14 M（MEAN tail、driver；dedup 從 round 47 起在 NPU 上，521 ms 版是 1.81 M、CPU 0.33 M） |
+| AAML_HEAD_BMM（4 次） | 0.45 M | 4.6% | NPU 0.43 M；DSP 效率 21–33% |
+| AAML_ATTN_PRE（2 次，含 softmax） | 0.30 M | 3.1% | SOFTMAX 已併進來（ROWOP 輸入 remap） |
+| AAML_UNIFORM_ATTN（6 次） | 0.17 M | 1.8% | NPU 0.15 M：12 個 1×125×256 的小 GEMM，大部分是固定開銷 |
 | 其他（GATHER、STRIDED_SLICE、TANH、DEQUANTIZE） | 0.07 M | 0.7% | |
 
-NPU 忙碌的時間佔 93%（9.18 M / 9.84 M），cache 維護 0.15 M，純 CPU 約 0.50 M。
+NPU 忙碌的時間佔 96%（9.20 M / 9.59 M），cache 維護 0.10 M，純 CPU 約 0.30 M。
 
-FULLY_CONNECTED 依形狀分（每筆的 NPU cycles，GEMM trace `logs/runs/final_gdbg_r45.log`；「參考」：M = 125 是 M·K·N / 400 的純計算量，M = 1 是讀 W 的實際速率）：
+FULLY_CONNECTED 依形狀分（每筆的 NPU cycles，GEMM trace `logs/runs/final_gdbg_r45.log`；round 47 沒改 GEMM，FC 合計和 521 ms 版相同（7.04 M），所以沿用；「參考」：M = 125 是 M·K·N / 400 的純計算量，M = 1 是讀 W 的實際速率）：
 
 | 形狀（M×K×N） | 是哪一層 | 次數 | 每次 | 合計 | 參考 |
 |---|---|---|---|---|---|
@@ -606,7 +606,7 @@ FULLY_CONNECTED 依形狀分（每筆的 NPU cycles，GEMM trace `logs/runs/fina
 | ~~LayerNorm 的 EWISE pass 合併或減少寫回~~ | **大致完成**（round 35–39：前段 ADD + m + SQD 列總和一次、中段 `β − m·rg` 一次、後段 xs + y 一次、dedup 加速，657 → 557 ms 的大部分）；dedup 在 round 47 移進 NPU（521 → 507 ms，LayerNorm R = 125 每次 118 K → 104 K cycles，CPU 21 K → 10 K）；剩 `rg` 一個小 pass 與 MEAN tail、driver（每次 launch 的軟體固定開銷量過只能省 0.1–0.3%，決定不做） | | `layer_norm.cc`、`npu_ewise.v` |
 | ~~LayerNorm 後面那個 FC 不再從 DDR 讀 X~~ | **已完成**（round 41，557 → 545 ms，−2.1%）：LayerNorm 最後一次 launch 把 y 同時寫進 GEMM 的 X bank | | `npu_ewise.v`、`npu_gemm.v`、`layer_norm.cc` |
 | GEMM 讀 X 時就先算第一組 channel | ≤ 0.3%（round 45 之後 M = 125 又要讀 X 的 FC 每筆只剩 2 個，attention 輸出，每個比 X_KEEP 多約 16 K cycles；不值得做） | 中：GEMM 排程要改 | `npu_gemm.v` |
-| HEAD_BMM 的 requant（每 cycle 2 個值）與每個 head 的固定延遲 | 理論上限約 2.7%（HEAD_BMM NPU 0.43 M / 筆：125×64×125 每次 15 K、計算下限 5 K；125×125×64 每次 12 K、下限 2.5 K；實際能省多少要先拆開量） | 中：DSP 240/240、BRAM 131/135 | `npu_gemm.v`、`head_bmm.cc` |
+| HEAD_BMM 的 requant（每 cycle 2 個值）與每個 head 的固定延遲 | 理論上限約 2.8%（HEAD_BMM NPU 0.43 M / 筆：125×64×125 每次 15 K、計算下限 5 K；125×125×64 每次 12 K、下限 2.5 K；實際能省多少要先拆開量） | 中：DSP 240/240、BRAM 131/135 | `npu_gemm.v`、`head_bmm.cc` |
 | ~~FFN（FC 512→2048 → FC 2048→512）中間結果留在晶片上~~ | **已完成**（round 45，545 → 521 ms，−4.4%；FFN 2 每次 401 K → 337 K cycles；BRAM 106 → 131）。以下是當初的估計：約 5%（估計，每筆約 0.5 M：FFN 2 讀 256 KB X 的 73 K × 7 層；545 → 約 518 ms；先重新 profile main） | 高：FFN 1 的輸出剛好塞滿 X bank，但 FFN 1 自己的 X（64 KB）要另外放，25 列各一個 RAMB36 要 25 tile。round 43 縮小 buffer 後剩 29 tile，放得下（BRAM 約 97%），讀 X 的方式不用改；另一種是每 4 列共用一組 BRAM（約 16 tile，但要改讀取時序）。round 42 已先拉開 X bank → DSP 與 GEMM drain 的時序；目前最差是 GEMM `c_waddr` → W bank（+0.141 ns），也要先處理。細節見 NOTES.md「Findings 2026-12-13」 | `npu_gemm.v`、`npu_ewise.v`、`npu.cc`、`layer_norm.cc` |
 | 回到 100 MHz | 約 5%（507 → 約 482 ms） | 高：上次（round 27）slack 只有 +0.031 ns，之後 NPU 變大（LUT 89%、BRAM 97%），95 MHz 的 WNS 也只剩 +0.136 ns，要多次乾淨 clone build 都有明顯餘裕 | `platform_config.h`，可能要再修 CPU 時序 |
 | CPU 在 NPU 運算時同時做別的事（非同步） | 不確定 | 高：牽涉 coherence 的時機（目前 coherence 只在 CPU 等待時進行） | `NPU.v`、`npu.cc` |
