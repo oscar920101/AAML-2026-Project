@@ -433,6 +433,13 @@ TfLiteStatus SharedRowsTail(const OpData& d, uint8_t* scratch, const int8_t* x,
   const int8_t* rd = d.r_direct;
   const int32_t lo = d.mean_sq->lo, hi = d.mean_sq->hi;
   int k1 = 0, k2 = 0;
+  // The previous row's key and table entries: a row equal to it (about 1 row
+  // in 6 for BERT) reuses them, and a row with the same r (about 3 in 4)
+  // skips the r lookup. A lookup of an existing entry changes no table, so
+  // the tables come out the same as without these shortcuts.
+  uint32_t prev_key = 0xffffffffu;  // no 16-bit key equals it
+  int prev_rv = -1;
+  uintptr_t prev_rg = 0, prev_t = 0;
   for (int i = 0; i < R; ++i) {
     uint8_t rv;
     int8_t mi;
@@ -451,15 +458,24 @@ TfLiteStatus SharedRowsTail(const OpData& d, uint8_t* scratch, const int8_t* x,
       s = s < lo ? lo : (s > hi ? hi : s);
       rv = (uint8_t)rd[s - lo];
     }
-    uint32_t re = tab.r_slot[rv];
-    if ((re & 0xff000000u) != tag) {
-      re = tag | (uint32_t)k1;
-      tab.r_slot[rv] = re;
-      ur[k1++] = (int8_t)rv;
-    }
-    const size_t ri = re & 0xff;
-    const uintptr_t rg_row = (uintptr_t)(a + (cs >= 0 ? ri << cs : ri * C));
     const uint32_t key = ((uint32_t)(uint8_t)mi << 8) | rv;
+    if (key == prev_key) {
+      row_rg[i] = prev_rg;
+      row_t[i] = prev_t;
+      continue;
+    }
+    uintptr_t rg_row = prev_rg;
+    if (rv != prev_rv) {
+      uint32_t re = tab.r_slot[rv];
+      if ((re & 0xff000000u) != tag) {
+        re = tag | (uint32_t)k1;
+        tab.r_slot[rv] = re;
+        ur[k1++] = (int8_t)rv;
+      }
+      const size_t ri = re & 0xff;
+      rg_row = (uintptr_t)(a + (cs >= 0 ? ri << cs : ri * C));
+      prev_rv = rv;
+    }
     const uint32_t want = tag | (key << 8);
     unsigned h = (key ^ (key >> 7)) & 511;  // any hash works; this one needs no multiply
     uint32_t pe;
@@ -477,7 +493,11 @@ TfLiteStatus SharedRowsTail(const OpData& d, uint8_t* scratch, const int8_t* x,
     }
     row_rg[i] = rg_row;
     const size_t pi = pe & 0xff;
-    row_t[i] = (uintptr_t)(b + (cs >= 0 ? pi << cs : pi * C));
+    const uintptr_t t_row = (uintptr_t)(b + (cs >= 0 ? pi << cs : pi * C));
+    row_t[i] = t_row;
+    prev_key = key;
+    prev_rg = rg_row;
+    prev_t = t_row;
   }
   if (d.chain_t) pair_rg[k2] = (uintptr_t)beta;  // C row of the chained t launch (C once)
   // ur, um and the row tables: drops their known-clean records, so each

@@ -56,6 +56,7 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
 | 43 | 2026-12-13 | exp/bram-trim | BRAM only: EWISE row buffers a/b/x 1024 → 256 words and c 2048 → 512, ROWOP row buffer 1024 → 256, GEMM bias banks 2048 → 1024 each; limits EWISE / ROWOP cols ≤ 512, GEMM N ≤ 2048 (`npu.h`; larger shapes go to the CPU); `npu_copy_bytes` checks rows ≤ 4095. Built on round 42. | 51,846,665 (545 ms) | 95 MHz | +0.141 ns fresh clone (WHS +0.007 ns) | 5/5 PASS. BRAM 111.5 → 106 tiles. hw_sim 108/108 (STALL 0 and 1; round 42's RTL on the same tests gives the same cycles in all 108 cases); host sim 5/5, NPU launch counts unchanged; `compare_models.sh 100` IDENTICAL; RERUN_OK (4 runs, 545 ms). Cycles +8,630 vs round 42 come from the software (its build on round 42's bitstream: 51,848,113). WNS below the +0.25 ns target: worst path GEMM `c_waddr` → W bank 15 read address (route only, placement moved). Merged into main 2026-12-13 (user's request). |
 | 44 | 2026-12-13 | exp/waddr-fanout | Timing only: GEMM W bank read address copied per bank (`wa_cp[0..15]`, keep), each loaded with `sq_wbase + sq_k[11:2]` every cycle without an enable (a W word read while `c_valid` = 0 is never used); `c_waddr` removed. Built on round 43. | 51,845,866 (545 ms) | 95 MHz | +0.297 ns fresh clone (WHS +0.008 ns) | 5/5 PASS, cycles as round 43 (−799, software layout noise). `wa_cp` → W bank +6.652 ns, into `wa_cp` +2.235 ns (round 43: `c_waddr` → bank 15 +0.141 ns); new worst path CPU `npu_funct7_r` → NPU `regs`. hw_sim 108/108 (STALL 0 and 1, cycles equal to round 43 in every case); RERUN_OK (4 runs, 545 ms). LUT +1,444 (GEMM row capture, synthesis moved; `wa_cp` itself 10 LUTs), FF +625, BRAM 106 and DSP 240 unchanged. Merged into main 2026-12-13 (user's request). |
 | 45 | 2026-12-13 | exp/ffn-xbank | FFN 1 → FFN 2 on chip: X bank region B (one RAMB36 per row, words 3072–4095; reset-and-OR read); GEMM `X_REGB` (flags[3]) reads X from region B, `Y_XBANK` (flags[4], with X_REGB, packed) also writes each output segment into region A; EWISE chain `X_BANK_B` (flags[12]). Driver: two X records (A, B); LayerNorm's X bank output goes to B, an FC on B puts its Y into A, FFN 2 uses X_KEEP. | 49,544,555 (521 ms) | 95 MHz | +0.275 ns fresh clone (WHS +0.007 ns) | 5/5 PASS, −4.4% (main 545 ms). FFN 2 401,013 → 336,951 cycles (7 per inference). BRAM 106 → 131 (97%), LUT 53,746. hw_sim 125/125 (STALL 0 and 1); host sim X_KEEP 125 → 160; `compare_models.sh 100` IDENTICAL; on / off (`NPU_DISABLE_FFN_XBANK`) identical on 100 random inputs; RERUN_OK. Merged into main 2026-12-13 (user's request). |
+| 46 | 2026-12-13 | exp/ln-rest | Software only: LayerNorm dedup loop remembers the previous row's key, r and row table entries; a row with the same (m, r) reuses them, a row with the same r skips the r lookup (tables unchanged). | 49,529,395 (521 ms) | 95 MHz | round 45 bitstream (+0.275 ns) | 5/5 PASS, no change in ms (−15,160 cycles, within code-placement noise). Dedup per R = 125 call 16.1 K → 14.7 K. A probe shows the loop is instruction-bound (10.8 K with its data warm). Not merged. |
 
 ## Notes
 
@@ -1271,6 +1272,41 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
     ms, −4.4%); RERUN_OK (4 runs, 521 ms). GEMM trace
     (`logs/runs/final_gdbg_r45.log`): FFN 2 336,951 cycles (−64 K each),
     FFN 1 and Q / K / V unchanged.
+- Round 46 (LayerNorm CPU part, exp/ln-rest, software only, on c2c998f).
+  - **Profile first (main c2c998f, `bits/r45_95.bit`).** OP_PROFILE
+    sample 1 (`logs/runs/final_prof_main_083b.log`, same software): 9.84 M,
+    LayerNorm 17 calls 1.81 M (NPU 1.37 M, cache 0.11 M, CPU about 0.33 M).
+    STEP_PROFILE (`logs/runs/final_steps_main_c2c9.log`, 15 R = 125 calls):
+    ADD + m + SQD 41.1 K, dedup 16.1 K (all CPU, 0.24 M = 2.5%), rg 4.4 K,
+    ms + t 14.9 K, xs + y 42.2 K; the cache column (row table write-back)
+    1.0 + 1.8 + 3.0 K. Each STEP mark costs about 220 cycles.
+  - **Change.** In the dedup loop, the previous row's key, r and its two
+    row table values are kept: a row with the same (m, r) stores them and
+    goes on, a row with the same r skips the r_slot lookup. A lookup of an
+    existing entry changes no table, so k1, k2, ur, um and all row tables
+    are the same. Host statistics (5 samples, 75 calls): of 124 neighbours,
+    21 have the same pair and 90 the same r on average.
+  - **Checks.** A throwaway host program ran the old and new loops side by
+    side on 301,008 calls (all rows equal, all different with r
+    alternating, R = 1, one hash chain, BERT-like random with runs; the
+    8-bit stamp wraps over 1,000 times): tables identical (a planted bug
+    gave 299,110 mismatches). Host sim 5/5, `compare_models.sh 100`
+    IDENTICAL. Board (`bits/r45_95.bit`): 5/5 PASS, 49,529,395 cycles
+    (9,872,024 / 9,815,398 / 9,880,927 / 9,943,971 / 10,017,075), 521 ms;
+    round 45 49,544,555. Dedup per call 16.1 K → 14.7 K
+    (`logs/runs/final_steps_r46.log`), so about −21 K per sample; the
+    5-sample total moved by −15 K, inside the code-placement noise.
+  - **Why so little (probe, not committed).** Touching each line of the
+    dedup's data before the loop (`logs/runs/final_probe_touch.log`, per
+    call, marks included): sums 2.0 K (16 lines, written by the NPU, all
+    miss), dedup tables 2.1 K, row tables 1.4 K, r_direct 1.1 K, ur / um
+    1.0 K; the loop itself then still takes 10.8 K, about 85 cycles per row
+    for about 35 instructions. So the CPU part is instruction-bound on this
+    core; software can take off a few per cent of it at most.
+  - **Result.** Not merged: no latency gain. Removing the dedup's CPU time
+    needs the NPU to do it (row → (m, r) → pair index tables in hardware,
+    a small hash table in BRAM; est. up to about 0.2 M per sample with the
+    row table write-back, BRAM 131/135), which is outside this round.
 - Findings 2026-12-13 (implemented in round 45, option B'): FFN 1 → FFN 2
   on chip.
   - **Gain (estimate, from the GEMM trace of fd7f430,
