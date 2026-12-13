@@ -45,9 +45,10 @@ bit-exact with the golden outputs.
 | + GEMM `X_KEEP` (Q/K/V FCs adjacent, model pass 10), `β − m·rg` as one chain (`C_ONCE`), faster dedup | 10.6 M | X loaded once for the three projections; ms on chip (round 39) |
 | + LayerNorm output also written into the GEMM X banks (EWISE `X_BANK`) | 10.4 M | the FC after each LayerNorm (Q, V, FFN 1) skips reading X (round 41) |
 | + FFN 1 output also written into the X banks (GEMM `Y_XBANK`, new region B) | 9.9 M | FFN 2 skips reading its 256 KB X: 401 K → 337 K cycles each, 7 per inference (round 45) |
+| + LayerNorm row dedup in the NPU (EWISE `LN_DEDUP`) | 9.6 M | the fused first launch also numbers the distinct r and (m, r) and writes the row tables; no CPU dedup (round 47, 507 ms) |
 
 Full board run of the submission (8,000,000-byte arena, unmodified
-`build_SoC.tcl`, **95 MHz**, WNS +0.275 ns / WHS +0.007 ns, built from a
+`build_SoC.tcl`, **95 MHz**, WNS +0.136 ns / WHS +0.008 ns, built from a
 fresh clone with `make prog`). An earlier version (round 27) met 100 MHz
 with +0.031 ns (64.3 M cycles, 0.643 s); 95 MHz was chosen for timing
 margin.
@@ -253,9 +254,12 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
   −5.5 tiles (111.5 → 106), no cycle changes. Larger shapes go to the CPU. Packed GEMM added about 8 K
   LUTs (wrap counters, wider row capture and drain FIFO) and 8 RAMB36
   (16 W banks).
-* The submission runs at 95 MHz: WNS +0.275 ns with the course's unmodified
-  `build_SoC.tcl` (which must not be changed), built from a fresh clone;
-  the worst path is in the CPU (EX `pc_valid` → I-cache FSM), then a GEMM
+* The submission runs at 95 MHz: WNS +0.136 ns with the course's unmodified
+  `build_SoC.tcl` (which must not be changed), built from a fresh clone
+  (twice, same result). Since round 47 (LayerNorm dedup in EWISE, LUT 89%)
+  the worst path is in the smartconnect read FIFO (`r_payld_fifo` →
+  `mesg_reg`, 9.1 ns of route), not in the NPU. Round 45 had +0.275 ns;
+  there the worst path was in the CPU (EX `pc_valid` → I-cache FSM), then a GEMM
   row's `upd3` → DSP CEP (+0.331 ns). Round 45 (X bank region B, BRAM 97%)
   kept X bank → `xv` at +0.70 ns. Round 44 had +0.297 ns (worst path the
   CPU's NPU command register → the NPU register file). Round 44
@@ -669,7 +673,7 @@ and the CPU alone about 0.50 M.
 
 * **Clock:** allowed in 5 MHz steps via `PLATFORM_CLOCK_HZ` in
   `Platform/sw/app/platform_config.h`. Slack must stay ≥ 0. The submission
-  runs at 95 MHz (+0.275 ns from a fresh clone); an earlier version met
+  runs at 95 MHz (+0.136 ns from a fresh clone); an earlier version met
   100 MHz (+0.031 ns) but with little margin, and builds vary by about ±0.3 ns
   (section 2). Any negative slack zeroes the basic score, so check a fresh
   clone (`tools/hw_build_only.sh`) before raising the clock.
