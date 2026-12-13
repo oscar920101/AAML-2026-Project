@@ -592,7 +592,7 @@ NPU 忙碌的時間佔 93%（10.04 M / 10.74 M），cache 維護 0.16 M，純 CP
 | ~~LayerNorm 後面那個 FC 不再從 DDR 讀 X~~ | **已完成**（round 41，557 → 545 ms，−2.1%）：LayerNorm 最後一次 launch 把 y 同時寫進 GEMM 的 X bank | | `npu_ewise.v`、`npu_gemm.v`、`layer_norm.cc` |
 | GEMM 讀 X 時就先算第一組 channel | 約 0.7%（估計；M = 125 而 X 不是 LayerNorm 輸出的 FC 仍要先等 X 讀完，例如 FFN 第二層、attention 輸出的 FC） | 中：GEMM 排程要改 | `npu_gemm.v` |
 | HEAD_BMM 的 requant（每 cycle 2 個值）與每個 head 的固定延遲 | ≤ 0.5%（HEAD_BMM 約 0.43 M / 筆，DSP 效率 33–42%） | 中 | `npu_gemm.v`、`head_bmm.cc` |
-| FFN（FC 512→2048 → FC 2048→512）中間結果不寫回 DDR | 數 %（中間 125×2048 bytes 寫出再讀回） | 高：GEMM 引擎要大改 | `npu_gemm.v`、`npu.cc` |
+| FFN（FC 512→2048 → FC 2048→512）中間結果留在晶片上 | 約 5%（估計，每筆約 0.5 M：FFN 2 讀 256 KB X 的 73 K × 7 層；545 → 約 518 ms；先重新 profile main） | 高：FFN 1 的輸出剛好塞滿 X bank，但 FFN 1 自己的 X（64 KB）要另外放，25 列各一個 RAMB36 要 25 tile（只剩 23.5）。建議每 4 列共用一組 BRAM（約 16 tile，BRAM 約 94%），或每列 RAMB18 + LUTRAM（12.5 tile、約 +1.6 K LUT）。會改到目前最緊的 X bank → DSP 路徑與 GEMM drain，要先拉時序餘裕。細節見 NOTES.md「Findings 2026-12-13」 | `npu_gemm.v`、`npu_ewise.v`、`npu.cc`、`layer_norm.cc` |
 | 回到 100 MHz | 約 5% | 高：上次（round 27）slack 只有 +0.031 ns，之後 NPU 變大（LUT 83%），要多次乾淨 clone build 都有明顯餘裕 | `platform_config.h`，可能要再修 CPU 時序 |
 | CPU 在 NPU 運算時同時做別的事（非同步） | 不確定 | 高：牽涉 coherence 的時機（目前 coherence 只在 CPU 等待時進行） | `NPU.v`、`npu.cc` |
 

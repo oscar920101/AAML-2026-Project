@@ -1117,6 +1117,42 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
     (−244 K), LN 1,814,449 (+9 K). The saving per inference (about 0.23 M)
     is below the 0.30 M estimate (the estimate came from the X load time;
     probably part of it overlapped the first W group's load, not measured).
+- Findings 2026-12-13 (not implemented): FFN 1 → FFN 2 on chip.
+  - **Gain (estimate, from the GEMM trace of fd7f430,
+    `logs/runs/final_gdbg_fd7f.log`).** No op sits between the two FFN FCs:
+    FFN 1's output is FFN 2's input. Per inference, 7 FFNs have M = 125.
+    FFN 2 (125×2048×512) takes 401 K NPU cycles against 328 K at the DSPs'
+    peak; the 73 K gap is reading its 256 KB X (about 3.5 B/cycle). Its W
+    stream (1 MB, about 269 K cycles) is below the compute time, so with X
+    on chip it should reach about 328 K. FFN 1 (125×512×2048) takes 348 K;
+    its 256 KB output write already overlaps compute, and round 41 removed
+    its X read. Total about 0.5 M cycles per inference, about 27 ms for 5
+    samples (545 → about 518 ms, −5%). Not measured; re-profile `main`
+    first.
+  - **Why BRAM blocks it.** Fresh clone `fc_xb`: 111.5 of 135 BRAM tiles
+    used, 23.5 free; the 25 X banks use 62.5 (2.5 each, 2560 words).
+    FFN 1's output (125×2048 = 256 KB) fits the X banks exactly. The
+    problem is FFN 1's own input (125×512 = 64 KB, 640 words per bank): the
+    GEMM runs group-outer, so every group reads all of X, and X must stay
+    until the last group. No slot layout lets the output overwrite it, so
+    the 64 KB needs its own storage, readable by all 25 rows at once. One
+    RAMB36 per row is 25 tiles (1.5 more than free).
+  - **Options.**
+    - A (preferred): one buffer per 4 rows. A row uses one X byte per
+      cycle, so a 32-bit word lasts 4 cycles and one read port can serve 4
+      rows in turn (2560 words = 2.5 tiles per 4 rows): about 16 tiles
+      (BRAM about 94%). The X read side changes from reading every cycle
+      with a byte select to one read per 4 cycles into a register.
+    - B: one RAMB18 per row plus 128 words of LUTRAM: 12.5 tiles and about
+      1.6 K LUT (LUT 85.8% → about 88–89%).
+    - C: take BRAM from the CPU caches. Slows the CPU and touches CPU
+      timing; not recommended.
+  - **Other changes.** GEMM drain also writes FFN 1's int8 output into the
+    X banks (it still goes to memory, as in round 41); LayerNorm 2's
+    `X_BANK` targets the new buffer; driver, C model, hw_sim cases.
+  - **Risk.** It changes the two tightest places: the X bank → DSP path
+    (round 40) and the GEMM drain, where the worst path is now (WNS +0.188
+    ns). First improve the timing margin of those paths.
 - Findings 2026-12-09 night (not implemented):
   - **Padding skip is not exact for this model.** SUB(1, mask) has scale
     39.2 / zp 127, so mask 0 and mask 1 quantize to the same value (127). The
