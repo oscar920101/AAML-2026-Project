@@ -46,16 +46,19 @@ void add_clean(const void* p, size_t len) {
 }
 
 // ---------------------------------------------------------------------------
-// GEMM X reuse (X_KEEP). The GEMM's X banks keep the X of the last GEMM that
-// read it; a GEMM writes them, and so does an EWISE chain launch with
-// NpuEwise::x_bank (its y, as X of M = rows, K = cols, stride y_stride; see
-// npu_ewise()). A GEMM may skip reading X when it has the
-// same X address, row stride, M and K as that GEMM and the memory is
-// unchanged since. The record is dropped by anything that may have written
-// memory in between: a CPU kernel (epoch bump), a declared CPU store, any
-// EWISE / ROWOP launch, a raw GEMM launch, and a GEMM whose output overlaps
-// its X. This is the same assumption the known-clean records rest on (a node
-// that leaves g_npu_node_npu_only set made no undeclared CPU stores).
+// GEMM X reuse (X_KEEP). The GEMM's X banks have two regions, each with a
+// record of the X it holds:
+//   A: the X of the last GEMM that read X from memory, or the Y of a GEMM
+//      with Y_XBANK (as X of M = m, K = n, stride y_stride; FFN 1 -> FFN 2);
+//   B: the y of an EWISE chain launch with NpuEwise::x_bank (as X of
+//      M = rows, K = cols, stride y_stride; see npu_ewise()).
+// A GEMM may skip reading X when a record has the same X address, row
+// stride, M and K and the memory is unchanged since. Records are dropped by
+// anything that may have written memory in between: a CPU kernel (epoch
+// bump), a declared CPU store, any EWISE / ROWOP launch, a raw GEMM launch,
+// and a GEMM whose output overlaps the recorded X. This is the same
+// assumption the known-clean records rest on (a node that leaves
+// g_npu_node_npu_only set made no undeclared CPU stores).
 // ---------------------------------------------------------------------------
 struct GemmX {
   const int8_t* x;
@@ -63,9 +66,15 @@ struct GemmX {
   int m, k;
   bool valid;
 };
-GemmX g_gemm_x = {nullptr, 0, 0, 0, 0, false};
+constexpr int kXA = 0, kXB = 1;   // X bank regions
+GemmX g_gemm_x[2] = {{nullptr, 0, 0, 0, 0, false}, {nullptr, 0, 0, 0, 0, false}};
 
-inline void forget_gemm_x() { g_gemm_x.valid = false; }
+inline void forget_gemm_x() { g_gemm_x[kXA].valid = g_gemm_x[kXB].valid = false; }
+
+inline bool gemm_x_matches(const GemmX& r, const NpuGemm& g) {
+  return r.valid && r.epoch == g_npu_cpu_epoch && r.x == g.x && r.stride == g.x_stride &&
+         r.m == g.m && r.k == g.k;
+}
 
 }  // namespace
 
@@ -201,11 +210,20 @@ void npu_gemm(const NpuGemm& g) {
   const bool inval_after = npu_prepare_output(g.y, y_len, g.y_stride == (uint32_t)g.n);
   uint64_t t1 = perf_get_mcycle64();
 
-  const GemmX& gx = g_gemm_x;
-  const bool x_keep = gx.valid && gx.epoch == g_npu_cpu_epoch && gx.x == g.x &&
-                      gx.stride == g.x_stride && gx.m == g.m && gx.k == g.k;
+  // X region to reuse (B first: only then can Y go into region A), or -1
+  const int x_keep = gemm_x_matches(g_gemm_x[kXB], g) ? kXB
+                     : gemm_x_matches(g_gemm_x[kXA], g) ? kXA : -1;
+  // Y_XBANK: Y also into region A as the X of a GEMM with M = m, K = n
+  const bool y_xbank =
+#ifndef NPU_DISABLE_FFN_XBANK
+      x_keep == kXB && !g.w_trans && g.w_off == 0 && g.n >= NPU_GEMM_MIN_K &&
+      g.n <= NPU_GEMM_MAX_K && npu_xb_words(g.m, g.n) <= NPU_XB_A_WORDS;
+#else
+      false;
+#endif
   const uint32_t flags = (g.bias ? NPU_F_BIAS : 0u) | (g.w_trans ? NPU_F_WTRANS : 0u) |
-                         (x_keep ? NPU_F_XKEEP : 0u);
+                         (x_keep >= 0 ? NPU_F_XKEEP : 0u) |
+                         (x_keep == kXB ? NPU_F_XREGB : 0u) | (y_xbank ? NPU_F_YXBANK : 0u);
   NPU_REGW(0, g.x, g.x_stride);
   NPU_REGW(2, g.w, g.w_stride);
   NPU_REGW(4, g.y, g.y_stride);
@@ -220,10 +238,21 @@ void npu_gemm(const NpuGemm& g) {
   NPU_WAIT();
   uint64_t t2 = perf_get_mcycle64();
 
-  // the X banks now hold this X; it stays valid unless Y overwrote it
-  const uintptr_t xl = (uintptr_t)g.x, yl = (uintptr_t)g.y;
-  const bool y_over_x = yl < xl + x_len && xl < yl + y_len;
-  g_gemm_x = {g.x, g.x_stride, g_npu_cpu_epoch, g.m, g.k, !y_over_x};
+  // Y may have overwritten the memory of a recorded X: drop that record
+  const uintptr_t yl = (uintptr_t)g.y;
+  for (GemmX& r : g_gemm_x) {
+    const uintptr_t rl = (uintptr_t)r.x;
+    if (r.valid && yl < rl + span(r.m, r.stride, r.k) && rl < yl + y_len) r.valid = false;
+  }
+  // an X read from memory went into region A; it stays valid unless Y
+  // overwrote it
+  if (x_keep < 0) {
+    const uintptr_t xl = (uintptr_t)g.x;
+    const bool y_over_x = yl < xl + x_len && xl < yl + y_len;
+    g_gemm_x[kXA] = {g.x, g.x_stride, g_npu_cpu_epoch, g.m, g.k, !y_over_x};
+  }
+  // Y_XBANK: region A now holds Y (in memory too) as an M x N X
+  if (y_xbank) g_gemm_x[kXA] = {(const int8_t*)g.y, g.y_stride, g_npu_cpu_epoch, g.m, g.n, true};
   if (inval_after) npu_cache_inval(g.y, y_len);
   else add_clean(g.y, y_len);
   uint64_t t3 = perf_get_mcycle64();
@@ -287,7 +316,8 @@ void ewise_write_regs(const NpuEwise& e) {
                          (e.ln_fuse ? NPU_EW_LN_FUSE : (e.row_sums ? NPU_EW_ROW_SUMS : 0u)) |
                          (e.no_y ? NPU_EW_NO_Y : 0u) | (e.chain ? NPU_EW_CHAIN : 0u) |
                          (e.chain && e.c_once ? NPU_EW_C_ONCE : 0u) |
-                         (npu_ewise_x_bank_ok(e) ? NPU_EW_X_BANK : 0u) | e.mode;
+                         (npu_ewise_x_bank_ok(e) ? NPU_EW_X_BANK | NPU_EW_X_BANK_B : 0u) |
+                         e.mode;
   NPU_REGW(0, e.a, e.a_stride);
   NPU_REGW(2, e.b, e.b_stride);
   NPU_REGW(4, e.y, e.y_stride);
@@ -335,11 +365,11 @@ void npu_ewise(const NpuEwise& e) {
   NPU_WAIT();
   uint64_t t2 = perf_get_mcycle64();
 
-  // x_bank: the X banks now hold y as a GEMM's X (ewise_write_regs dropped
-  // the old record). y is in memory too, unchanged until the record is
-  // dropped by the same rules as a GEMM's.
+  // x_bank: X bank region B now holds y as a GEMM's X (ewise_write_regs
+  // dropped the old records). y is in memory too, unchanged until the record
+  // is dropped by the same rules as a GEMM's.
   if (npu_ewise_x_bank_ok(e))
-    g_gemm_x = {e.y, e.y_stride, g_npu_cpu_epoch, e.rows, e.cols, true};
+    g_gemm_x[kXB] = {e.y, e.y_stride, g_npu_cpu_epoch, e.rows, e.cols, true};
   if (y_len) {
     if (inval_after) npu_cache_inval(e.y, y_len);
     else add_clean(e.y, y_len);

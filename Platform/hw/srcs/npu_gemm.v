@@ -19,11 +19,20 @@
 //   GEMM's X, which the driver guarantees has the same M, K and contents
 //   (consecutive FULLY_CONNECTEDs on one input, e.g. Q / K / V), or that
 //   EWISE wrote there (ext_xb_*, chain mode flags[11]: the LayerNorm output).
+// X_REGB (flags[3], only with X_KEEP): X is read from region B of the X
+//   banks (words 3072.., where an EWISE chain with X_BANK_B wrote it) instead
+//   of region A (words 0..2559, where X loads go).
+// Y_XBANK (flags[4], only with X_REGB, packed mode): every segment of Y also
+//   goes into region A in the layout a GEMM with M = M, K = N loads (row t in
+//   bank t % 25 at (t / 25) * ceil(N/4) + n / 4), so a following GEMM on
+//   X = Y can use X_KEEP (FFN 1 -> FFN 2). Y is still written as usual.
+//   The driver uses it only when ceil(M/25) * ceil(N/4) <= 2560.
 // One "tile" = 25 rows x GW channels, K cycles (one k per cycle).
 // Order: for group g (GW channels) { for pass p (25 rows) { tile } }.
 //
 // Buffers
-//   X  : 25 banks (bank r = token t%25), slot j = t/25 at j*KW (KW = ceil(K/4))
+//   X  : 25 banks (bank r = token t%25), slot j = t/25 at j*KW (KW = ceil(K/4));
+//        region A from word 0, region B from word 3072 (npu_xbank)
 //   W  : 16 banks; channel n%16 of the group in bank n%16 (packed), or
 //        channel n%8 in bank 2*(n%8) (plain; odd banks unused)
 //          normal : group g at (g%2)*512, double-buffered, streamed per group
@@ -108,11 +117,15 @@ module npu_gemm (
     reg [ 4:0] last_nc;    // channels in the last group (1..GW)
     reg [ 5:0] ls, rs;
     reg [ 8:0] xo, wo;     // offsets (9-bit signed)
+    reg        xrb;        // X_REGB: X from region B
+    reg        yxb;        // Y_XBANK: Y also into region A
 
     wire [12:0] n_in = cfg_n[12:0];
     wire [ 6:0] m_in = cfg_m[6:0];
     // packed mode needs int8 weights (|lo*x| < 2^15) in [N][K] order
     wire        pk_in = !cfg_flags[1] && (cfg_w_off[8:0] == 9'd0);
+    wire        xrb_in = cfg_flags[3] && cfg_flags[2];
+    wire [11:0] xb0_in = xrb_in ? 12'd3072 : 12'd0;   // X read base
 
     // ------------------------------------------------------------------
     // request generator
@@ -239,6 +252,12 @@ module npu_gemm (
     reg  [10:0] bb_wa;
     reg  [31:0] bb_wd;
 
+    // Y_XBANK: drain words into the X banks (set in the drain section)
+    reg        dx_v, dx_p;
+    reg [ 4:0] dx_bank;
+    reg [11:0] dx_wa;
+    reg [31:0] dx_wd, dx_wd1;
+
     integer li;
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -331,6 +350,13 @@ module npu_gemm (
                 xb_wa <= ext_xb_wa;
                 xb_wd <= ext_xb_wd;
             end
+            // Y_XBANK: drain words (only with X_KEEP, so never with an X load;
+            // EWISE only writes while the GEMM is idle)
+            if (dx_v) begin
+                xb_we[dx_bank] <= 4'hF;
+                xb_wa <= dx_wa;
+                xb_wd <= dx_wd;
+            end
         end
     end
 
@@ -366,7 +392,7 @@ module npu_gemm (
             c_valid <= 1'b0; c_first <= 1'b0; c_last <= 1'b0;
             if (start) begin
                 sq_run <= 1'b0; sq_fin <= 1'b0; sq_g <= 0; sq_p <= 0; sq_k <= 0;
-                sq_xbase <= 0; sq_wbase <= 0; g_cdone <= 0;
+                sq_xbase <= xb0_in; sq_wbase <= 0; g_cdone <= 0;
             end else if (tile_ok || sq_run) begin
                 c_valid <= 1'b1;
                 c_first <= (sq_k == 0);
@@ -378,7 +404,7 @@ module npu_gemm (
                     sq_k   <= 0;
                     if (sq_p == NP - 3'd1) begin
                         sq_p <= 0;
-                        sq_xbase <= 0;
+                        sq_xbase <= xrb ? 12'd3072 : 12'd0;
                         sq_g <= sq_g + 10'd1;
                         g_cdone <= g_cdone + 10'd1;
                         sq_wbase <= wtrans ? sq_wbase + KW : {~sq_g[0], 9'd0};
@@ -600,10 +626,13 @@ module npu_gemm (
     reg [ 6:0] dt;          // token = 25*dp + dr
     reg [31:0] d_gaddr;     // y + 8*dg
     reg [31:0] d_rowaddr;   // y + dt*ys + 8*dg
+    reg [11:0] d_xslot;     // Y_XBANK: dp * ceil(N/4)
     reg [CW*C-1:0] hold;
     reg [31:0] hold_addr;
     reg [ 4:0] hold_nb;     // channels in this row (1..GW)
     reg [ 9:0] hold_g;
+    reg [ 4:0] hold_xb;     // Y_XBANK: bank (dr) and word (slot + 4g) of the row
+    reg [11:0] hold_xwa;
     reg [ 2:0] hold_end;    // last feed step: 3 (one segment) or 7 (two)
     reg        rq_busy;
     reg [ 2:0] rq_j;        // feed step: 2 channels per step, 4 steps per segment
@@ -630,8 +659,9 @@ module npu_gemm (
         if (!rst_n) begin
             df_wp <= 0; df_rp <= 0;
             dg <= 0; dp <= 0; dr <= 0; dt <= 0; d_gaddr <= 0; d_rowaddr <= 0;
-            d_lastg <= 1'b0;
+            d_lastg <= 1'b0; d_xslot <= 0;
             hold <= 0; hold_addr <= 0; hold_nb <= 0; hold_g <= 0; hold_end <= 0;
+            hold_xb <= 0; hold_xwa <= 0;
             rq_busy <= 1'b0; rq_j <= 0; inflight <= 0;
         end else begin
             if (cap2_v) df_wp <= df_wp + 7'd1;
@@ -641,6 +671,7 @@ module npu_gemm (
                 dg <= 0; dp <= 0; dr <= 0; dt <= 0;
                 d_lastg <= (ng_in == 10'd1);
                 d_gaddr <= cfg_y_addr; d_rowaddr <= cfg_y_addr;
+                d_xslot <= 0;
                 rq_busy <= 1'b0; rq_j <= 0;
             end else begin
                 if (rq_busy) begin
@@ -653,6 +684,8 @@ module npu_gemm (
                     hold_addr <= d_rowaddr;
                     hold_nb   <= d_nb;
                     hold_g    <= dg;
+                    hold_xb   <= dr;
+                    hold_xwa  <= d_xslot + {dg, 2'b00};
                     hold_end  <= d_two ? 3'd7 : 3'd3;
                     if (d_keep) begin
                         rq_busy <= 1'b1;
@@ -663,6 +696,7 @@ module npu_gemm (
                         dr <= 0;
                         if (dp == NP - 3'd1) begin
                             dp <= 0; dt <= 0;
+                            d_xslot <= 0;
                             dg <= dg + 10'd1;
                             d_lastg <= (dg == NG - 10'd2);
                             d_gaddr   <= d_gaddr + {27'd0, GW};
@@ -670,6 +704,7 @@ module npu_gemm (
                         end else begin
                             dp <= dp + 3'd1;
                             dt <= dt + 7'd1;
+                            d_xslot <= d_xslot + {1'b0, NWT};
                             d_rowaddr <= d_rowaddr + cfg_y_stride;
                         end
                     end else begin
@@ -691,6 +726,8 @@ module npu_gemm (
     reg        mq_push;
     reg [31:0] mq_push_addr;
     reg [ 3:0] mq_push_nb;
+    reg [ 4:0] mq_push_xb;
+    reg [11:0] mq_push_xwa;
     wire [CW-1:0] fe   = hold[CW*rq_j +: CW];
     wire [  11:0] fe_c = fe[55:44];
     wire [  31:0] fe_lo = {{4{fe_c[11]}}, fe_c, fe[15:0]};                    // c*2^16 + p[15:0]
@@ -708,6 +745,8 @@ module npu_gemm (
         mq_push      <= rq_busy && (rq_j[1:0] == 2'd3);
         mq_push_addr <= hold_addr + {28'd0, rq_j[2], 3'd0};
         mq_push_nb   <= seg_nb;
+        mq_push_xb   <= hold_xb;
+        mq_push_xwa  <= hold_xwa + {10'd0, rq_j[2], 1'b0};   // second segment: +2 words
     end
     // bias of channel n is in bank n%2 at n/2 = 8g + j (packed), 4g + j (plain)
     always @(*) bb_ra = pk ? {hold_g[7:0], rq_j} : {hold_g[8:0], rq_j[1:0]};
@@ -732,6 +771,8 @@ module npu_gemm (
     // segment metadata queue (rows inside the requant pipeline)
     reg [31:0] mq_addr [0:7];
     reg [ 3:0] mq_nb   [0:7];
+    reg [ 4:0] mq_xb   [0:7];
+    reg [11:0] mq_xwa  [0:7];
     reg [ 2:0] mq_wp, mq_rp;
     reg [47:0] col;
     assign seg_push = q0_v && (q0_j == 2'd3);
@@ -739,6 +780,32 @@ module npu_gemm (
         if (mq_push) begin
             mq_addr[mq_wp] <= mq_push_addr;
             mq_nb[mq_wp]   <= mq_push_nb;
+            mq_xb[mq_wp]   <= mq_push_xb;
+            mq_xwa[mq_wp]  <= mq_push_xwa;
+        end
+    end
+
+    // Y_XBANK: each segment's words to the X bank, one per cycle: word 0 at
+    // once, word 1 (bytes 4..7) in the next cycle if the segment has them.
+    // Segments are at least 4 cycles apart, so one word waits at most.
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            dx_v <= 1'b0; dx_p <= 1'b0; dx_bank <= 0; dx_wa <= 0; dx_wd <= 0; dx_wd1 <= 0;
+        end else begin
+            dx_v <= 1'b0;
+            if (seg_push && yxb) begin
+                dx_v    <= 1'b1;
+                dx_bank <= mq_xb[mq_rp];
+                dx_wa   <= mq_xwa[mq_rp];
+                dx_wd   <= col[31:0];
+                dx_wd1  <= {q1, q0, col[47:32]};
+                dx_p    <= mq_nb[mq_rp] > 4'd4;
+            end else if (dx_p) begin
+                dx_v  <= 1'b1;
+                dx_wa <= dx_wa + 12'd1;
+                dx_wd <= dx_wd1;
+                dx_p  <= 1'b0;
+            end
         end
     end
 
@@ -776,6 +843,7 @@ module npu_gemm (
             busy <= 1'b0; done <= 1'b0; fin_cnt <= 0;
             has_bias <= 0; wtrans <= 0; pk <= 0; M <= 0; K <= 0; N <= 0; KW <= 0; NG <= 0;
             NWT <= 0; NP <= 0; GW <= 0; last_nc <= 0; ls <= 0; rs <= 0; xo <= 0; wo <= 0;
+            xrb <= 1'b0; yxb <= 1'b0;
         end else begin
             done <= 1'b0;
             if (start) begin
@@ -799,10 +867,13 @@ module npu_gemm (
                 rs <= $signed(cfg_shift) > 0 ? 6'd0 : (6'd0 - cfg_shift[5:0]);
                 xo <= cfg_x_off[8:0];
                 wo <= cfg_w_off[8:0];
+                xrb <= xrb_in;
+                yxb <= cfg_flags[4] && xrb_in && pk_in;
             end else if (busy) begin
                 // finished: every tile issued, every row drained and written
                 if (sq_fin && !c_valid && credits == FD && df_empty && !rq_busy &&
-                    !f_valid && inflight == 0 && !seg_valid && wr_idle && rd_idle &&
+                    !f_valid && inflight == 0 && !seg_valid && !dx_v && !dx_p &&
+                    wr_idle && rd_idle &&
                     (rqs == RQ_DONE) && !rq_valid) begin
                     // a few cycles of margin for the last write to reach the writer
                     fin_cnt <= fin_cnt + 4'd1;

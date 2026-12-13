@@ -24,9 +24,14 @@ module npu_sdp_ram #(
 endmodule
 
 // =============================================================================
-// npu_xbank -- 2560 x 32 word RAM (full-word writes), read latency 1.
-// Built as 2048 + 512 words so it maps to 2 RAMB36 + 1 RAMB18 instead of the
-// 4 RAMB36 a single 2560-deep array gets.
+// npu_xbank -- GEMM X bank: 32-bit words, full-word writes, read latency 1.
+//   region A: words 0..2559, built as 2048 + 512 words (2 RAMB36 + 1 RAMB18
+//             instead of the 4 RAMB36 a single 2560-deep array gets)
+//   region B: words 3072..4095 (1 RAMB36)
+// Words 2560..3071 do not exist (reads give 0, writes are dropped).
+// Each RAM's output latch is reset to 0 in a cycle that reads another RAM
+// (the block RAM's own synchronous output reset), so the read word is the OR
+// of the three: no select register and no wider mux than the old 2 to 1.
 // =============================================================================
 module npu_xbank (
     input             clk,
@@ -36,18 +41,22 @@ module npu_xbank (
     input      [11:0] raddr,
     output     [31:0] rdata
 );
-    (* ram_style = "block" *) reg [31:0] lo [0:2047];
-    (* ram_style = "block" *) reg [31:0] hi [0:511];
-    reg [31:0] lo_q, hi_q;
-    reg        sel_hi;
+    (* ram_style = "block" *) reg [31:0] lo  [0:2047];
+    (* ram_style = "block" *) reg [31:0] hi  [0:511];
+    (* ram_style = "block" *) reg [31:0] rb  [0:1023];
+    reg [31:0] lo_q, hi_q, rb_q;
     always @(posedge clk) begin
-        if (we && !waddr[11]) lo[waddr[10:0]] <= wdata;
-        if (we &&  waddr[11]) hi[waddr[8:0]]  <= wdata;
-        lo_q   <= lo[raddr[10:0]];
-        hi_q   <= hi[raddr[8:0]];
-        sel_hi <= raddr[11];
+        if (we && !waddr[11])            lo[waddr[10:0]] <= wdata;
+        if (we && waddr[11:9] == 3'b100) hi[waddr[8:0]]  <= wdata;
+        if (we && waddr[11:10] == 2'b11) rb[waddr[9:0]]  <= wdata;
     end
-    assign rdata = sel_hi ? hi_q : lo_q;
+    always @(posedge clk)
+        if (raddr[11]) lo_q <= 32'd0; else lo_q <= lo[raddr[10:0]];
+    always @(posedge clk)
+        if (raddr[11:9] != 3'b100) hi_q <= 32'd0; else hi_q <= hi[raddr[8:0]];
+    always @(posedge clk)
+        if (raddr[11:10] != 2'b11) rb_q <= 32'd0; else rb_q <= rb[raddr[9:0]];
+    assign rdata = lo_q | hi_q | rb_q;
 endmodule
 
 // =============================================================================

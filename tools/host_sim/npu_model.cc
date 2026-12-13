@@ -20,24 +20,44 @@ CfuWord regs[NPU_NUM_REGS + 1];
 uint64_t g_ops = 0;
 // launch counts, printed at exit when NPU_MODEL_STATS is set
 uint64_t g_gemms = 0, g_gemm_keeps = 0, g_chains = 0, g_chain_c_once = 0, g_chain_xbank = 0;
+uint64_t g_gemm_keeps_b = 0, g_gemm_yxbank = 0;
 struct StatsAtExit {
   ~StatsAtExit() {
     if (getenv("NPU_MODEL_STATS"))
       fprintf(stderr,
-              "NPU model: %llu GEMMs (%llu X_KEEP), %llu chains (%llu C once, %llu X bank)\n",
+              "NPU model: %llu GEMMs (%llu X_KEEP), %llu chains (%llu C once, %llu X bank)"
+              ", X_KEEP from region B %llu, Y_XBANK %llu\n",
               (unsigned long long)g_gemms, (unsigned long long)g_gemm_keeps,
               (unsigned long long)g_chains, (unsigned long long)g_chain_c_once,
-              (unsigned long long)g_chain_xbank);
+              (unsigned long long)g_chain_xbank, (unsigned long long)g_gemm_keeps_b,
+              (unsigned long long)g_gemm_yxbank);
   }
 } g_stats_at_exit;
 
 int32_t R32(int i) { return (int32_t)(uint32_t)regs[i]; }
 
-// The GEMM X banks: the X of the last GEMM that loaded it, or the y of an
-// EWISE chain launch with NPU_EW_X_BANK. X_KEEP reuses it, as the hardware
-// does, so a stale reuse shows up as a wrong result.
-std::vector<int8_t> g_gemm_x;
-int g_gemm_xm = 0, g_gemm_xk = 0;
+// The GEMM X banks, as the hardware has them: region A holds the X of the
+// last GEMM that loaded X, or the Y of a GEMM with Y_XBANK; region B the y of
+// an EWISE chain launch with NPU_EW_X_BANK | NPU_EW_X_BANK_B (region A
+// without X_BANK_B). X_KEEP reuses region A, or region B with X_REGB, so a
+// stale reuse shows up as a wrong result.
+struct XRegion {
+  std::vector<int8_t> x;
+  int m = 0, k = 0;
+};
+XRegion g_xr[2];
+constexpr int kRegionWords[2] = {NPU_XB_A_WORDS, NPU_XB_B_WORDS};
+
+void xregion_put(int r, const int8_t* src, uint32_t stride, int m, int k) {
+  if (npu_xb_words(m, k) > kRegionWords[r]) {
+    fprintf(stderr, "NPU model: %d x %d does not fit X bank region %d\n", m, k, r);
+    abort();
+  }
+  g_xr[r].x.resize((size_t)m * k);
+  for (int t = 0; t < m; ++t) memcpy(&g_xr[r].x[(size_t)t * k], src + (size_t)t * stride, k);
+  g_xr[r].m = m;
+  g_xr[r].k = k;
+}
 
 void run_gemm() {
   const int8_t* x = (const int8_t*)regs[NPU_R_X_ADDR];
@@ -58,21 +78,24 @@ void run_gemm() {
     abort();
   }
   ++g_gemms;
-  if (flags & NPU_F_XKEEP) {
+  const bool keep = flags & NPU_F_XKEEP;
+  const int reg = keep && (flags & NPU_F_XREGB) ? 1 : 0;
+  // Y_XBANK only acts with X_REGB in packed mode (as in npu_gemm.v)
+  const bool yxb = (flags & NPU_F_YXBANK) && reg == 1 && !wt && (wo & 0x1FF) == 0;
+  if (keep) {
     ++g_gemm_keeps;
-    if (g_gemm_xm != M || g_gemm_xk != K) {
-      fprintf(stderr, "NPU model: X_KEEP with M=%d K=%d after M=%d K=%d\n", M, K, g_gemm_xm,
-              g_gemm_xk);
+    if (reg == 1) ++g_gemm_keeps_b;
+    if (g_xr[reg].m != M || g_xr[reg].k != K) {
+      fprintf(stderr, "NPU model: X_KEEP (region %d) with M=%d K=%d after M=%d K=%d\n", reg, M,
+              K, g_xr[reg].m, g_xr[reg].k);
       abort();
     }
   } else {
-    g_gemm_x.resize((size_t)M * K);
-    for (int t = 0; t < M; ++t) memcpy(&g_gemm_x[(size_t)t * K], x + (size_t)t * xs, K);
-    g_gemm_xm = M;
-    g_gemm_xk = K;
+    xregion_put(0, x, xs, M, K);
   }
+  const std::vector<int8_t> xcur = g_xr[reg].x;  // region A may be overwritten by Y
   for (int t = 0; t < M; ++t) {
-    const int8_t* xr = &g_gemm_x[(size_t)t * K];
+    const int8_t* xr = &xcur[(size_t)t * K];
     for (int n = 0; n < N; ++n) {
       int32_t acc = 0;
       for (int k = 0; k < K; ++k) {
@@ -84,6 +107,10 @@ void run_gemm() {
       v = v < lo ? lo : (v > hi ? hi : v);
       y[(size_t)t * ys + n] = (int8_t)v;
     }
+  }
+  if (yxb) {
+    ++g_gemm_yxbank;
+    xregion_put(0, y, ys, M, N);
   }
   ++g_ops;
 }
@@ -188,12 +215,8 @@ void run_ewise() {
       sums[r] = row_sum;
     }
   }
-  if (flags & NPU_EW_X_BANK) {  // y also into the GEMM X banks (M = rows, K = cols)
-    g_gemm_x.resize((size_t)rows * cols);
-    for (int r = 0; r < rows; ++r) memcpy(&g_gemm_x[(size_t)r * cols], y + (size_t)r * ys, cols);
-    g_gemm_xm = rows;
-    g_gemm_xk = cols;
-  }
+  if (flags & NPU_EW_X_BANK)  // y also into the GEMM X banks (M = rows, K = cols)
+    xregion_put((flags & NPU_EW_X_BANK_B) ? 1 : 0, y, ys, rows, cols);
   ++g_ops;
 }
 

@@ -46,6 +46,8 @@
 //   r / 25 at (r / 25) * NW, word i of the row at +i), so a following GEMM
 //   with K = N and M = rows can use X_KEEP. Y is still written as usual. The
 //   driver uses it only with N % 8 == 0, N <= 512 and rows <= 125.
+//   X_BANK_B (flags[12], with flags[11]): to region B of the X banks (from
+//   word 3072, read by a GEMM with X_REGB) instead of region A (from word 0).
 // Throughput: 4 elements / cycle (one buffer word of A and B, four LUT and
 //   requant lanes) when the memory keeps up.
 // =============================================================================
@@ -64,6 +66,7 @@ module npu_ewise (
     input      [31:0] cfg_flags,     // [0] bcastA [1] bcastB [3:2] mode [4] keep LUT [5] B row table
                                      // [6] row sums [7] no Y [8] fused LayerNorm
                                      // [9] chain [10] C once [11] X bank write
+                                     // [12] X bank region B
     input      [31:0] cfg_btab_addr,
     input      [31:0] cfg_sum_addr,
     input      [31:0] cfg_m,
@@ -614,7 +617,8 @@ module npu_ewise (
         end else begin
             xbo_v <= 1'b0;
             if (start) begin
-                xq_bank <= 0; xq_base <= 0; xq_i <= 0;
+                xq_bank <= 0; xq_i <= 0;
+                xq_base <= cfg_flags[12] ? 12'd3072 : 12'd0;
             end else if (xbw && q_v && q_ph) begin
                 xbo_v    <= 1'b1;
                 xbo_bank <= xq_bank;

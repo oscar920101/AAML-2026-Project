@@ -5,7 +5,7 @@
 // =============================================================================
 module tb_npu;
     parameter NCASES   = 24;     // set by run.sh from gen_tests' ncases.txt
-    parameter MEM_SIZE = 1 << 23;
+    parameter MEM_SIZE = 1 << 24;
     parameter EXP_SIZE = 1 << 23;
     parameter STALL    = 1;      // randomize ready/valid
 

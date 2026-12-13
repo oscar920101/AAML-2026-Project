@@ -17,6 +17,11 @@
 //   X_KEEP (flag 4): X is not read; the X banks still hold the X of the last
 //   GEMM that read X, which must have had the same M and K (the driver sets
 //   it only when that X is also unchanged in memory, see npu.cc)
+//   X banks: region A (2560 words a bank; X loads, Y_XBANK) and region B
+//   (1024 words a bank; EWISE X_BANK). Region of M x K: ceil(M/25)*ceil(K/4).
+//   X_REGB (flag 8, with X_KEEP): X from region B instead of region A.
+//   Y_XBANK (flag 16, with X_REGB, packed: !w_trans and w_off == 0): Y also
+//   goes into region A as the X of a GEMM with M = M, K = N.
 // =============================================================================
 #ifndef PLATFORM_SW_PROJECT_NPU_H_
 #define PLATFORM_SW_PROJECT_NPU_H_
@@ -55,6 +60,12 @@
 #define NPU_F_BIAS 1u
 #define NPU_F_WTRANS 2u
 #define NPU_F_XKEEP 4u
+#define NPU_F_XREGB 8u
+#define NPU_F_YXBANK 16u
+#define NPU_XB_A_WORDS 2560   // words per bank in X bank region A
+#define NPU_XB_B_WORDS 1024   // ... in region B
+// words per bank an M x K X takes in the X banks
+inline int npu_xb_words(int m, int k) { return ((m + 24) / 25) * ((k + 3) / 4); }
 
 #define NPU_OP_GEMM 1
 #define NPU_OP_EWISE 2
@@ -93,6 +104,7 @@
 #define NPU_EW_CHAIN 512u
 #define NPU_EW_C_ONCE 1024u  // chain: row 0's C row for every row, read once
 #define NPU_EW_X_BANK 2048u  // chain: y also into the GEMM X banks (see NpuEwise::x_bank)
+#define NPU_EW_X_BANK_B 4096u  // with X_BANK: into region B (the driver always sets it)
 #define NPU_EW_MIN_COLS_SUMS_AND_Y 5
 #define NPU_EW_MAX_ROWS 4095
 #define NPU_EW_MAX_COLS 512   // row buffers: 128 words per slot (round 43)
@@ -175,16 +187,18 @@ struct NpuEwise {
   // chain with NPU_EW_C_ONCE: b_rows[rows] (row 0's C row) is used for every
   // row and read once; the other C entries are not used
   bool c_once = false;
-  // chain: y is also written into the GEMM X banks, in the layout a GEMM
-  // with M = rows, K = cols loads, so a following GEMM on X = y (same row
-  // stride) skips reading X (X_KEEP). Used only when npu_ewise_x_bank_ok().
+  // chain: y is also written into the GEMM X banks (region B), in the layout
+  // a GEMM with M = rows, K = cols loads, so a following GEMM on X = y (same
+  // row stride) skips reading X (X_KEEP + X_REGB). Used only when
+  // npu_ewise_x_bank_ok().
   bool x_bank = false;
 };
 // The conditions for NpuEwise::x_bank (chain, Y written, rows <= the GEMM's
 // M, cols a multiple of 8 within the GEMM's K range).
 inline bool npu_ewise_x_bank_ok(const NpuEwise& e) {
   return e.x_bank && e.chain && !e.no_y && e.rows >= 1 && e.rows <= NPU_GEMM_MAX_M &&
-         e.cols % 8 == 0 && e.cols >= NPU_GEMM_MIN_K && e.cols <= NPU_GEMM_MAX_K;
+         e.cols % 8 == 0 && e.cols >= NPU_GEMM_MIN_K && e.cols <= NPU_GEMM_MAX_K &&
+         npu_xb_words(e.rows, e.cols) <= NPU_XB_B_WORDS;
 }
 // Launch an elementwise op and wait for it (handles D-cache maintenance,
 // including the B row table).

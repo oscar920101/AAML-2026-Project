@@ -21,7 +21,7 @@
 #include "fixedpoint/fixedpoint.h"  // gemmlowp (from the TFLM tree, see run.sh)
 
 static const uint32_t MEM_BASE = 0x60000000u;
-static const uint32_t MEM_SIZE = 1u << 23;  // 8 MB
+static const uint32_t MEM_SIZE = 1u << 24;  // 16 MB (tb_npu.v MEM_SIZE)
 
 struct Case {
   int m, k, n;
@@ -314,10 +314,10 @@ struct CCase {
   int conce;
 };
 
-// one chain case; xb: also write y into the GEMM X banks (flags[11]), and
-// return y (rows x cols, packed) in *yout
+// one chain case; xb: also write y into the GEMM X banks (flags[11]; 2:
+// region B, flags[12]), and return y (rows x cols, packed) in *yout
 static void emit_chain(const CCase& c, size_t ci, FILE* fc, FILE* fe,
-                       std::uniform_int_distribution<int>& b8, bool xb,
+                       std::uniform_int_distribution<int>& b8, int xb,
                        std::vector<uint8_t>* yout) {
     const int ars = c.ars < 0 ? c.cols : c.ars;
     const int ys = c.cols + c.ys_pad;
@@ -383,7 +383,7 @@ static void emit_chain(const CCase& c, size_t ci, FILE* fc, FILE* fe,
         if (yout) (*yout)[(size_t)r * c.cols + k] = (uint8_t)o2;
       }
     const uint32_t flags = (c.bca ? 1u : 0u) | ((uint32_t)c.mode << 2) | 32u | 512u |
-                           (c.conce ? 1024u : 0u) | (xb ? 2048u : 0u);
+                           (c.conce ? 1024u : 0u) | (xb ? 2048u : 0u) | (xb == 2 ? 4096u : 0u);
     uint32_t regs[24] = {MEM_BASE + a, (uint32_t)ars, MEM_BASE + b, 0u,
                          MEM_BASE + y, (uint32_t)ys, MEM_BASE + lut, flags,
                          (uint32_t)c.rows, MEM_BASE + tab, (uint32_t)c.cols, 0u, 0,
@@ -394,7 +394,7 @@ static void emit_chain(const CCase& c, size_t ci, FILE* fc, FILE* fe,
     fprintf(fc, "%08x\n%08x\n%08x\n", yg, rlen, 2u);
     for (uint8_t v : yr) fprintf(fe, "%02x\n", v);
     printf("chain case %zu: mode=%d rows=%d cols=%d bk=%d ck=%d conce=%d xb=%d\n", ci, c.mode,
-           c.rows, c.cols, c.bk, c.ck, c.conce, xb ? 1 : 0);
+           c.rows, c.cols, c.bk, c.ck, c.conce, xb);
 }
 
 static int gen_chain(FILE* fc, FILE* fe, std::uniform_int_distribution<int>& b8) {
@@ -554,9 +554,12 @@ static int gen_rowop(FILE* fc, FILE* fe, std::uniform_int_distribution<int>& b8)
 // one GEMM case. keep: X_KEEP, the result uses the previous X (px, pxs), or
 // xext (m x k, packed) when given: X that EWISE wrote into the X banks.
 // force_plain: -1 = w_off != 0 by the case index (as before), 0 / 1 = forced.
+// xflags: extra GEMM flags (8 X_REGB, 16 Y_XBANK); yout: the result rows
+// (m x n, packed).
 static void emit_gemm(const Case& c, size_t ci, FILE* fc, FILE* fe,
                       std::uniform_int_distribution<int>& b8, uint32_t& px, uint32_t& pxs,
-                      const std::vector<uint8_t>* xext, int force_plain) {
+                      const std::vector<uint8_t>* xext, int force_plain,
+                      uint32_t xflags = 0, std::vector<uint8_t>* yout = nullptr) {
     const uint32_t xs = c.k + c.x_pad;
     const uint32_t ws = (c.trans ? c.n : c.k) + c.w_pad;
     const uint32_t ys = c.n + c.y_pad;
@@ -621,15 +624,20 @@ static void emit_gemm(const Case& c, size_t ci, FILE* fc, FILE* fe,
       }
     uint32_t regs[24] = {MEM_BASE + x, xs, MEM_BASE + w, ws, MEM_BASE + y, ys,
                          MEM_BASE + b,
-                         (c.bias ? 1u : 0u) | (c.trans ? 2u : 0u) | (c.keep ? 4u : 0u),
+                         (c.bias ? 1u : 0u) | (c.trans ? 2u : 0u) | (c.keep ? 4u : 0u) | xflags,
                          (uint32_t)c.m, (uint32_t)c.k, (uint32_t)c.n,
                          (uint32_t)xo, (uint32_t)wo, (uint32_t)mult, (uint32_t)shift,
                          (uint32_t)zp, (uint32_t)lo, (uint32_t)hi};
     for (int i = 0; i < 24; ++i) fprintf(fc, "%08x\n", regs[i]);
     fprintf(fc, "%08x\n%08x\n%08x\n", yg, y_len + 16, 1u);
     for (uint8_t v : yr) fprintf(fe, "%02x\n", v);
-    printf("case %zu: m=%d k=%d n=%d trans=%d bias=%d keep=%d xo=%d wo=%d shift=%d\n", ci, c.m,
-           c.k, c.n, c.trans, c.bias, c.keep, xo, wo, shift);
+    if (yout) {
+      yout->assign((size_t)c.m * c.n, 0);
+      for (int t = 0; t < c.m; ++t)
+        for (int n = 0; n < c.n; ++n) (*yout)[(size_t)t * c.n + n] = yr[8 + t * ys + n];
+    }
+    printf("case %zu: m=%d k=%d n=%d trans=%d bias=%d keep=%d xo=%d wo=%d shift=%d xflags=%u\n",
+           ci, c.m, c.k, c.n, c.trans, c.bias, c.keep, xo, wo, shift, xflags);
 }
 
 // ---------------------------------------------------------------------------
@@ -673,6 +681,55 @@ static int gen_xbank(FILE* fc, FILE* fe, std::uniform_int_distribution<int>& b8)
   chain({1, 37, 512, false, -1, 0, 0, 0, 0, 0, 3, 0, 4, 0}, true, &y);
   chain({1, 37, 512, false, -1, 0, 0, 0, 0, 0, 3, 0, 4, 0}, false, &y2);
   gemm({37, 512, 24, false, true, 0, 0, 0, 0, 0, 0, 0, 1}, &y, 0);
+  return n;
+}
+
+// ---------------------------------------------------------------------------
+// X bank region B and Y_XBANK (FFN 1 -> FFN 2): a chain writes region B
+// (flags[11] | flags[12]); a GEMM with X_KEEP | X_REGB uses it while region
+// A holds another X; with Y_XBANK (packed) its Y also goes into region A, and
+// a GEMM with X_KEEP (region A, K = N) must use that Y. Y_XBANK must do
+// nothing in plain mode or without X_REGB.
+// ---------------------------------------------------------------------------
+static int gen_xregb(FILE* fc, FILE* fe, std::uniform_int_distribution<int>& b8, int base) {
+  int n = 0;
+  uint32_t px = 0, pxs = 0;
+  std::vector<uint8_t> y, y1;
+  auto chain = [&](const CCase& c, int xb, std::vector<uint8_t>* out) {
+    emit_chain(c, base + n, fc, fe, b8, xb, out); ++n;
+  };
+  auto gemm = [&](const Case& c, const std::vector<uint8_t>* xe, int plain, uint32_t xf,
+                  std::vector<uint8_t>* out) {
+    emit_gemm(c, base + n, fc, fe, b8, px, pxs, xe, plain, xf, out); ++n;
+  };
+  const uint32_t XB = 8, YX = 16;
+  //       m    k     n   trans  bias  xmis wmis ymis xpad wpad ypad ext keep
+  // E2: region A holds another X (a normal load) before the chain
+  gemm({125, 512, 16, false, true, 0, 0, 0, 0, 0, 0, 0, 0}, nullptr, 0, 0, nullptr);
+  // E1: LayerNorm-like chain into region B, FFN 1 (N = 2048: all 2560 words
+  // of region A), then FFN 2-like (K = 2048) on region A
+  chain({1, 125, 512, false, -1, 0, 0, 0, 0, 0, 3, 40, 10, 0}, 2, &y);
+  gemm({125, 512, 2048, false, true, 0, 0, 0, 0, 0, 0, 0, 1}, &y, 0, XB | YX, &y1);
+  gemm({125, 2048, 64, false, true, 0, 0, 0, 0, 0, 0, 0, 1}, &y1, 0, 0, nullptr);
+  // E4: region B is untouched by region A writes; a normal load then X_KEEP
+  gemm({125, 512, 40, false, true, 0, 0, 0, 0, 0, 0, 0, 1}, &y, 0, XB, nullptr);
+  gemm({125, 512, 32, false, true, 0, 0, 0, 0, 0, 0, 0, 0}, nullptr, 0, 0, nullptr);
+  gemm({125, 512, 48, false, true, 0, 0, 0, 0, 0, 0, 0, 1}, nullptr, 0, 0, nullptr);
+  // E5: Y_XBANK in plain mode (w_off != 0), and without X_REGB: region A
+  // keeps the X loaded above (the X_KEEP after each uses it)
+  gemm({125, 512, 24, false, true, 0, 0, 0, 0, 0, 0, 0, 1}, &y, 1, XB | YX, nullptr);
+  gemm({125, 512, 16, false, true, 0, 0, 0, 0, 0, 0, 0, 1}, nullptr, 0, 0, nullptr);
+  gemm({125, 512, 16, false, true, 0, 0, 0, 0, 0, 0, 0, 1}, nullptr, 0, YX, nullptr);
+  gemm({125, 512, 24, false, true, 0, 0, 0, 0, 0, 0, 0, 1}, nullptr, 0, 0, nullptr);
+  // E3: rows not a multiple of 25, N not a multiple of 16: the last group's
+  // second segment has 1 byte (N = 1001: its second word is not written) or
+  // 6 bytes (N = 1006), misaligned / padded Y
+  chain({0, 37, 512, false, -1, 3, 1, 2, 3, 1, 3, 0, 4, 0}, 2, &y);
+  gemm({37, 512, 1001, false, false, 0, 0, 3, 0, 0, 5, 0, 1}, &y, 0, XB | YX, &y1);
+  gemm({37, 1001, 24, false, true, 0, 0, 0, 0, 0, 0, 0, 1}, &y1, 0, 0, nullptr);
+  chain({1, 50, 512, true, 1, 0, 0, 0, 0, 0, 10, 0, 3, 0, 1}, 2, &y);
+  gemm({50, 512, 1006, false, true, 0, 0, 1, 0, 0, 2, 0, 1}, &y, 0, XB | YX, &y1);
+  gemm({50, 1006, 21, false, false, 1, 0, 2, 3, 0, 1, 0, 1}, &y1, 0, 0, nullptr);
   return n;
 }
 
@@ -727,6 +784,7 @@ int main() {
   nc += gen_chain(fc, fe, b8);
   nc += gen_rowop(fc, fe, b8);
   nc += gen_xbank(fc, fe, b8);
+  nc += gen_xregb(fc, fe, b8, 200);
   fclose(fc);
   fclose(fe);
   FILE* fm = fopen("mem.hex", "w");
