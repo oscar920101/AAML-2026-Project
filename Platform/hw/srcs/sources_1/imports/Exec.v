@@ -312,19 +312,33 @@ assign reg_fwd_data2_o = started ? held_fwd_data2 : current_fwd_data2;
 // ====================================================================
 
 // ALU src
-wire [31:0] ALU_src1, ALU_src2;
-Mux2to1 #(.size(32)) m_ALU_SRC1_MUX(
-    .sel(ALU_sel1_o),
-    .s0(pc_o),
-    .s1(reg_fwd_data1_o),
-    .out(ALU_src1)
-);
-Mux2to1 #(.size(32)) m_ALU_SRC2_MUX(
-    .sel(ALU_sel2_o),
-    .s0(reg_fwd_data2_o),
-    .s1(imm_o),
-    .out(ALU_src2)
-);
+//
+// Timing (100 MHz): the ALU is used only in an instruction's first EX cycle
+// (ALU_done = ALU_start), where started == 0 and reg_fwd_data*_o equals
+// current_fwd_data*. So each operand is one 4:1 mux of WB / register file /
+// MEM / (pc or imm), with a select formed in ID and registered with the
+// instruction: no `started` mux and no separate pc / imm mux in front of the
+// shifter and adder. Select 3 = pc (operand 1) or imm (operand 2).
+wire [1:0] alu1_sel_next = ALU_sel1_i ? fwd1_sel_next : 2'd3;
+wire [1:0] alu2_sel_next = ALU_sel2_i ? 2'd3 : fwd2_sel_next;
+wire [1:0] alu1_sel, alu2_sel;
+PipelineRegister #(.WIDTH(4))  reg_alu_sel   (.clk(clk), .rst_n(rst_n), .clear(1'b0), .en(en),
+    .data_i({alu1_sel_next, alu2_sel_next}), .data_o({alu1_sel, alu2_sel}));
+reg [31:0] ALU_src1, ALU_src2;
+always @(*) begin
+    case (alu1_sel)
+        2'd0:    ALU_src1 = wb_data_i;
+        2'd2:    ALU_src1 = MEM_fwd_data_i;
+        2'd3:    ALU_src1 = pc_o;
+        default: ALU_src1 = reg_rd_data1_o;
+    endcase
+    case (alu2_sel)
+        2'd0:    ALU_src2 = wb_data_i;
+        2'd2:    ALU_src2 = MEM_fwd_data_i;
+        2'd3:    ALU_src2 = imm_o;
+        default: ALU_src2 = reg_rd_data2_o;
+    endcase
+end
 
 assign bypass_start = EX_start_o && (|bypass_sel_o);
 assign ALU_start = EX_start_o && (|ALU_ctrl_o);

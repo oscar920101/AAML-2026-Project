@@ -825,7 +825,13 @@ module npu_ewise (
     wire [31:0] vr_w     = vr_ram[sd_pos[7:2]];
     wire        r_hit    = r_val[sd_rv];
     wire [16:0] r_off_q  = r_off[sd_rv];
-    wire        p_used   = p_val[sd_h];
+    // p_val[sd_h] for the DD_PR probe, read one cycle ahead into a register
+    // (timing, 100 MHz: the 512:1 read was in front of the write enables of
+    // p_key / p_off / pr_roff / umb). sd_h is set in DD_RL (to the key's hash)
+    // or moved to sd_h + 1 by a failed probe; p_val itself changes only in the
+    // DD_PR cycle that ends the probe, so the early read is the same value.
+    reg         p_used_r;
+    wire        p_used   = p_used_r;
     wire [15:0] p_key_q  = p_key[sd_h];
     wire [16:0] p_off_q  = p_off[sd_h];
     wire [15:0] key_rl   = {sd_m, sd_rv};
@@ -849,6 +855,7 @@ module npu_ewise (
             k1 <= 0; k2 <= 0; r_next <= 0; p_next <= 0; r_val <= 0; p_val <= 0;
             sd_s <= 0; sd_th <= 0; sd_m <= 0; sd_pos <= 0; sd_rv <= 0; sd_i <= 0; sd_cmp <= 1'b0;
             sd_key <= 0; sd_h <= 0; cur_roff <= 0; cur_toff <= 0;
+            p_used_r <= 1'b0;
         end else if (start) begin
             dd_st <= DD_IDLE; dd_done <= 0; df_wp <= 0; df_rp <= 0; df_n <= 0;
             k1 <= 0; k2 <= 0; r_next <= 0; p_next <= 0; r_val <= 0; p_val <= 0;
@@ -886,6 +893,7 @@ module npu_ewise (
                     end
                     sd_key <= key_rl;
                     sd_h <= key_rl[8:0] ^ key_rl[15:7];   // (key ^ key >> 7) & 511
+                    p_used_r <= p_val[key_rl[8:0] ^ key_rl[15:7]];
                     dd_st <= DD_PR;
                 end
                 DD_PR: if (p_used && p_key_q == sd_key) begin
@@ -899,6 +907,7 @@ module npu_ewise (
                     dd_st <= DD_ST;
                 end else begin
                     sd_h <= sd_h + 9'd1;
+                    p_used_r <= p_val[sd_h + 9'd1];
                 end
                 DD_ST: begin
                     dd_done <= dd_done + 9'd1;

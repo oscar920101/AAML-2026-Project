@@ -714,7 +714,12 @@ module npu_gemm (
     wire can_take = !rq_busy || (rq_j == hold_end);
     // P_OUTER: rows go to the pass buffer, not to the writer; pass dp may
     // reuse its half once the emitter has read pass dp - 2 (e_t >= d_tb - 25)
-    wire pb_free  = ({1'b0, e_t} + 8'd25 >= {1'b0, d_tb});
+    // Registered (timing, 100 MHz: the add and compare were in front of
+    // do_pop). From last cycle's e_t, which only grows by 1 a cycle, so the
+    // value is at worst one cycle late in becoming true; for the cycle after
+    // d_tb grows (a new pass) it is forced false.
+    reg  pb_free_r, tb_chg;
+    wire pb_free  = pb_free_r && !tb_chg;
     wire do_pop   = busy && !df_empty && can_take &&
                     (po ? pb_free : ({1'b0, inflight} + d_nseg <= {1'b0, seg_space}));
     wire seg_push;
@@ -730,7 +735,10 @@ module npu_gemm (
             hold_xb <= 0; hold_xwa <= 0;
             rq_busy <= 1'b0; rq_j <= 0; inflight <= 0;
             d_tb <= 0; hold_bi <= 0; hold_lg <= 1'b0;
+            pb_free_r <= 1'b1; tb_chg <= 1'b0;
         end else begin
+            pb_free_r <= ({1'b0, e_t} + 8'd25 >= {1'b0, d_tb});
+            tb_chg    <= 1'b0;
             if (cap2_v) df_wp <= df_wp + 7'd1;
             // (P_OUTER: the drain does not write to the writer, the packer does)
             if (!po)
@@ -738,6 +746,7 @@ module npu_gemm (
             if (start) begin
                 df_wp <= 0; df_rp <= 0;
                 dg <= 0; dp <= 0; dr <= 0; dt <= 0; d_tb <= 0;
+                pb_free_r <= 1'b1;               // e_t, d_tb both 0
                 d_lastg <= (ng_in == 10'd1);
                 d_gaddr <= cfg_y_addr; d_rowaddr <= cfg_y_addr;
                 d_xslot <= 0;
@@ -771,6 +780,7 @@ module npu_gemm (
                                 d_lastg <= (NG == 10'd1);
                                 dp <= dp + 3'd1;
                                 d_tb <= d_tb + 7'd25;
+                                tb_chg <= 1'b1;
                                 dt <= d_tb + 7'd25;
                             end else begin
                                 dg <= dg + 10'd1;
