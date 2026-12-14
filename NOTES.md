@@ -1393,6 +1393,45 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
     N = 512 in one launch exceeds the transposed W buffer, 1,024 words).
     Reading V's 64 KB cannot be avoided: a V projection that writes Vᵀ
     would turn its write-back into scattered 1-byte writes.
+- Findings 2026-12-14, LayerNorm last step (measurement only, not
+  implemented): is the last chain launch (`x·rg` + `xs + t`, with
+  `X_BANK`) bound by reading x? The idea was to keep x on chip (in the X
+  bank) so this launch does not read it from DDR. Board probe on main
+  f21b07f's code (throwaway copy `probe_ua`, `-DLN_PROBE`,
+  `logs/runs/final_lnprobe.log` and `final_lnprobe2.log`, 1 sample, both
+  runs PASS). In each of the 15 R = 125 calls, the real launch ran first,
+  then the variants wrote into scratch `c`, and the real launch ran again
+  last to restore y and the X bank. Per call (average over the 15 calls,
+  range in brackets):
+  - Real chain: 39.8 K (36–50 K). A second run of it (warm cache) takes
+    the same, so the driver and cache work are small. Without `X_BANK`
+    it is 0.15 K less.
+  - The same chain with A stride 0 (one x row for all rows, read once:
+    no x stream): 35.9 K (35.3–36.4 K). This does not depend on how often
+    the rg row (1–111 changes) or the t row (29–124 changes) changes.
+  - Single-step launches: write 64 KB and read almost nothing (`r·γ`
+    over R rows) 27.8 K (2.3 B/cycle); `x·rg` read and write 32.4 K;
+    `x·rg` read only (no Y, row sums) 26.1 K (22.9 K with one rg row, 34 K
+    with 100 or more rg row changes).
+  - Why about 36 K without x: in chain mode both steps share EWISE's single
+    issue slot (one quad of 4 elements per cycle, `npu_ewise.v`
+    `can_issue` / `sel_sq`). One row of 512 takes 2 × 128 issue cycles, so
+    the floor is 125 × 256 = 32 K. The first launch (`LN_FUSE`: ADD
+    interleaved with SQD) issues the same way, so its 38 K is probably
+    bound the same way (not measured).
+  - The calls above 40 K (4 of 15) are the ones with 71–111 rg row
+    changes. There the reads of x, the rg rows and the t rows (up to
+    1.5 KB per row) exceed DDR read bandwidth.
+  - Conclusion: keeping x in the X bank saves at most chain minus the
+    no-x variant, about 4.4 K per call × 16, about 70 K per inference
+    (0.7%), and only on the calls with many rg row changes. It needs a new
+    X bank read path into EWISE and space next to region A / B. Not worth
+    it. The real limit is the shared issue slot. Issuing both steps in the
+    same cycle would bring this launch to about the write bound (about
+    29 K) and maybe shorten the first launch too (estimate 1–2%, not
+    measured). It needs four more requant lanes, about 16 DSPs; DSPs are
+    240/240, and LUT multipliers would take LUT from 90% to over 95%.
+    This is an architectural trade-off for the user to decide.
 - Round 49 (HEAD_BMM write-back and load overlap, exp/hbmm-pouter, on main 9c81672).
   - **Profile first.** main 9c81672 runs the round 48 code (later commits
     only touched docs), so the round 48 board profile is main's
