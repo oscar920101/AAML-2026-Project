@@ -387,7 +387,7 @@ Exec m_EX(
     .cmp_op_i         (cmp_op), .ALU_sel1_i       (ALU_sel1),
     .ALU_sel2_i       (ALU_sel2), .ALU_ctrl_i       (ALU_ctrl), .is_MUL_DIV_i     (is_MUL_DIV),
     .MUL_DIV_ctrl_i   (MUL_DIV_ctrl), .csr_addr_i       (decode_csr_addr), .is_csr_i         (is_csr),
-    .is_npu_i         (is_npu), .bypass_sel_i     (bypass_sel), .fetch_invalid_i  (fetch_invalid),
+    .is_npu_i         (is_npu), .bypass_sel_i     (bypass_sel), .fetch_invalid_i  (fetch_invalid), .kill_i (ex_redirect_q),
     .MEM_rd_next_i    (MEM_rd_next), .MEM_fwd_en_next_i (MEM_fwd_en_next), .MEM_fwd_data_i (MEM_result),
     .WB_rd_next_i     (WB_rd_next), .WB_fwd_en_next_i (WB_fwd_en_next), .wb_data_i (wb_data_in),
 

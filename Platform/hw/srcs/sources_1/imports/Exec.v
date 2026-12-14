@@ -62,6 +62,9 @@ module Exec(
     ,input wire [1:0] bypass_sel_i
     // fence
     ,input wire fetch_invalid_i
+    // the cycle after an EX redirect (Backend_top.v ex_redirect_q): the
+    // instruction in EX is a wrong-path one and acts as a bubble
+    ,input wire kill_i
 
     // forwarding: MEM / WB rd and "writes rd != 0" as they will be after the
     // next edge (EX_MEM_Reg.v / Writeback.v rd_next_o, fwd_en_next_o)
@@ -163,7 +166,14 @@ wire SYS_done;
 // by the branch compare) off ~270 flip-flops (timing, 100 MHz).
 // data
 PipelineRegister #(.WIDTH( 1)) reg_is_impl   (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en), .data_i(is_impl_i),   .data_o(is_impl_o));
-PipelineRegister #(.WIDTH( 1)) reg_pc_valid  (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en), .data_i(pc_valid_i),   .data_o(pc_valid_o));
+// Timing (100 MHz): EX_clear no longer carries redirect_flush (the branch
+// compare), so on a redirect cycle ID's wrong-path instruction does enter EX.
+// kill_i (ex_redirect_q, a register) turns it into a bubble on its only EX
+// cycle: every effect of an EX instruction (unit starts, mem_req, EX_done's
+// result, a redirect, the register write) is gated by pc_valid_o.
+wire pc_valid_q;
+PipelineRegister #(.WIDTH( 1)) reg_pc_valid  (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en), .data_i(pc_valid_i),   .data_o(pc_valid_q));
+assign pc_valid_o = pc_valid_q & ~kill_i;
 PipelineRegister #(.WIDTH(32)) reg_inst      (.clk(clk), .rst_n(rst_n), .clear(1'b0), .en(en),  .data_i(inst_i),     .data_o(inst_o));
 PipelineRegister #(.WIDTH(32)) reg_pc        (.clk(clk), .rst_n(rst_n), .clear(1'b0), .en(en),  .data_i(pc_i),      .data_o(pc_o));
 PipelineRegister #(.WIDTH(32)) reg_pc_p4     (.clk(clk), .rst_n(rst_n), .clear(1'b0), .en(en),  .data_i(pc_p4_i),   .data_o(pc_p4_o));

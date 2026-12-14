@@ -144,14 +144,17 @@ wire admit_stall = EX_own_stall | admit_block_o;
 //
 // An EX redirect squashes the wrong path over two cycles (timing, 100 MHz:
 // redirect_flush reaches only EX's control bits, not ID's ~100 registers):
-//  - redirect cycle: EX_clear keeps ID's wrong-path instruction out of EX. ID
-//    itself may still advance, taking another wrong-path instruction.
-//  - next cycle (ex_redirect_q_i): EX_clear again keeps ID's content out of
-//    EX, and ID_en / ID_clear empty ID whether or not admission is blocked.
+//  - redirect cycle: ID's wrong-path instruction may enter EX (EX_clear does
+//    not carry redirect_flush: timing, 100 MHz). ID itself may still advance,
+//    taking another wrong-path instruction.
+//  - next cycle (ex_redirect_q_i): Exec.v's kill_i makes EX's wrong-path
+//    instruction a bubble (its pc_valid_o is 0, so it starts nothing and
+//    leaves at once), EX_clear keeps ID's content out of EX, and ID_en /
+//    ID_clear empty ID whether or not admission is blocked.
 //    The frontend takes the redirect on this same cycle.
 // The wrong-path instruction in ID can only stall admission or move the RAS
 // in between; RAS.v undoes that move on the next cycle.
-assign EX_clear = redirect_flush | admit_block_o | ex_redirect_q_i;
+assign EX_clear = admit_block_o | ex_redirect_q_i;
 
 // ID_en also asserts on ex_redirect_q_i: PipelineRegister's clear is
 // subordinate to en, so without this a wrong-path instruction sitting in ID
