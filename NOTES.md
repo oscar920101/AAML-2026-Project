@@ -60,8 +60,62 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
 | 47 | 2026-12-14 | exp/ln-hwdedup | LayerNorm row dedup in the NPU: EWISE `LN_DEDUP` (flags[13], with `LN_FUSE`, M ≤ 256). The LUT adds U (255 thresholds on the SQD row sum) and Vr (the r of each step), built in Prepare from the r table and checked against it; per row an 8-step search gives r, a direct table numbers r and a 512-slot linear-probing table numbers (m, r), in order of first appearance; after the last row the NPU writes the row tables, ur / um and k1 / k2 (the D block). The LayerNorm tail runs its three launches from these tables (`TailFromTables`). Built on round 46. | 48,222,162 (507 ms) | 95 MHz | +0.136 ns fresh clone, twice (WHS +0.008 ns) | 5/5 PASS, −2.7% (main 521 ms); RERUN_OK (4 runs, 507 ms). LayerNorm R = 125 per call 118.2 K → 104.5 K (CPU 21.1 K → 9.9 K). hw_sim 138/138 STALL 0 (the 125 old cases with the same cycles as round 45) and STALL 1 (138/138); host sim 5/5, `compare_models.sh 100` IDENTICAL with and without `NPU_DISABLE_LN_HWDEDUP`. LUT 53,746 → 56,601 (89%; EWISE +2,704), BRAM 131, DSP 240. Worst path now in the smartconnect (route 9.1 ns), not in the NPU. Merged into main 2026-12-14 (user's request). |
 | 48 | 2026-12-14 | exp/rowop-overlap | ROWOP: front FSM (WAIT, SUM, DRAIN, HAND) sums row r + 1 while back FSM (RECIP, OUT or the ROWSUM write) finishes row r; row buffer 4 slots and a second copy (SUM and OUT read separately); `sh` applied with `scale` at the end of RECIP; RECIP waits only for o1–o3 to be empty. | 47,880,246 (504 ms) | 95 MHz | +0.315 ns fresh clone, twice (WHS +0.012 ns) | 5/5 PASS, −0.7% (main 507 ms); RERUN_OK (4 runs, 504 ms). ATTN_PRE 296,410 → 228,176 cycles per inference; softmax 1000×125 in hw_sim 144,578 → 110,613. hw_sim 149/149 with STALL 0 and 1 (the 125 non-rowop cases with the same cycles as round 47). LUT 56,412, BRAM 131.5, DSP 240. Worst path now ROWOP `ll_i` → G LUTRAM write address (route 9.4 ns). Merged into main 2026-12-14 (user's request). |
 | 49 | 2026-12-14 | exp/hbmm-pouter | GEMM `P_OUTER` (flags[5], plain mode without bias or X_KEEP, N ≤ 128; set by `npu_gemm_launch`, i.e. HEAD_BMM): W first and kept whole, then X; tiles pass-outer, so X passes 1–4 load under the compute; requantized segments into a pass buffer (the two bias banks, 1024 × 64 bit), an emitter reads rows back in order and a packer re-cuts them into aligned 8-byte segments that the writer merges into whole lines. | 47,437,994 (499 ms) | 95 MHz | +0.119 ns fresh clone, twice (WHS +0.009 ns) | 5/5 PASS, −1.0% (main 504 ms); RERUN_OK (4 runs, 499 ms). HEAD_BMM 445,092 → 357,624 cycles per inference. hw_sim 167/167 with STALL 0 and 1 (the 149 older cases with the same cycles as round 48); host sim 5/5. LUT 57,252 (+840), BRAM 131.5, DSP 240. Worst path CPU `npu_funct7_r` → NPU `regs` (route 9.85 ns). Merged into main 2026-12-14 (user's request). |
+| P1 | 2026-12-14 | exp/paul-100mhz | 100 MHz with CPU / NPU timing fixes (variant C): EX_clear no longer carries `redirect_flush`; the wrong-path instruction that enters EX on a redirect cycle is made a bubble by `kill_i` (= `ex_redirect_q`) on `pc_valid_o`. ALU operands are one 4:1 mux (WB / regfile / MEM / pc or imm) with a select formed in ID. EWISE dedup reads `p_val[sd_h]` one cycle early (`p_used_r`). GEMM P_OUTER `pb_free` registered. See notes for variants A–D2. | 47,549,644 (475 ms) | 100 MHz | +0.159 ns fresh clone (WHS +0.005 ns) | 5/5 PASS, −4.8% (main 499 ms); RERUN_OK, STRESS_MATCH, hw_sim 167/167 (STALL 0, 1). Not merged (user: results stay on the branch). |
+| P2 | 2026-12-14 | exp/paul-100mhz (software only, P1 bitstream) | Compiler flags for our sources through `APP_DEFINES`: `-funroll-loops`, `-O2`, `-Os`, `-O1`, `-O2 -falign-functions=32 -falign-loops=32`. | 47,868,330 / 47,503,192 / 47,799,878 / 47,605,161 / 47,539,764 | 100 MHz | (same bitstream) | Dropped: +0.67% / −0.10% / +0.53% / +0.12% / −0.02%; all within the ±1% code-placement noise, none changes the ms (475–478). |
 
 ## Notes
+
+- Round P1 (100 MHz, exp/paul-100mhz, on main 1b1f2c4; by the second
+  development line, kept on its branch).
+  - **Profile first** (main 1b1f2c4 at 95 MHz, fresh-clone bitstream, WNS
+    +0.119 ns, board 5/5, 47,491,248 cycles, 499 ms; `final_prof_main.log`,
+    sample 1, 9.42 M): FC 74.6%, LayerNorm 16.5%, HEAD_BMM 3.8%, ATTN_PRE
+    2.4%, UNIFORM_ATTN 1.8%; NPU busy 96% of the sample, D-cache maintenance
+    1%, CPU about 3%. FC is at the DSP limit, so the clock is the largest
+    lever left (−5%); software can win at most about 3%.
+  - **Variants** (each a fresh clone of the branch, unmodified
+    `build_SoC.tcl`; WNS / WHS):
+    - A: main, only `PLATFORM_CLOCK_HZ` 100 MHz: +0.105 / +0.005 ns.
+      Board 5/5, 47,551,056 cycles, 475 ms; RERUN_OK; STRESS_MATCH.
+      315 setup paths under 0.4 ns (CPU EX forwarding → ALU → EX/MEM
+      0.105; branch compare → redirect → EX_clear → EX control registers
+      0.113–0.220; EWISE `sd_h` → dedup LUTRAM write enables 0.128; GEMM
+      `e_t` → `pb_free` → `do_pop` 0.134; CPU → NPU register nets 0.145).
+    - A again with Vivado limited to 4 threads (`general.maxThreads` in a
+      separate `Vivado_init.tcl`): +0.105 / +0.005 ns, the same. A build of
+      the same sources is deterministic; the ±0.3 ns spread in these notes
+      comes from source changes moving the placement.
+    - B = A + EX_clear without `redirect_flush` (Exec.v `kill_i`): +0.009 ns;
+      the EX_clear paths left the list, EWISE `sd_h` became the worst. Board
+      5/5, 47,550,976 cycles (no change), STRESS_MATCH.
+    - C = B + ALU operand mux + EWISE `p_used_r` + GEMM `pb_free_r`: +0.159
+      / +0.005 ns, 88 paths under 0.4 ns. Worst: LSU load queue count →
+      EX `reg_alu_sel` (12 levels). Board 5/5, 47,549,644 cycles, 475 ms;
+      RERUN_OK (4 × 475 ms; the first attempt got no SYNC, WSL); STRESS_MATCH;
+      hw_sim 167/167 STALL 0 and 1 (`hwsim_C_s{0,1}.log`, 105 min each run
+      in parallel).
+    - D = C + `lsu_queue.v` pointers / count narrowed to 1 / 2 bits (the
+      2-entry queue used 32-bit registers) + `max_fanout = 16` on GEMM
+      `df_wp` / `df_rp`: +0.085 ns, 674 paths under 0.4 ns, worst now 0–1
+      logic levels (reset nets, CPU → NPU registers). D1 (only the queue):
+      +0.050 ns. D2 (only max_fanout): +0.053 ns. Reverted: past C the
+      structural fixes are smaller than the placement spread.
+  - **Kill logic (why it is safe).** On a redirect cycle EX_en = 1, so ID's
+    wrong-path instruction enters EX. On the next cycle `ex_redirect_q` is
+    1: `pc_valid_o` is 0, so EX_start (unit starts, `mem_req`, MUL/DIV, NPU),
+    `EX_has_result` (MEM_clear, forwarding enables), `control_resolved` /
+    `fencei_flush` and `EX_live_reg_wr_en` are all 0; EX_done is 1, so it
+    leaves at once, and EX_clear (`ex_redirect_q`) keeps ID out of EX. RAS
+    already moved on that admission before (it moves on EX_en, not on
+    EX_clear) and is undone by `ex_redirect_q` as before.
+  - **ALU operands.** ALU_done = ALU_start, so the ALU result is used only
+    in an instruction's first EX cycle, where `started` is 0 and the
+    forwarded operand equals `current_fwd_data`. The select (0 WB, 1
+    regfile, 2 MEM, 3 pc / imm) is formed in ID from the forwarding select
+    and ALU_sel1 / ALU_sel2 and registered (`reg_alu_sel`).
+  - **GEMM `pb_free_r`.** From last cycle's `e_t` (grows by at most 1 a
+    cycle: at worst one cycle late to become true) and forced false for the
+    cycle after `d_tb` grows (`tb_chg`); set true at start (e_t = d_tb = 0).
 
 - Round 1: the old worst path was regfile (negedge write) → `jalr` target
   adder, a half-cycle path. The new worst path is the CPU hazard/stall → instruction-queue
