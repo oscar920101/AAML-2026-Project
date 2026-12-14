@@ -47,17 +47,18 @@ bit-exact with the golden outputs.
 | + FFN 1 output also written into the X banks (GEMM `Y_XBANK`, new region B) | 9.9 M | FFN 2 skips reading its 256 KB X: 401 K → 337 K cycles each, 7 per inference (round 45) |
 | + LayerNorm row dedup in the NPU (EWISE `LN_DEDUP`) | 9.6 M | the fused first launch also numbers the distinct r and (m, r) and writes the row tables; no CPU dedup (round 47, 507 ms) |
 | + ROWOP two rows overlapped (front FSM sums row r + 1 while the back FSM does RECIP and OUT of row r) | 9.5 M | about 111 instead of 145 cycles per 125-wide softmax row; ATTN_PRE 296 K → 228 K cycles (round 48, 504 ms) |
+| + HEAD_BMM: W first and X under the compute, Y written back as whole lines (GEMM `P_OUTER`) | 9.5 M | HEAD_BMM 445 K → 358 K cycles per inference (round 49, 499 ms) |
 
 Full board run of the submission (8,000,000-byte arena, unmodified
-`build_SoC.tcl`, **95 MHz**, WNS +0.315 ns / WHS +0.012 ns, built from a
+`build_SoC.tcl`, **95 MHz**, WNS +0.119 ns / WHS +0.009 ns, built from a
 fresh clone with `make prog`). An earlier version (round 27) met 100 MHz
 with +0.031 ns (64.3 M cycles, 0.643 s); 95 MHz was chosen for timing
 margin.
 
 | Samples | Result | Cycles |
 |---|---|---|
-| 0–4 | all PASS | 9.55 M, 9.50 M, 9.56 M, 9.61 M, 9.68 M |
-| Total | 5 / 5 PASS | **47.9 M** (0.504 s at 95 MHz) |
+| 0–4 | all PASS | 9.46 M, 9.41 M, 9.47 M, 9.52 M, 9.59 M |
+| Total | 5 / 5 PASS | **47.4 M** (0.499 s at 95 MHz) |
 
 Per-round history, including failed attempts, is in [`NOTES.md`](../NOTES.md).
 The rules for which files may change are in [`CLAUDE.md`](../CLAUDE.md).
@@ -286,10 +287,13 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
   −5.5 tiles (111.5 → 106), no cycle changes. Larger shapes go to the CPU. Packed GEMM added about 8 K
   LUTs (wrap counters, wider row capture and drain FIFO) and 8 RAMB36
   (16 W banks).
-* The submission runs at 95 MHz: WNS +0.315 ns (WHS +0.012 ns) with the
+* The submission runs at 95 MHz: WNS +0.119 ns (WHS +0.009 ns) with the
   course's unmodified `build_SoC.tcl` (which must not be changed), built
-  from a fresh clone (twice, same result). Since round 48 the worst path is
-  ROWOP's `ll_i` → G LUTRAM write address (9.4 ns of route). Round 47
+  from a fresh clone (twice, same result). Since round 49 (GEMM `P_OUTER`,
+  LUT 90%) the worst path is the CPU's NPU command register
+  (`npu_funct7_r`) → the NPU register file (9.85 ns of route). Round 48 had
+  +0.315 ns with ROWOP's `ll_i` → G LUTRAM write address (9.4 ns of
+  route). Round 47
   (LayerNorm dedup in EWISE, LUT 89%) had +0.136 ns with the worst path in
   the smartconnect read FIFO (`r_payld_fifo` → `mesg_reg`, 9.1 ns of
   route), not in the NPU. Round 45 had +0.275 ns;
@@ -687,28 +691,28 @@ When you change the RTL, add a case to `tools/hw_sim/gen_tests.cc`. When you
 change an op's semantics, update the C model in
 `tools/host_sim/npu_model.cc` and `npu.h` too.
 
-## 6. Where the time goes (submission, round 48)
+## 6. Where the time goes (submission, round 49)
 
-`OP_PROFILE` on the board, 95 MHz, sample 1: 9.53 M cycles
-(`logs/runs/final_prof_r48.log`; apart from ATTN_PRE every op is within
-0.1% of the 507 ms version, main a3f08f5). Earlier profiles are in NOTES.md
+`OP_PROFILE` on the board, 95 MHz, sample 1: 9.43 M cycles
+(`logs/runs/final_prof_r49.log`; apart from HEAD_BMM every op is within
+0.1% of the 504 ms version, round 48). Earlier profiles are in NOTES.md
 (one per round).
 
 | Op | Cycles | Share | Notes |
 |---|---|---|---|
-| FULLY_CONNECTED (38) | 7.04 M | 74% | NPU 6.92 M. The m = 125 layers run at 96–99% of 400 MACs/cycle (FFN 1 and FFN 2 332 K / 337 K cycles each against 328 K); the m = 1 layers (1.0 M) are bound by the W stream (about 3.9 B/cycle). More speed needs a higher clock. |
-| AAML_LAYER_NORM (17, with the residual ADD) | 1.57 M | 16% | NPU 1.38 M, cache 0.05 M, CPU about 0.14 M (MEAN tail, driver; the row dedup runs on the NPU since round 47, which took the op from 1.81 M). Left: the small `r·γ` pass and the CPU part. |
-| AAML_HEAD_BMM (4) | 0.45 M | 4.7% | NPU 0.43 M at 21–33% DSP use (requant 2 values/cycle, per-head latency). |
+| FULLY_CONNECTED (38) | 7.04 M | 75% | NPU 6.92 M. The m = 125 layers run at 96–99% of 400 MACs/cycle (FFN 1 and FFN 2 332 K / 337 K cycles each against 328 K); the m = 1 layers (1.0 M) are bound by the W stream (about 3.9 B/cycle). More speed needs a higher clock. |
+| AAML_LAYER_NORM (17, with the residual ADD) | 1.57 M | 17% | NPU 1.38 M, cache 0.05 M, CPU about 0.14 M (MEAN tail, driver; the row dedup runs on the NPU since round 47, which took the op from 1.81 M). Left: the small `r·γ` pass and the CPU part. |
+| AAML_HEAD_BMM (4) | 0.36 M | 3.8% | NPU 0.34 M. `P_OUTER` since round 49 (was 0.45 M): X loads under the compute, Y goes out as whole lines; Q·Kᵀ is now bound by the requant (2 values/cycle). |
 | AAML_ATTN_PRE (2, softmax folded in) | 0.23 M | 2.4% | NPU 0.22 M: one ROWOP softmax with the input remap; two rows overlapped since round 48 (was 0.30 M) |
 | AAML_UNIFORM_ATTN (6) | 0.17 M | 1.8% | NPU 0.15 M: twelve 1×125×256 GEMMs, mostly fixed cost |
 | GATHER, STRIDED_SLICE, TANH, DEQUANTIZE | 0.07 M | 0.7% | |
 
-The NPU is busy for 9.13 M cycles (96%); cache maintenance takes 0.10 M
+The NPU is busy for 9.04 M cycles (96%); cache maintenance takes 0.09 M
 and the CPU alone about 0.30 M.
 
 * **Clock:** allowed in 5 MHz steps via `PLATFORM_CLOCK_HZ` in
   `Platform/sw/app/platform_config.h`. Slack must stay ≥ 0. The submission
-  runs at 95 MHz (+0.315 ns from a fresh clone); an earlier version met
+  runs at 95 MHz (+0.119 ns from a fresh clone); an earlier version met
   100 MHz (+0.031 ns) but with little margin, and builds vary by about ±0.3 ns
   (section 2). Any negative slack zeroes the basic score, so check a fresh
   clone (`tools/hw_build_only.sh`) before raising the clock.
