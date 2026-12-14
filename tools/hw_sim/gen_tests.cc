@@ -972,6 +972,48 @@ static int gen_xregb(FILE* fc, FILE* fe, std::uniform_int_distribution<int>& b8,
   return n;
 }
 
+// ---------------------------------------------------------------------------
+// P_OUTER (flags[5], round 49): pass-outer order, pass buffer, packer. Same
+// Y as without the flag; it must be ignored with bias, in packed mode and
+// with X_KEEP (those cases run the old path).
+// ---------------------------------------------------------------------------
+static int gen_pouter(FILE* fc, FILE* fe, std::uniform_int_distribution<int>& b8, int base) {
+  int n = 0;
+  uint32_t px = 0, pxs = 0;
+  const uint32_t PO = 32;
+  auto gemm = [&](const Case& c, int plain) {
+    emit_gemm(c, base + n, fc, fe, b8, px, pxs, nullptr, plain, PO); ++n;
+  };
+  //       m    k    n   trans  bias  xmis wmis ymis xpad wpad ypad ext keep
+  // E1: Q x K^T (folded Q, K: stride 512; Y contiguous), Y misaligned
+  gemm({125,  64, 125, false, false, 0, 0, 1, 448, 448, 0}, 1);
+  gemm({125,  64, 125, false, false, 2, 1, 6, 448, 448, 0, 2}, 1);
+  // E2: P x V (W transposed, folded V and Y: stride 512)
+  gemm({125, 125,  64, true,  false, 0, 0, 0, 0, 448, 448}, 1);
+  gemm({125, 125,  64, true,  false, 1, 2, 3, 0, 448, 448, 1}, 1);
+  // E3: one pass / one group / one channel
+  gemm({  1,  64,   1, false, false, 0, 0, 0, 0, 0, 0}, 1);
+  gemm({ 25,  32,   8, false, false, 0, 0, 5, 0, 0, 0}, 1);
+  gemm({  1, 125,  64, true,  false, 0, 0, 7, 0, 0, 0}, 1);
+  // E4: last pass not full, last group 1..7 channels
+  gemm({ 26,  64,   9, false, false, 0, 0, 7, 0, 0, 0}, 1);
+  gemm({ 37,  50,  15, true,  false, 1, 3, 2, 3, 1, 0}, 1);
+  gemm({101,  40, 127, false, false, 0, 0, 1, 0, 0, 0}, 1);
+  gemm({ 76,  25,  50, false, false, 3, 0, 4, 1, 0, 0, 2}, 1);
+  // E5: NG = 16 and NG * KW = 1024 (the whole W region)
+  gemm({ 50, 256, 128, false, false, 0, 0, 0, 0, 0, 0}, 1);
+  gemm({ 50, 256, 128, true,  false, 0, 0, 3, 0, 0, 0}, 1);
+  // E7: rows not contiguous (Y stride N + 3), misaligned
+  gemm({ 60,  33,  21, false, false, 0, 0, 5, 0, 0, 3}, 1);
+  gemm({ 30, 100,  40, true,  false, 2, 1, 3, 2, 3, 1}, 1);
+  // E6: flag ignored: bias (plain), packed (w_off = 0), X_KEEP after the
+  // case before it (same m, k)
+  gemm({ 37,  50,  13, false, true,  1, 3, 2, 3, 1, 5}, 1);
+  gemm({ 37,  50,  13, false, false, 1, 3, 2, 3, 1, 5}, 0);
+  gemm({ 37,  50,  30, true,  false, 3, 2, 1, 1, 2, 3, 0, 1}, 1);
+  return n;
+}
+
 int main() {
   std::vector<Case> cases = {
       // m    k     n   trans  bias  xmis wmis ymis xpad wpad ypad
@@ -1026,6 +1068,7 @@ int main() {
   nc += gen_xregb(fc, fe, b8, 200);
   nc += gen_lnd(fc, fe, b8);
   nc += gen_rowop(fc, fe, b8, kRowopOverlapCases);
+  nc += gen_pouter(fc, fe, b8, 300);
   fclose(fc);
   fclose(fe);
   FILE* fm = fopen("mem.hex", "w");

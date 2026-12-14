@@ -22,6 +22,10 @@
 //   X_REGB (flag 8, with X_KEEP): X from region B instead of region A.
 //   Y_XBANK (flag 16, with X_REGB, packed: !w_trans and w_off == 0): Y also
 //   goes into region A as the X of a GEMM with M = M, K = N.
+//   P_OUTER (flag 32, plain: w_trans or w_off != 0; no bias, no X_KEEP,
+//   N <= 128, ceil(N/8) * ceil(K/4) <= 1024): same Y; W is loaded first and
+//   X pass by pass under the compute, and Y goes out row by row as whole
+//   32-byte lines (round 49). Ignored by the hardware outside those cases.
 // =============================================================================
 #ifndef PLATFORM_SW_PROJECT_NPU_H_
 #define PLATFORM_SW_PROJECT_NPU_H_
@@ -64,6 +68,7 @@
 #define NPU_F_XKEEP 4u
 #define NPU_F_XREGB 8u
 #define NPU_F_YXBANK 16u
+#define NPU_F_POUTER 32u  // pass-outer order + packed write-back (see npu_gemm_launch)
 #define NPU_XB_A_WORDS 2560   // words per bank in X bank region A
 #define NPU_XB_B_WORDS 1024   // ... in region B
 // words per bank an M x K X takes in the X banks

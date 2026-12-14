@@ -262,7 +262,16 @@ void npu_gemm(const NpuGemm& g) {
 
 void npu_gemm_launch(const NpuGemm& g) {
   forget_gemm_x();
-  const uint32_t flags = (g.bias ? NPU_F_BIAS : 0u) | (g.w_trans ? NPU_F_WTRANS : 0u);
+  // P_OUTER (HEAD_BMM): plain mode without bias, W kept whole in the W banks
+  const bool p_outer =
+#ifndef NPU_DISABLE_GEMM_POUTER
+      !g.bias && (g.w_trans || g.w_off != 0) && g.n <= 128 &&
+      ((g.n + 7) / 8) * ((g.k + 3) / 4) <= 1024;
+#else
+      false;
+#endif
+  const uint32_t flags = (g.bias ? NPU_F_BIAS : 0u) | (g.w_trans ? NPU_F_WTRANS : 0u) |
+                         (p_outer ? NPU_F_POUTER : 0u);
   NPU_REGW(0, g.x, g.x_stride);
   NPU_REGW(2, g.w, g.w_stride);
   NPU_REGW(4, g.y, g.y_stride);
