@@ -134,6 +134,23 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
   read selects another RAM (the block RAM's own synchronous reset), so the
   read word is their OR: no wider mux than the old 2 to 1 (X bank → `xv`
   stayed at +0.70 ns).
+* P_OUTER (flag 32, round 49; plain mode without bias or X_KEEP, N ≤ 128;
+  the driver sets it in `npu_gemm_launch`, i.e. for HEAD_BMM, when also
+  ceil(N/8)·ceil(K/4) ≤ 1024). Without it the tile order is group-outer, so
+  a row of Y is only complete after the last group, every segment is its
+  own short burst (Q·Kᵀ: 8 bytes at y + 125·t + 8g, not aligned, about
+  6.2 cycles each on the board) and the first tile needs all of X. With it:
+  W is requested first and kept whole (group g at g·KW, as in trans mode),
+  then X; tile (p, g) runs in pass-outer order once W and X pass p are in,
+  so X passes 1–4 load under the compute. The requantized segments go into
+  a pass buffer (the two bias banks as 1024 × 64 bit, entry {p[0], r, g},
+  two passes; a pass's half is reused once the emitter has read the pass
+  two before), and an emitter reads each row back in (t, g) order once its
+  last group is in, two cycles per piece. A packer re-cuts the bytes into
+  aligned 8-byte segments (partial ones only where the byte stream breaks),
+  which the writer merges into whole 32-byte lines. Y is the same bytes as
+  without the flag. Board, per launch: Q·Kᵀ 15.5 K → about 11 K, P·V
+  12.1 K → about 8.5 K cycles (HEAD_BMM 445 K → 358 K per inference).
 * X_KEEP (flag 4): X is not read; the X banks still hold the X of the last
   GEMM that read it, the y of the last EWISE launch with `X_BANK` (see
   below) or the Y of a GEMM with `Y_XBANK`, which must have had the same M
@@ -256,10 +273,12 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
   input C is never written (model rewrite pass 9).
 
 ### Resources and timing (post-route, 95 MHz submission)
-* The NPU uses 27.8 K LUT, 26.4 K FF, 97 RAMB36, 31 RAMB18 and 236 DSPs
-  (GEMM 15.4 K LUT / 208 DSP, EWISE 7.2 K / 20, ROWOP 3.3 K / 8); with the
+* The NPU uses 28.5 K LUT, 24.3 K FF, 97 RAMB36, 31 RAMB18 and 236 DSPs
+  (GEMM 16.0 K LUT / 208 DSP, EWISE 7.3 K / 20, ROWOP 3.3 K / 8); with the
   CPU's 4 that is all 240 DSPs of the device (131.5 of 135 BRAM tiles;
-  56.4 K of 63.4 K LUTs in the whole design). Round 48 added the ROWOP
+  57.3 K of 63.4 K LUTs in the whole design). Round 49 added the GEMM
+  P_OUTER emitter and packer (about 0.6 K LUT; the pass buffer reuses the
+  bias banks, no BRAM), round 48 the ROWOP
   row buffer's second copy (1 RAMB18), round 47 the EWISE dedup tables
   (about 2.7 K LUT, mostly LUTRAM), round 45 X bank region B (25 RAMB36). Round 43 sized the EWISE and
   ROWOP row buffers for 512 columns (128 words per slot; the model's widest

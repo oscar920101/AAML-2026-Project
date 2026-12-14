@@ -59,6 +59,7 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
 | 46 | 2026-12-13 | exp/ln-rest | Software only: LayerNorm dedup loop remembers the previous row's key, r and row table entries; a row with the same (m, r) reuses them, a row with the same r skips the r lookup (tables unchanged). | 49,529,395 (521 ms) | 95 MHz | round 45 bitstream (+0.275 ns) | 5/5 PASS, no change in ms (−15,160 cycles, within code-placement noise). Dedup per R = 125 call 16.1 K → 14.7 K. A probe shows the loop is instruction-bound (10.8 K with its data warm). Not merged on its own; reached main with round 47, which is built on it (2026-12-14). |
 | 47 | 2026-12-14 | exp/ln-hwdedup | LayerNorm row dedup in the NPU: EWISE `LN_DEDUP` (flags[13], with `LN_FUSE`, M ≤ 256). The LUT adds U (255 thresholds on the SQD row sum) and Vr (the r of each step), built in Prepare from the r table and checked against it; per row an 8-step search gives r, a direct table numbers r and a 512-slot linear-probing table numbers (m, r), in order of first appearance; after the last row the NPU writes the row tables, ur / um and k1 / k2 (the D block). The LayerNorm tail runs its three launches from these tables (`TailFromTables`). Built on round 46. | 48,222,162 (507 ms) | 95 MHz | +0.136 ns fresh clone, twice (WHS +0.008 ns) | 5/5 PASS, −2.7% (main 521 ms); RERUN_OK (4 runs, 507 ms). LayerNorm R = 125 per call 118.2 K → 104.5 K (CPU 21.1 K → 9.9 K). hw_sim 138/138 STALL 0 (the 125 old cases with the same cycles as round 45) and STALL 1 (138/138); host sim 5/5, `compare_models.sh 100` IDENTICAL with and without `NPU_DISABLE_LN_HWDEDUP`. LUT 53,746 → 56,601 (89%; EWISE +2,704), BRAM 131, DSP 240. Worst path now in the smartconnect (route 9.1 ns), not in the NPU. Merged into main 2026-12-14 (user's request). |
 | 48 | 2026-12-14 | exp/rowop-overlap | ROWOP: front FSM (WAIT, SUM, DRAIN, HAND) sums row r + 1 while back FSM (RECIP, OUT or the ROWSUM write) finishes row r; row buffer 4 slots and a second copy (SUM and OUT read separately); `sh` applied with `scale` at the end of RECIP; RECIP waits only for o1–o3 to be empty. | 47,880,246 (504 ms) | 95 MHz | +0.315 ns fresh clone, twice (WHS +0.012 ns) | 5/5 PASS, −0.7% (main 507 ms); RERUN_OK (4 runs, 504 ms). ATTN_PRE 296,410 → 228,176 cycles per inference; softmax 1000×125 in hw_sim 144,578 → 110,613. hw_sim 149/149 with STALL 0 and 1 (the 125 non-rowop cases with the same cycles as round 47). LUT 56,412, BRAM 131.5, DSP 240. Worst path now ROWOP `ll_i` → G LUTRAM write address (route 9.4 ns). Merged into main 2026-12-14 (user's request). |
+| 49 | 2026-12-14 | exp/hbmm-pouter | GEMM `P_OUTER` (flags[5], plain mode without bias or X_KEEP, N ≤ 128; set by `npu_gemm_launch`, i.e. HEAD_BMM): W first and kept whole, then X; tiles pass-outer, so X passes 1–4 load under the compute; requantized segments into a pass buffer (the two bias banks, 1024 × 64 bit), an emitter reads rows back in order and a packer re-cuts them into aligned 8-byte segments that the writer merges into whole lines. | 47,437,994 (499 ms) | 95 MHz | +0.119 ns fresh clone, twice (WHS +0.009 ns) | 5/5 PASS, −1.0% (main 504 ms); RERUN_OK (4 runs, 499 ms). HEAD_BMM 445,092 → 357,624 cycles per inference. hw_sim 167/167 with STALL 0 and 1 (the 149 older cases with the same cycles as round 48); host sim 5/5. LUT 57,252 (+840), BRAM 131.5, DSP 240. Worst path CPU `npu_funct7_r` → NPU `regs` (route 9.85 ns). Not merged. |
 
 ## Notes
 
@@ -1365,6 +1366,54 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
     9,891, cache 6,584 → 3,438, NPU 90.5 K → 91.1 K.
   - **Risk.** WNS halves (+0.275 → +0.136 ns). Builds of the same commit
     reproduce it, but any later RTL change may move it by ±0.3 ns.
+- Round 49 (HEAD_BMM write-back and load overlap, exp/hbmm-pouter, on main 9c81672).
+  - **Profile first.** main 9c81672 runs the round 48 code (later commits
+    only touched docs), so the round 48 board profile is main's
+    (`logs/runs/final_prof_r48.log`, sample 1, 9.53 M): HEAD_BMM 445,092
+    (NPU 430,186). Split (round 48 notes, `logs/runs/final_hbprobe.log`):
+    Q·Kᵀ 15.5 K per launch, of which 2.1 K wait for all of X and then the
+    write-back of short unaligned 8-byte segments (about 6.2 cycles each);
+    P·V 12.1 K, of which 6.3 K load X and W before any compute.
+  - **Change (`npu_gemm.v`, driver).** New flag `P_OUTER` (flags[5]), only
+    in plain mode without bias or X_KEEP and with N ≤ 128 (else ignored);
+    `npu_gemm_launch` (HEAD_BMM only) sets it when also
+    ceil(N/8)·ceil(K/4) ≤ 1024 (`-DNPU_DISABLE_GEMM_POUTER` turns it off).
+    - Requests: W first, all of it (normal W now kept whole too, group g at
+      g·KW, base `lw_gb`), then X. Tiles pass-outer, group-inner; tile
+      (p, g) waits for all of W and X rows up to 25(p + 1).
+    - Drain order (p, g, r). Requantized segments go to a pass buffer, the
+      two bias banks as 1024 × 64 bit (entry {p[0], r, g}; no bias in this
+      mode). The drain pops a row of pass p only once the emitter has read
+      pass p − 2.
+    - Emitter: rows in order, group by group, a piece every second cycle,
+      once the row's last group is in the buffer. A packer keeps one open
+      aligned word and sends it when byte 7 is filled, or as a partial
+      segment where the byte stream breaks (and at the end), so the writer
+      gets aligned contiguous 8-byte segments and merges whole lines.
+    - Bug found in the first sim: with one group (N ≤ 8) the emitter read
+      an entry in the cycle the RAM wrote it (read-first: old data). The
+      row-complete count now moves one cycle after the write.
+  - **Checks.** hw_sim: 18 new cases after all older ones (Q·Kᵀ and P·V
+    shapes with misaligned / padded strides; M = 1, 25, 26, 37, 76, 101;
+    N = 1, 8, 9, 15, 127, 128 with NG·KW = 1024; Y rows not contiguous; the
+    flag ignored with bias, in packed mode and with X_KEEP). Full runs
+    (`logs/hwsim_r49_s{0,1}.log`, 117 and 119 min): 167/167 with STALL 0 and
+    1; with STALL 0 the 149 older cases take the same cycles as round 48.
+    (Run alone, the packed case read W banks never written in that run, X
+    in xsim; in the full run they hold data, as on the board.) Host sim
+    5/5 (driver flag only; the C model ignores the flag, results equal).
+    In xsim, without a DDR model, Q·Kᵀ is 11.4 K (old 10.4 K, drain-bound)
+    and P·V 8.4 K: the gain is in the board's write and load costs.
+  - **Timing and resources** (`logs/timing_r49/`). Fresh clone `fc_r49`
+    and `fc_r49b`: WNS +0.119 ns, WHS +0.009 ns both times (round 48:
+    +0.315 ns). Worst path CPU `npu_funct7_r` → NPU `regs[23]`, route
+    9.85 ns, not in the new logic (it was the worst path in round 44 too).
+    LUT 57,252 (+840; GEMM 15.4 K → 16.0 K), FF 55,202, BRAM 131.5, DSP 240.
+  - **Board** (`bits/r49_95.bit`). 5/5 PASS, 47,437,994 cycles (9,457,275 /
+    9,407,310 / 9,466,412 / 9,517,790 / 9,589,207), **499 ms** (main 504
+    ms, −1.0%); RERUN_OK (4 runs, 499 ms). OP_PROFILE sample 1
+    (`logs/runs/final_prof_r49.log`): 9.43 M; HEAD_BMM 357,624 (NPU
+    341,413), every other op as before.
 - Round 48 (ROWOP: two rows overlapped, exp/rowop-overlap, on main d66e45d).
   - **Profile first (main d66e45d, `bits/r47_95.bit`).** OP_PROFILE sample 1
     (`logs/runs/final_prof_main_a3f0.log`): 9.59 M; HEAD_BMM 0.45 M, ATTN_PRE
