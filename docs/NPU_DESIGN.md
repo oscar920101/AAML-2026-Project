@@ -704,7 +704,7 @@ change an op's semantics, update the C model in
 | AAML_LAYER_NORM (17, with the residual ADD) | 1.57 M | 17% | NPU 1.38 M, cache 0.05 M, CPU about 0.14 M (MEAN tail, driver; the row dedup runs on the NPU since round 47, which took the op from 1.81 M). Left: the small `r·γ` pass and the CPU part. |
 | AAML_HEAD_BMM (4) | 0.36 M | 3.8% | NPU 0.34 M. `P_OUTER` since round 49 (was 0.45 M): X loads under the compute, Y goes out as whole lines; Q·Kᵀ is now bound by the requant (2 values/cycle). |
 | AAML_ATTN_PRE (2, softmax folded in) | 0.23 M | 2.4% | NPU 0.22 M: one ROWOP softmax with the input remap; two rows overlapped since round 48 (was 0.30 M) |
-| AAML_UNIFORM_ATTN (6) | 0.17 M | 1.8% | NPU 0.15 M: twelve 1×125×256 GEMMs, mostly fixed cost |
+| AAML_UNIFORM_ATTN (6) | 0.17 M | 1.8% | NPU 0.15 M: twelve 1×125×256 GEMMs (W transposed), about 13.5 K each: reading V's 32 KB about 8.2 K, the compute after it about 4 K, driver and cache about 1 K (NOTES, findings 2026-12-14). The softmax row is computed in Prepare (constant mask). |
 | GATHER, STRIDED_SLICE, TANH, DEQUANTIZE | 0.07 M | 0.7% | |
 
 The NPU is busy for 9.04 M cycles (96%); cache maintenance takes 0.09 M

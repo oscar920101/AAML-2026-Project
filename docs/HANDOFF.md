@@ -198,7 +198,7 @@ DSP 已經用完，任何需要更多乘法器的新功能都要從現有的挪�
 | FULLY_CONNECTED（38） | NPU GEMM | `tflm_patches/.../fully_connected.h` → `npu_gemm()` |
 | AAML_HEAD_BMM（4） | NPU GEMM，每個 head 一次 | `project/head_bmm.cc` |
 | AAML_LAYER_NORM（17，含 residual ADD） | NPU EWISE（7 次逐元素，其中 ADD 和 SQD 順便算每列總和）+ CPU 查表 | `project/layer_norm.cc` |
-| AAML_UNIFORM_ATTN（6） | 一列 softmax + 一次 m=1 的 GEMM | `project/uniform_attn.cc` |
+| AAML_UNIFORM_ATTN（6） | 一列 softmax（mask 是常數，Prepare 就算好）+ 兩次 m=1 的 GEMM（各 256 個輸出 channel） | `project/uniform_attn.cc` |
 | AAML_ATTN_PRE（2） | NPU EWISE 查表 | `project/attn_pre.cc` |
 | SOFTMAX（2） | NPU ROWOP | `project/fast_softmax.cc` |
 | GATHER（embedding） | NPU EWISE 複製 | `tflm_patches/.../gather.cc` |
@@ -579,7 +579,7 @@ GATHER 複製（EWISE 引擎）；SOFTMAX、MEAN（ROWOP 引擎）；LayerNorm�
 | AAML_LAYER_NORM（17 次，含 residual ADD） | 1.57 M | 17% | NPU 1.38 M、cache 0.05 M、CPU 約 0.14 M（MEAN tail、driver；dedup 從 round 47 起在 NPU 上，521 ms 版是 1.81 M、CPU 0.33 M） |
 | AAML_HEAD_BMM（4 次） | 0.36 M | 3.8% | NPU 0.34 M；round 49 起 X 邊載邊算、輸出整條 line 寫回（0.45 → 0.36 M）；Q·Kᵀ 仍受 requant 每 cycle 2 個值限制 |
 | AAML_ATTN_PRE（2 次，含 softmax） | 0.23 M | 2.4% | NPU 0.22 M；SOFTMAX 已併進來（ROWOP 輸入 remap）；round 48 讓 ROWOP 兩列重疊，0.30 → 0.23 M |
-| AAML_UNIFORM_ATTN（6 次） | 0.17 M | 1.8% | NPU 0.15 M：12 個 1×125×256 的小 GEMM，大部分是固定開銷 |
+| AAML_UNIFORM_ATTN（6 次） | 0.17 M | 1.8% | NPU 0.15 M：12 個 1×125×256 的 GEMM（W 轉置），每個約 13.5 K：讀 V 的 32 KB 約 8.2 K、讀完才開始的計算約 4 K、driver 與 cache 約 1 K（NOTES Findings 2026-12-14） |
 | 其他（GATHER、STRIDED_SLICE、TANH、DEQUANTIZE） | 0.07 M | 0.7% | |
 
 NPU 忙碌的時間佔 96%（9.04 M / 9.43 M），cache 維護 0.09 M，純 CPU 約 0.30 M。
@@ -613,6 +613,7 @@ FULLY_CONNECTED 依形狀分（每筆的 NPU cycles，GEMM trace `logs/runs/fina
 | ~~HEAD_BMM 的寫回與載入~~ | **已完成**（round 49，504 → 499 ms，−1.0%；GEMM `P_OUTER`：先載整個 W、X 邊載邊算、輸出經 bias bank 按列讀回並對齊成整條 line 寫出；HEAD_BMM 每筆 445 K → 358 K cycles）。原本的拆解：Q·Kᵀ 每次 15.5 K，卡在每個 8-byte segment 各自寫回；P·V 每次 12.1 K，一半是載入。Q·Kᵀ 現在受 requant 每 cycle 2 個值限制（DSP 已滿） | | `npu_gemm.v`、`npu.cc` |
 | ~~ROWOP（ATTN_PRE 的 softmax）SUM 和 OUT 重疊~~ | **已完成**（round 48，507 → 504 ms，−0.7%；每列約 145 → 111 cycles，ATTN_PRE 296 K → 228 K / 筆）。剩下 RECIP 和 OUT 重疊：約再省 50 K / 筆（約 0.5%） | RECIP 要自己的 32×32 乘法器，但 DSP 已用滿（240/240） | `npu_rowop.v` |
 | ~~FFN（FC 512→2048 → FC 2048→512）中間結果留在晶片上~~ | **已完成**（round 45，545 → 521 ms，−4.4%；FFN 2 每次 401 K → 337 K cycles；BRAM 106 → 131）。以下是當初的估計：約 5%（估計，每筆約 0.5 M：FFN 2 讀 256 KB X 的 73 K × 7 層；545 → 約 518 ms；先重新 profile main） | 高：FFN 1 的輸出剛好塞滿 X bank，但 FFN 1 自己的 X（64 KB）要另外放，25 列各一個 RAMB36 要 25 tile。round 43 縮小 buffer 後剩 29 tile，放得下（BRAM 約 97%），讀 X 的方式不用改；另一種是每 4 列共用一組 BRAM（約 16 tile，但要改讀取時序）。round 42 已先拉開 X bank → DSP 與 GEMM drain 的時序；目前最差是 GEMM `c_waddr` → W bank（+0.141 ns），也要先處理。細節見 NOTES.md「Findings 2026-12-13」 | `npu_gemm.v`、`npu_ewise.v`、`npu.cc`、`layer_norm.cc` |
+| UNIFORM_ATTN 的計算與讀 V 重疊、少一次 launch | 最多約 0.7%（每筆：計算 4 K × 12 = 48 K 和讀 V 重疊；driver、cache 與第二次 launch 約 18 K；拆解見 NOTES Findings 2026-12-14） | 高：轉置模式每一組都要等 V 的全部 125 列（每列含所有組），要改成邊收邊累加；N = 512 一次做超過轉置 W buffer（1,024 words）。讀 V 的 64 KB 省不掉 | `npu_gemm.v`、`uniform_attn.cc` |
 | 回到 100 MHz | 約 5%（499 → 約 474 ms） | 高：上次（round 27）slack 只有 +0.031 ns，之後 NPU 變大（LUT 89%、BRAM 97%），95 MHz 的 WNS 只剩 +0.119 ns，要多次乾淨 clone build 都有明顯餘裕 | `platform_config.h`，可能要再修 CPU 時序 |
 | CPU 在 NPU 運算時同時做別的事（非同步） | 不確定 | 高：牽涉 coherence 的時機（目前 coherence 只在 CPU 等待時進行） | `NPU.v`、`npu.cc` |
 

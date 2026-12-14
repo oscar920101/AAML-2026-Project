@@ -1366,6 +1366,33 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
     9,891, cache 6,584 → 3,438, NPU 90.5 K → 91.1 K.
   - **Risk.** WNS halves (+0.275 → +0.136 ns). Builds of the same commit
     reproduce it, but any later RTL change may move it by ±0.3 ns.
+- Findings 2026-12-14 (measurement only, not implemented): where
+  `AAML_UNIFORM_ATTN` spends its time. Board probe on main dbce27f's code
+  (throwaway copy `probe_ua`, `logs/runs/final_uaprobe.log`; built with
+  `NPU_DISABLE_GEMM_POUTER` so the variants take the normal path; the op
+  itself never uses P_OUTER).
+  - Per inference 172 K cycles (1.8%; `logs/runs/final_prof_r49.log`): 6
+    calls of about 28 K. The softmax row costs nothing at run time: the
+    mask is constant (`p_fixed`), so Prepare computes it. Each call is two
+    GEMMs 1×125×256 (W transposed: V with a 512-byte row stride), about
+    13.5 K each including the driver and cache maintenance, plus about 1.1 K.
+  - One GEMM, NPU only (launch without cache work): 12.5 K; with
+    `npu_gemm` (cache work, driver) 13.4 K, so about 1 K is the driver and
+    cache. Against N: N = 8 2.44 K, 64 3.79 K, 128 6.47 K, 256 12.47 K;
+    K = 25 2.84 K. W rows 256 bytes apart (contiguous) take the same as 512
+    apart (12,470 vs 12,471): the stride does not matter.
+  - So one GEMM is reading V's 32 KB (about 8.2 K, about 3.9 B/cycle), then
+    the compute (32 groups × 125 cycles = 4 K, which waits for the whole W
+    in trans mode), plus about 0.3 K fixed. N 128 → 256 adds 6.0 K: 16 KB
+    more to read (4.1 K) and 16 more groups (2 K).
+  - Earlier docs said "mostly fixed cost"; that was wrong.
+  - Ceiling of what is left: overlapping the compute with reading V, at most
+    about 48 K per inference (0.5%; in trans mode every group needs all 125
+    rows of V, so this needs an accumulate-as-rows-arrive path in the
+    GEMM); the driver, cache work and the second launch, about 18 K (0.2%;
+    N = 512 in one launch exceeds the transposed W buffer, 1,024 words).
+    Reading V's 64 KB cannot be avoided: a V projection that writes Vᵀ
+    would turn its write-back into scattered 1-byte writes.
 - Round 49 (HEAD_BMM write-back and load overlap, exp/hbmm-pouter, on main 9c81672).
   - **Profile first.** main 9c81672 runs the round 48 code (later commits
     only touched docs), so the round 48 board profile is main's
