@@ -43,10 +43,10 @@
 | BASIC 條件（任一項不過就 0 分） | 狀態 |
 |---|---|
 | batch_matmul、fully_connected 有硬體加速 | ✅ NPU 的 GEMM 引擎（`batch_matmul.h`、`fully_connected.h`、`NPU.v`） |
-| 效能 ≥ baseline | ✅ 507 ms，baseline 約 4,049 s（快約 8,000 倍） |
+| 效能 ≥ baseline | ✅ 504 ms，baseline 約 4,049 s（快約 8,000 倍） |
 | 所有輸出驗證通過（hidden test 誤差 0.01%） | ✅ 5/5 bit-exact；改寫後的模型在 100–200 筆隨機輸入上和原模型逐 byte 相同 |
 | 時脈是 5 MHz 的倍數 | ✅ 95 MHz |
-| slack 不為負 | ✅ WNS +0.136 ns、WHS +0.008 ns（乾淨 clone，build 兩次結果相同） |
+| slack 不為負 | ✅ WNS +0.315 ns、WHS +0.012 ns（乾淨 clone，build 兩次結果相同） |
 | 自訂模型／memory layout 要在 README 說明並上傳 | ✅ README 開頭已說明，`.tflite` 已 commit |
 
 另外也驗證過：燒一次連跑 4 次 `make run` 都 PASS、CPU 壓力測試通過、從 GitHub clone
@@ -57,9 +57,9 @@
 | 項目 | 數值 |
 |---|---|
 | 正確性 | 5 / 5 golden PASS（輸出與 golden 完全一致） |
-| Latency（5 筆總和） | **507 ms**（48,222,162 cycles） |
+| Latency（5 筆總和） | **504 ms**（47,880,246 cycles） |
 | Clock | 95 MHz |
-| WNS / WHS | +0.136 ns / +0.008 ns（從乾淨 clone、未修改的 `build_SoC.tcl` 建出；最差路徑在 smartconnect，不在 NPU） |
+| WNS / WHS | +0.315 ns / +0.012 ns（從乾淨 clone、未修改的 `build_SoC.tcl` 建出，build 兩次結果相同；最差路徑在 ROWOP 的 LUTRAM 寫入位址） |
 | 對 baseline | baseline 263.17 G cycles @ 65 MHz ≈ 4,049 s → 約 8,000 倍 |
 
 95 MHz 是刻意留的餘裕：較早的版本（round 27）在 100 MHz 也過（WNS +0.031 ns、643 ms），但每次 build 的
@@ -81,7 +81,8 @@ slack 會飄 ±0.3 ns，負 slack 會讓 BASIC 直接變 0，所以交 95 MHz。
 | 12/12 | Q/K/V 三個 FC 共用輸入只讀一次 X（GEMM `X_KEEP`）、LayerNorm `β − m·rg` 併成一次 chain、dedup 加速（round 39） | 557 ms |
 | 12/13 | LayerNorm 的輸出同時寫進 GEMM 的 X bank，後面的 FC（Q、V、FFN 第一層）不再讀 X（round 41） | 545 ms |
 | 12/13 | FFN 第一層的輸出同時寫進 GEMM 的 X bank（新增區域 B），FFN 第二層不再讀 X（round 45） | 521 ms |
-| 12/14 | LayerNorm 的 row dedup 改由 NPU 做（EWISE `LN_DEDUP`），CPU 不再跑 dedup（round 47）（**目前 main**） | **507 ms** |
+| 12/14 | LayerNorm 的 row dedup 改由 NPU 做（EWISE `LN_DEDUP`），CPU 不再跑 dedup（round 47） | 507 ms |
+| 12/14 | ROWOP 兩列重疊：算第 r + 1 列總和時同時做第 r 列的 RECIP 與輸出（round 48）（**目前 main**） | **504 ms** |
 
 LAT_rank（最多 20 分）看各組 latency 排名；再優化就是為了這部分。
 
@@ -89,7 +90,7 @@ LAT_rank（最多 20 分）看各組 latency 排名；再優化就是為了這�
 
 | # | 事項 | 誰 | 必要？ |
 |---|---|---|---|
-| 1 | 接受 GitHub 邀請 → clone → 照第 4 節跑出 5/5 PASS、約 507 ms，確認環境沒問題 | 每個人 | 必要 |
+| 1 | 接受 GitHub 邀請 → clone → 照第 4 節跑出 5/5 PASS、約 504 ms，確認環境沒問題 | 每個人 | 必要 |
 | 2 | 講定：誰負責 merge main 和最後交件（建議只有一個人 merge main） | 全組 | 必要 |
 | 3 | 認領簡報段落、做投影片（規定內容、建議大綱和現成數據在第 11 節） | 每個人 | 必要 |
 | 4 | README 補上組別、組員姓名與學號 | 負責交件的人 | 建議 |
@@ -255,7 +256,7 @@ make run       # 編軟體、開 UART、上傳程式（約 4 分鐘），出現�
 
 `Platform/sw/project.mk` 已經 commit（arena 8,000,000 bytes、改寫後的模型），不用另外設定。
 
-**正常的輸出長這樣（每筆都要 PASS，最後的總時間約 507 ms）：**
+**正常的輸出長這樣（每筆都要 PASS，最後的總時間約 504 ms）：**
 
 ```
 ========== Running Test Case 0 ==========
@@ -263,15 +264,15 @@ make run       # 編軟體、開 UART、上傳程式（約 4 分鐘），出現�
 Output[0]: Actual=0.076653, Golden=0.076653 [PASS]
 Output[1]: Actual=0.204408, Golden=0.204408 [PASS]
 [Status] public_test_0: ALL OUTPUTS PASS.
-Cycles: 10333186
-Time (95000000 Hz): 108 ms
+Cycles: 9546424
+Time (95000000 Hz): 100 ms
 ...
 ========== Summary ==========
 Total PASS: 5
 Total FAIL: 0
 Total for 5 samples:
-Cycles: 51837369
-Time (95000000 Hz): 507 ms
+Cycles: 47880246
+Time (95000000 Hz): 504 ms
 ```
 
 **看 slack：** `make prog` 跑完後
@@ -523,7 +524,7 @@ git push origin main
 
 | 投影片 | 內容 | 數據來源 |
 |---|---|---|
-| 1. 分工與成果 | 分工表；5/5 PASS、507 ms（baseline 約 4,049 s）、95 MHz、WNS +0.136 ns | 第 0 節 |
+| 1. 分工與成果 | 分工表；5/5 PASS、504 ms（baseline 約 4,049 s）、95 MHz、WNS +0.315 ns | 第 0 節 |
 | 2. Profiling 與系統架構 | 怎麼找瓶頸（`OP_PROFILE` 每個 op 的 cycles）；第 2 節的架構圖 | 第 2、6 節 |
 | 3. NPU 硬體 | GEMM（一個 DSP 算兩個 channel）、EWISE（查表）、ROWOP（softmax）、硬體 cache coherence、CPU 時序修正到 95 MHz | 第 2 節、README |
 | 4. 軟體與模型優化 | 模型改寫 358 → 71 個 op、uniform attention、LayerNorm 融合（含 residual ADD）、只算 [CLS] 列、Prepare 預先算表 | 第 3 節 |
@@ -554,31 +555,32 @@ GATHER 複製（EWISE 引擎）；SOFTMAX、MEAN（ROWOP 引擎）；LayerNorm�
 | + Q/K/V 共用輸入（GEMM `X_KEEP`）、LayerNorm `β − m·rg` chain、dedup 加速 | 10.6 M（5 筆 557 ms） |
 | + LayerNorm 輸出直接寫進 GEMM 的 X bank（EWISE `X_BANK`） | 10.4 M（5 筆 545 ms） |
 | + FFN 1 輸出寫進 X bank 區域 A，FFN 2 不讀 X（GEMM `Y_XBANK`） | 9.9 M（5 筆 521 ms） |
-| + LayerNorm row dedup 改由 NPU 做（EWISE `LN_DEDUP`，交件版，95 MHz） | 9.6 M（5 筆 507 ms） |
+| + LayerNorm row dedup 改由 NPU 做（EWISE `LN_DEDUP`） | 9.6 M（5 筆 507 ms） |
+| + ROWOP 兩列重疊（SUM 與 RECIP / OUT 同時，交件版，95 MHz） | 9.5 M（5 筆 504 ms） |
 
-**HW utilization（95 MHz 交件版 round 47，post-route）：**
+**HW utilization（95 MHz 交件版 round 48，post-route）：**
 
 | | LUT | FF | BRAM tile | DSP |
 |---|---|---|---|---|
-| 整個設計 | 56,601 / 63,400（89%） | 57,186（45%） | 131 / 135（97%） | 240 / 240（100%） |
-| NPU 合計 | 27,775 | 26,277 | 97 RAMB36 + 30 RAMB18 | 236 |
-| └ GEMM | 15,398 | 18,659 | 93 + 25 | 208 |
-| └ EWISE | 7,239 | 4,360 | 4 + 4 | 20 |
-| └ ROWOP | 3,264 | 1,614 | 0 + 1 | 8 |
+| 整個設計 | 56,412 / 63,400（89%） | 57,265（45%） | 131.5 / 135（97%） | 240 / 240（100%） |
+| NPU 合計 | 27,786 | 26,356 | 97 RAMB36 + 31 RAMB18 | 236 |
+| └ GEMM | 15,418 | 18,659 | 93 + 25 | 208 |
+| └ EWISE | 7,220 | 4,360 | 4 + 4 | 20 |
+| └ ROWOP | 3,271 | 1,693 | 0 + 2 | 8 |
 | └ AXI 讀/寫 | 529 / 506 | 348 / 481 | 0 | 0 |
 
-**Profile（507 ms 交件版 = main a3f08f5、sample 1，9.59 M cycles；`OP_PROFILE`，log `logs/runs/final_prof_main_a3f0.log`）：**
+**Profile（504 ms 交件版 = round 48、sample 1，9.53 M cycles；`OP_PROFILE`，log `logs/runs/final_prof_r48.log`；除了 ATTN_PRE，各 op 和 507 ms 版 main a3f08f5 相差不到 0.1%）：**
 
 | Op | Cycles | 佔比 | 說明 |
 |---|---|---|---|
-| FULLY_CONNECTED（38 次） | 7.04 M | 73% | NPU 6.92 M；M = 125 的層到了 400 MAC/cycle 的 96–99%，M = 1 的層卡在讀 W 的頻寬（約 3.9 B/cycle），見下表 |
+| FULLY_CONNECTED（38 次） | 7.04 M | 74% | NPU 6.92 M；M = 125 的層到了 400 MAC/cycle 的 96–99%，M = 1 的層卡在讀 W 的頻寬（約 3.9 B/cycle），見下表 |
 | AAML_LAYER_NORM（17 次，含 residual ADD） | 1.57 M | 16% | NPU 1.38 M、cache 0.05 M、CPU 約 0.14 M（MEAN tail、driver；dedup 從 round 47 起在 NPU 上，521 ms 版是 1.81 M、CPU 0.33 M） |
-| AAML_HEAD_BMM（4 次） | 0.45 M | 4.6% | NPU 0.43 M；DSP 效率 21–33% |
-| AAML_ATTN_PRE（2 次，含 softmax） | 0.30 M | 3.1% | SOFTMAX 已併進來（ROWOP 輸入 remap） |
+| AAML_HEAD_BMM（4 次） | 0.45 M | 4.7% | NPU 0.43 M；DSP 效率 21–33% |
+| AAML_ATTN_PRE（2 次，含 softmax） | 0.23 M | 2.4% | NPU 0.22 M；SOFTMAX 已併進來（ROWOP 輸入 remap）；round 48 讓 ROWOP 兩列重疊，0.30 → 0.23 M |
 | AAML_UNIFORM_ATTN（6 次） | 0.17 M | 1.8% | NPU 0.15 M：12 個 1×125×256 的小 GEMM，大部分是固定開銷 |
 | 其他（GATHER、STRIDED_SLICE、TANH、DEQUANTIZE） | 0.07 M | 0.7% | |
 
-NPU 忙碌的時間佔 96%（9.20 M / 9.59 M），cache 維護 0.10 M，純 CPU 約 0.30 M。
+NPU 忙碌的時間佔 96%（9.13 M / 9.53 M），cache 維護 0.10 M，純 CPU 約 0.30 M。
 
 FULLY_CONNECTED 依形狀分（每筆的 NPU cycles，GEMM trace `logs/runs/final_gdbg_r45.log`；round 47 沒改 GEMM，FC 合計和 521 ms 版相同（7.04 M），所以沿用；「參考」：M = 125 是 M·K·N / 400 的純計算量，M = 1 是讀 W 的實際速率）：
 
@@ -608,7 +610,7 @@ FULLY_CONNECTED 依形狀分（每筆的 NPU cycles，GEMM trace `logs/runs/fina
 | GEMM 讀 X 時就先算第一組 channel | ≤ 0.3%（round 45 之後 M = 125 又要讀 X 的 FC 每筆只剩 2 個，attention 輸出，每個比 X_KEEP 多約 16 K cycles；不值得做） | 中：GEMM 排程要改 | `npu_gemm.v` |
 | HEAD_BMM 的 requant（每 cycle 2 個值）與每個 head 的固定延遲 | 理論上限約 2.8%（HEAD_BMM NPU 0.43 M / 筆：125×64×125 每次 15 K、計算下限 5 K；125×125×64 每次 12 K、下限 2.5 K；實際能省多少要先拆開量） | 中：DSP 240/240、BRAM 131/135 | `npu_gemm.v`、`head_bmm.cc` |
 | ~~FFN（FC 512→2048 → FC 2048→512）中間結果留在晶片上~~ | **已完成**（round 45，545 → 521 ms，−4.4%；FFN 2 每次 401 K → 337 K cycles；BRAM 106 → 131）。以下是當初的估計：約 5%（估計，每筆約 0.5 M：FFN 2 讀 256 KB X 的 73 K × 7 層；545 → 約 518 ms；先重新 profile main） | 高：FFN 1 的輸出剛好塞滿 X bank，但 FFN 1 自己的 X（64 KB）要另外放，25 列各一個 RAMB36 要 25 tile。round 43 縮小 buffer 後剩 29 tile，放得下（BRAM 約 97%），讀 X 的方式不用改；另一種是每 4 列共用一組 BRAM（約 16 tile，但要改讀取時序）。round 42 已先拉開 X bank → DSP 與 GEMM drain 的時序；目前最差是 GEMM `c_waddr` → W bank（+0.141 ns），也要先處理。細節見 NOTES.md「Findings 2026-12-13」 | `npu_gemm.v`、`npu_ewise.v`、`npu.cc`、`layer_norm.cc` |
-| 回到 100 MHz | 約 5%（507 → 約 482 ms） | 高：上次（round 27）slack 只有 +0.031 ns，之後 NPU 變大（LUT 89%、BRAM 97%），95 MHz 的 WNS 也只剩 +0.136 ns，要多次乾淨 clone build 都有明顯餘裕 | `platform_config.h`，可能要再修 CPU 時序 |
+| 回到 100 MHz | 約 5%（504 → 約 479 ms） | 高：上次（round 27）slack 只有 +0.031 ns，之後 NPU 變大（LUT 89%、BRAM 97%），95 MHz 的 WNS 是 +0.315 ns，要多次乾淨 clone build 都有明顯餘裕 | `platform_config.h`，可能要再修 CPU 時序 |
 | CPU 在 NPU 運算時同時做別的事（非同步） | 不確定 | 高：牽涉 coherence 的時機（目前 coherence 只在 CPU 等待時進行） | `NPU.v`、`npu.cc` |
 
 FC 已經接近上限（第 11 節的表）：M = 125 的層到了 DSP 計算量的 96–99%（DSP 240/240），M = 1 的層到了讀 W 的頻寬（AXI 寬度不能改），再快主要只能靠提高時脈。

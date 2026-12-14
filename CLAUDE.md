@@ -26,8 +26,8 @@ Experiment log: `NOTES.md`.
   key numbers and the reason for the choice in the round's `NOTES.md` entry.
 - **The basic score comes first.** Any failed basic item (a wrong output,
   negative slack, a clock that is not a 5 MHz step, a forbidden change) makes
-  the whole project score 0. `main` is the safe submission (95 MHz, 507 ms,
-  WNS +0.136 ns, verified on the board). Never leave `main` worse or
+  the whole project score 0. `main` is the safe submission (95 MHz, 504 ms,
+  WNS +0.315 ns, verified on the board). Never leave `main` worse or
   unverified; a faster but risky version stays on its branch.
 - Several team members work on this repo, each possibly with their own
   assistant. Do not rewrite or revert other people's work on `main`.
