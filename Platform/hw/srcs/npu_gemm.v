@@ -671,10 +671,7 @@ module npu_gemm (
         if (!rst_n) cap2_v <= 1'b0; else cap2_v <= |cap1_v;
 
     (* ram_style = "distributed" *) reg [CW*C-1:0] dfifo [0:FD-1];
-    // max_fanout (timing, 100 MHz): each pointer addresses every LUTRAM of
-    // the wide dfifo; one register had a 0-logic-level routing path
-    (* max_fanout = 16 *) reg [6:0] df_wp;
-    (* max_fanout = 16 *) reg [6:0] df_rp;
+    reg [6:0] df_wp, df_rp;
     always @(posedge clk) if (cap2_v) dfifo[df_wp[5:0]] <= cap2;
     wire       df_empty = (df_wp == df_rp);
     wire [CW*C-1:0] df_head = dfifo[df_rp[5:0]];
