@@ -20,12 +20,17 @@ module lsu_queue
     output valid_o                  // Pop success
 );
 
-localparam ADDRSIZE = 32;
+// Pointers and count only as wide as LENGTH / DEPTH need (timing, 100 MHz:
+// with 32-bit registers the empty / full compares of this 2-entry queue were
+// 3 LUT levels on the path into EX's forwarding select). The values are the
+// same: the pointers stay below LENGTH and the count at most DEPTH.
+localparam ADDRSIZE = (LENGTH > 1) ? $clog2(LENGTH) : 1;
+localparam CNTSIZE  = $clog2(DEPTH + 1);
 
 reg [DATASIZE-1:0] ram_q[LENGTH-1:0];
 reg [ADDRSIZE-1:0] wr_ptr;
 reg [ADDRSIZE-1:0] rd_ptr;
-reg [ADDRSIZE-1:0] count;
+reg [CNTSIZE-1:0]  count;
 
 wire empty = (count == 0);
 wire full  = (count == DEPTH);
