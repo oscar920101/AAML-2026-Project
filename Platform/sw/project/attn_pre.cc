@@ -199,6 +199,7 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
   // CPU paths sync first
   bool uniform = d.mask_fixed;
   if (!uniform) {
+    npu_sync_if_touches(mask, T);  // a pending op may write the mask's lines
     uniform = true;
     for (int j = 1; j < T; ++j) uniform &= mask[j] == mask[0];
   }

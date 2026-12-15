@@ -52,12 +52,13 @@ module dcache_pro(
 
 	// NPU hardware coherence: drop line coh_line_i ({tag, index}) from both
 	// ways (valid and dirty cleared, no writeback) before the NPU overwrites
-	// it. Taken only in IDLE with no CPU request that cycle; the requester
-	// guarantees none can arrive during the COH / COH_WR states (see
-	// Backend_top.v). coh_ack_o pulses in COH_WR.
+	// it. Taken only in IDLE with no CPU request that cycle; MEM.v holds back
+	// any request that would arrive during the COH / COH_WR states
+	// (coh_busy_o). coh_ack_o pulses in COH_WR.
 	input coh_req_i,
 	input [26:0] coh_line_i,
 	output coh_ack_o,
+	output coh_busy_o,
 
 	// mem interface //
 	output reg [31:0] mem_addr,
@@ -174,6 +175,7 @@ module dcache_pro(
 		coh_m1 <= vld_1 & (tag_1 == coh_tag);
 	end
 	assign coh_ack_o = (cs == COH_WR);
+	assign coh_busy_o = (cs == COH) | (cs == COH_WR);
 
 	// fence.i whole-cache writeback walk state
 	reg [8:0]walk_idx;

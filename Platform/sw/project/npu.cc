@@ -22,6 +22,10 @@ namespace {
 bool g_npu_pending = false;     // an op was started and not waited for
 bool g_npu_defer = false;       // the next launch does not wait
 uint64_t g_npu_start_t = 0;     // its START time (busy-cycle accounting)
+// Bounding box of the outputs of the launch being prepared (npu_prepare_output)
+// and of the pending op's outputs (npu_sync_if_touches).
+uintptr_t g_next_lo = ~(uintptr_t)0, g_next_hi = 0;
+uintptr_t g_pend_lo = ~(uintptr_t)0, g_pend_hi = 0;
 }  // namespace
 
 void npu_defer_next() {
@@ -35,6 +39,13 @@ void npu_sync() {
   NPU_WAIT_ACCT();
   g_npu_busy_cycles += perf_get_mcycle64() - g_npu_start_t;
   g_npu_pending = false;
+}
+
+void npu_sync_if_touches(const void* p, size_t len) {
+  if (!g_npu_pending || len == 0) return;
+  const uintptr_t lo = (uintptr_t)p & ~(uintptr_t)31, hi = (uintptr_t)p + len;
+  const uintptr_t plo = g_pend_lo & ~(uintptr_t)31;
+  if (lo < g_pend_hi && plo < hi) npu_sync();
 }
 
 void npu_node_begin(int builtin_code, const char* custom_name) {
@@ -55,6 +66,12 @@ uint64_t npu_after_start(uint64_t t) {
     g_npu_defer = false;
     g_npu_pending = true;
     g_npu_start_t = t;
+    // every output prepared since the last deferred launch (a kernel may
+    // prepare one output for several launches, HEAD_BMM: conservative)
+    g_pend_lo = g_next_lo;
+    g_pend_hi = g_next_hi;
+    g_next_lo = ~(uintptr_t)0;
+    g_next_hi = 0;
   } else {
     NPU_WAIT_ACCT();
   }
@@ -164,6 +181,8 @@ void npu_prepare_input(const void* p, size_t len) {
 // invalidated after the op.
 bool npu_prepare_output(void* p, size_t len, bool contiguous) {
   if (len == 0) return false;
+  if ((uintptr_t)p < g_next_lo) g_next_lo = (uintptr_t)p;
+  if ((uintptr_t)p + len > g_next_hi) g_next_hi = (uintptr_t)p + len;
 #ifndef NPU_SW_COHERENCE
 #if defined(__riscv)
   if (!contiguous) {

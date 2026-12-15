@@ -92,6 +92,7 @@ module MEM
     ,input   [31:0]  dcache_resp_data_i
     ,input           dcache_resp_valid_i
     ,input           dcache_hit_i
+    ,input           dcache_coh_busy_i   // dcache_pro.v in COH / COH_WR (registered state)
 
     // ---- uncached path (AXI-Lite bridge) ----------------------------------
     ,output  [31:0]  cdma_addr_o
@@ -117,11 +118,21 @@ assign mem_hit_o = dcache_hit_i;
 // cycle EX_MEM_Reg's registered output actually reflects this access (the
 // same edge that captures it) -- exactly the role the old req_p played, just
 // no longer carrying any payload of its own.
+//
+// NPU line invalidations (dcache_pro.v COH / COH_WR, two cycles) may start
+// while the CPU runs: Backend_top.v only requires no access in flight
+// (~mem_busy) in the cycle dcache_pro.v takes one. An access dispatched in
+// that cycle or the next would reach the D-cache during COH / COH_WR, where
+// it is not looked at, so its fresh-fields pulse is held (req_p stays 1)
+// until dcache_pro.v is back in IDLE: req_p is then "dispatched, not yet
+// sent". EX_MEM_Reg holds the fields meanwhile (mem_busy_o is already 1),
+// and mem_busy_o keeps further invalidations out until the access retires.
 reg req_p;
 always @(posedge clk_i or negedge rst_i) begin
     if (~rst_i) req_p <= 1'b0;
-    else        req_p <= req_i;
+    else        req_p <= req_i | (req_p & dcache_coh_busy_i);
 end
+wire req_go = req_p & ~dcache_coh_busy_i;
 
 // ---- occupancy: high from dispatch until this access retires ----
 // Triggered directly off req_i (not req_p / the held fields) so it asserts
@@ -154,10 +165,10 @@ wire is_misaligned = is_unaligned_half | is_unaligned_word;
 // reg_mem_fast_i == is_plain_ldst & is_cacheable & ~is_misaligned, but comes
 // from a register (Backend_top.v's r_MEM_fast) so the D-cache address mux and
 // tag lookup no longer wait for this decode.
-wire dispatch_is_fast = req_p & reg_mem_fast_i;
+wire dispatch_is_fast = req_go & reg_mem_fast_i;
 
 // ---- fence.i: whole-D-cache writeback, handled here instead of in lsu.v ----
-wire dispatch_is_fencei = req_p & (reg_mem_ctrl_i == 4'b0110);
+wire dispatch_is_fencei = req_go & (reg_mem_ctrl_i == 4'b0110);
 
 reg fencei_active;
 always @(posedge clk_i or negedge rst_i) begin
@@ -189,7 +200,7 @@ wire        mmu_dcache_rd, mmu_dcache_wr;
 lsu u_lsu (
     .clk_i             (clk_i), .rst_i             (rst_i),
     .opcode_inst_i     (reg_inst_i), .opcode_rb_data_i  (reg_rb_data_i),
-    .opcode_valid_i    (req_p & ~dispatch_is_fast & ~dispatch_is_fencei),
+    .opcode_valid_i    (req_go & ~dispatch_is_fast & ~dispatch_is_fencei),
     .ex_mem_rd_i       (reg_mem_rd_i), .ex_mem_wr_i       (reg_mem_wr_i),
     .ex_mem_ctrl_i     (reg_mem_ctrl_i), .mmu_value_i       (mmu_lsu_data),
     .ex_mem_addr_i     (reg_mem_addr_i), .ex_mem_data_wr_i  (reg_mem_data_wr_i),
@@ -251,7 +262,10 @@ wire mem_fast_hold = dispatch_is_fast | mem_fast_active;
 assign dcache_daddr_o  = mem_fast_hold ? reg_mem_addr_i    : mmu_dcache_addr;
 // mem_fast_hold of the next cycle, from the update rules of req_p,
 // reg_mem_fast_i (reg_mem_fast_next_i) and mem_fast_active above
-assign dcache_idx_fast_nx_o = (req_i & reg_mem_fast_next_i) | dispatch_is_fast |
+// (req_p & reg_mem_fast_i covers both the access sent this cycle and one
+// still held back by an NPU invalidation, which is sent in a later IDLE cycle;
+// during COH / COH_WR dcache_pro.v does not use the CPU index.)
+assign dcache_idx_fast_nx_o = (req_i & reg_mem_fast_next_i) | (req_p & reg_mem_fast_i) |
                               (mem_fast_active & ~dcache_resp_valid_i);
 assign dcache_idx_fast_o = reg_mem_addr_i[13:5];
 assign dcache_idx_slow_o = mmu_dcache_addr[13:5];

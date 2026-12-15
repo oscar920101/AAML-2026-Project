@@ -25,8 +25,8 @@ module NPU (
 
     // Hardware coherence (non-AXI, to the CPU's D-cache): before the NPU
     // writes a 32-byte line, that line is invalidated in the D-cache.
-    // coh_req_o is only raised while the CPU is stalled in WAIT, so the
-    // D-cache has no CPU traffic to arbitrate with.
+    // coh_req_o may be raised at any time; the CPU side (Backend_top.v,
+    // dcache_pro.v, MEM.v) takes it between its own D-cache accesses.
     output        coh_req_o,
     output [26:0] coh_line_o,     // byte address >> 5
     input         coh_ack_i,      // one-cycle pulse: line invalidated
@@ -265,7 +265,7 @@ module NPU (
     );
 
     wire wr_coh_req;
-    assign coh_req_o = wr_coh_req & wait_pend;
+    assign coh_req_o = wr_coh_req;
 
     npu_axi_wr #(.DEPTH_LOG2(3)) u_wr (
         .clk(clk), .rst_n(npu_rst_n),

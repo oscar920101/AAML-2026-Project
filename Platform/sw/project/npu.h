@@ -254,21 +254,27 @@ void npu_note_node_done();
 // Deferred WAIT (CPU / NPU overlap). A launch normally waits for the NPU at
 // once. npu_defer_next() makes the next launch return right after START,
 // leaving the op pending: the CPU goes on (rest of the node, the
-// interpreter, the next node's setup) while the NPU loads and computes. The
-// NPU's writes still go out only while the CPU waits (NPU.v: coh_req only
-// during WAIT), so the next npu_sync() lets it finish.
+// interpreter, the next node's setup) while the NPU runs, writes included:
+// the NPU invalidates each D-cache line just before writing it, also while
+// the CPU runs. So while an op is pending the CPU must not load or store any
+// 32-byte line the op writes (it could cache the line again between the
+// invalidation and the NPU's write): not the output, and not the other bytes
+// of its partial edge lines either. npu_sync_if_touches() checks a range.
 //   npu_sync()        wait for a pending op (no-op if none). Every launch
 //                     calls it before writing NPU registers.
 //   npu_node_begin()  called by the interpreter before each node: syncs
 //                     unless the node's kernel does no CPU access to tensor
 //                     or scratch memory before its first launch (which
-//                     syncs) and syncs itself on its CPU paths:
-//                     FULLY_CONNECTED and the AAML_* kernels.
+//                     syncs; AAML_ATTN_PRE reads the mask through
+//                     npu_sync_if_touches()) and syncs itself on its CPU
+//                     paths: FULLY_CONNECTED and the AAML_* kernels.
 // A kernel may defer only its last launch, and only if it touches no tensor
 // memory with the CPU after it. -DNPU_NO_DEFER turns deferring off.
 void npu_defer_next();
 void npu_sync();
 void npu_node_begin(int builtin_code, const char* custom_name);
+// Syncs if an op is pending and writes any D-cache line of [p, p+len).
+void npu_sync_if_touches(const void* p, size_t len);
 // For a CPU kernel whose only stores to live tensor memory are [p, p+len):
 // drops just the known-clean records overlapping it, so the node does not
 // bump the epoch. Call it on the exact path that made those stores.

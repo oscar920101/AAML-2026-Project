@@ -678,6 +678,7 @@ wire        mem_writeback_valid;
 // straight off EX_MEM_Reg's own held output (MEM_rd/MEM_is_impl/...) instead,
 // since EX_MEM_Reg now stays frozen on that same info for the whole window.
 wire        mem_busy;
+wire        dcache_coh_busy;   // dcache_pro.v in COH / COH_WR
 
 wire [31:0] dcache_in_value_i;
 wire        dcache_in_valid_i;
@@ -712,7 +713,7 @@ MEM m_MEM (
     .dcache_invalidate_o (mem_dcache_invalidate), .dcache_writeback_o  (mem_dcache_writeback),
     .dcache_clean_all_o  (mem_dcache_clean_all), .dcache_clean_done_i (dcache_clean_done),
     .dcache_resp_data_i  (dcache_in_value_i), .dcache_resp_valid_i (dcache_in_valid_i),
-    .dcache_hit_i        (dcache_hit_o),
+    .dcache_hit_i        (dcache_hit_o), .dcache_coh_busy_i (dcache_coh_busy),
 
     .cdma_addr_o (cdma_addr), .cdma_data_o  (cdma_wdata),
     .cdma_rd_o   (cdma_rd_o), .cdma_wr_o    (cdma_wr_o),
@@ -762,14 +763,14 @@ wire        wb_reg_wr_en  = mem_writeback_valid ? MEM_mem_rd_en : MEM_reg_wr_en;
 // is 1; MEM.v selects it from registered state (timing, see MEM.v).
 wire [31:0] wb_result     = mem_writeback_value;
 
-// NPU line invalidations: the NPU only raises coh_req_i while the CPU is
-// stalled in an NPU WAIT (EX holds the WAIT, so no new mem op can be
-// dispatched); mem_busy (registered) covers an older access still in MEM.
-// dcache_pro.v itself only takes the request in IDLE with no CPU request.
+// NPU line invalidations, also while the CPU runs: mem_busy (registered)
+// keeps them out while an access is in flight; dcache_pro.v only takes one in
+// IDLE with no CPU request, and MEM.v holds back an access dispatched while
+// it is in COH / COH_WR (dcache_coh_busy).
 wire dcache_coh_req = coh_req_i & ~mem_busy;
 
 dcache_pro m_dcache (
-    .coh_req_i         (dcache_coh_req), .coh_line_i        (coh_line_i), .coh_ack_o         (coh_ack_o),
+    .coh_req_i         (dcache_coh_req), .coh_line_i        (coh_line_i), .coh_ack_o         (coh_ack_o), .coh_busy_o (dcache_coh_busy),
     .clk               (clk), .rst_n             (rst_n), .cpu_daddr_i       (mem_dcache_daddr),
     .idx_fast_i        (mem_dcache_idx_fast), .idx_slow_i (mem_dcache_idx_slow),
     .idx_fast_nx_i     (mem_dcache_idx_fast_nx),
