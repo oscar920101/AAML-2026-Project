@@ -62,8 +62,47 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
 | 49 | 2026-12-14 | exp/hbmm-pouter | GEMM `P_OUTER` (flags[5], plain mode without bias or X_KEEP, N ≤ 128; set by `npu_gemm_launch`, i.e. HEAD_BMM): W first and kept whole, then X; tiles pass-outer, so X passes 1–4 load under the compute; requantized segments into a pass buffer (the two bias banks, 1024 × 64 bit), an emitter reads rows back in order and a packer re-cuts them into aligned 8-byte segments that the writer merges into whole lines. | 47,437,994 (499 ms) | 95 MHz | +0.119 ns fresh clone, twice (WHS +0.009 ns) | 5/5 PASS, −1.0% (main 504 ms); RERUN_OK (4 runs, 499 ms). HEAD_BMM 445,092 → 357,624 cycles per inference. hw_sim 167/167 with STALL 0 and 1 (the 149 older cases with the same cycles as round 48); host sim 5/5. LUT 57,252 (+840), BRAM 131.5, DSP 240. Worst path CPU `npu_funct7_r` → NPU `regs` (route 9.85 ns). Merged into main 2026-12-14 (user's request). |
 | P1 | 2026-12-14 | exp/paul-100mhz | 100 MHz with CPU / NPU timing fixes (variant C): EX_clear no longer carries `redirect_flush`; the wrong-path instruction that enters EX on a redirect cycle is made a bubble by `kill_i` (= `ex_redirect_q`) on `pc_valid_o`. ALU operands are one 4:1 mux (WB / regfile / MEM / pc or imm) with a select formed in ID. EWISE dedup reads `p_val[sd_h]` one cycle early (`p_used_r`). GEMM P_OUTER `pb_free` registered. See notes for variants A–D2. | 47,549,644 (475 ms) | 100 MHz | +0.159 ns fresh clone (WHS +0.005 ns) | 5/5 PASS, −4.8% (main 499 ms); RERUN_OK, STRESS_MATCH, hw_sim 167/167 (STALL 0, 1). Not merged (user: results stay on the branch). |
 | P2 | 2026-12-14 | exp/paul-100mhz (software only, P1 bitstream) | Compiler flags for our sources through `APP_DEFINES`: `-funroll-loops`, `-O2`, `-Os`, `-O1`, `-O2 -falign-functions=32 -falign-loops=32`. | 47,868,330 / 47,503,192 / 47,799,878 / 47,605,161 / 47,539,764 | 100 MHz | (same bitstream) | Dropped: +0.67% / −0.10% / +0.53% / +0.12% / −0.02%; all within the ±1% code-placement noise, none changes the ms (475–478). |
+| P3 | 2026-12-15 | exp/paul-async (software only, P1 bitstream) | Deferred NPU WAIT (CPU / NPU overlap): `npu_defer_next()` makes a launch return after START; `npu_sync()` waits before the next register write. Deferred: the last launch of FC, LayerNorm (chain), HEAD_BMM (last head), UNIFORM_ATTN (last chunk), ATTN_PRE. The interpreter calls `npu_node_begin()` before each node: FC and the AAML_* kernels do not sync there (no CPU access to memory before their first launch; their CPU paths sync), other nodes sync. | 46,802,156 (468 ms) | 100 MHz | +0.159 ns (P1 bitstream) | 5/5 PASS, −1.57% (P1 475 ms). Host sim 5/5, compare_models 100 IDENTICAL. Steps: FC + LN only 47,174,417 (471 ms); + HEAD_BMM / UNIFORM_ATTN / ATTN_PRE deferred 47,064,660 (470 ms); + LN / ATTN_PRE without node-begin sync 46,802,156. |
+| P3b | 2026-12-15 | exp/paul-async | P3 + LayerNorm's `rg` and `chain_t` launches also deferred (between them the CPU only prepares the next launch). | 46,748,439 (467 ms) | 100 MHz | +0.159 ns (P1 bitstream) | 5/5 PASS, −0.11% (P3); RERUN_OK (4 × 467 ms); host sim 5/5, compare_models 100 IDENTICAL. Kept. |
 
 ## Notes
+
+- Round P3 / P3b (deferred NPU WAIT, exp/paul-async on exp/paul-100mhz).
+  - **Idea.** NOTES (round 3x, "Async NPU (not possible as is)") rejected
+    an async NPU because `coh_req_o` is raised only while the CPU waits, so
+    the NPU writer stalls until the WAIT. That stall is harmless for
+    correctness and still leaves an overlap: after START the NPU loads its
+    inputs and computes up to its first write while the CPU runs the rest
+    of the node, the interpreter and the next node's setup. No RTL change.
+  - **Why it is safe.**
+    - The NPU writes nothing before the CPU's next WAIT, so any CPU cache
+      maintenance done meanwhile (cleaning edge lines of the next output,
+      inputs) reaches DDR before the NPU's writes, and the NPU's line
+      invalidates come after any CPU read of those lines.
+    - Each launch calls `npu_sync()` before writing NPU registers.
+    - Only a kernel's last launch(es) are deferred, where the CPU reads and
+      writes no tensor or scratch memory afterwards. Launches whose results
+      the CPU reads (LayerNorm's fused launch: k1 / k2 from the D block)
+      still wait at once.
+    - Before each node the interpreter (patched `micro_graph.cc`) calls
+      `npu_node_begin()`. It syncs unless the node is FULLY_CONNECTED or an
+      AAML_* kernel: those touch no memory with the CPU before their first
+      launch (the hazard would be a CPU store into a scratch buffer that
+      aliases a dead tensor the pending op still reads); their CPU paths
+      (fallbacks, UNIFORM_ATTN without a fixed softmax, ATTN_PRE table
+      rebuild, LayerNorm without fusing) call `npu_sync()` first. Every
+      other node (GATHER, STRIDED_SLICE, TANH, DEQUANTIZE, stock kernels)
+      syncs, and the last node is a CPU node, so Invoke ends synced.
+    - With `NPU_SW_COHERENCE` (invalidate after the op) nothing is deferred.
+      `-DNPU_NO_DEFER` turns deferring off.
+  - **Accounting.** `g_npu_busy_cycles` of a deferred op now runs from its
+    START to the end of its WAIT (it includes the overlapped CPU time), so
+    OP_PROFILE numbers are not comparable with older rounds; build with
+    `-DNPU_NO_DEFER` for those.
+  - **Board** (P1 bitstream `c100_c`): 46,748,439 cycles, 467 ms, 5/5;
+    RERUN_OK. `tools/board/rerun_runs.py` now forces the DTR reset for run
+    0 too: under WSL three attempts in a row got no SYNC on run 0 (the SYNC
+    printed after programming is gone when the port opens).
 
 - Round P1 (100 MHz, exp/paul-100mhz, on main 1b1f2c4; by the second
   development line, kept on its branch).

@@ -40,9 +40,11 @@ def wait_for_sync(ser, k):
 
 def run_once(port, k, bin_path, log_path):
     ser = serial.Serial(port, 115200, timeout=0.1)   # opening it = DTR reset
-    if k:
+    if True:
         # Under WSL (usbipd) opening the port does not always give the DTR
         # edge; force one, as a fresh port open on a native Linux PC does.
+        # Also for run 0: the SYNC printed after programming is gone by the
+        # time the port is opened, so a missing edge left run 0 waiting.
         ser.dtr = False
         time.sleep(0.5)
         ser.dtr = True
