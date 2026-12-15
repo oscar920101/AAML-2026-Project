@@ -92,7 +92,7 @@ module MEM
     ,input   [31:0]  dcache_resp_data_i
     ,input           dcache_resp_valid_i
     ,input           dcache_hit_i
-    ,input           dcache_coh_busy_i   // dcache_pro.v in COH / COH_WR (registered state)
+    ,input           dcache_coh_busy_i   // dcache_pro.v may be in COH / COH_WR (Backend_top.v)
 
     // ---- uncached path (AXI-Lite bridge) ----------------------------------
     ,output  [31:0]  cdma_addr_o

@@ -678,7 +678,7 @@ wire        mem_writeback_valid;
 // straight off EX_MEM_Reg's own held output (MEM_rd/MEM_is_impl/...) instead,
 // since EX_MEM_Reg now stays frozen on that same info for the whole window.
 wire        mem_busy;
-wire        dcache_coh_busy;   // dcache_pro.v in COH / COH_WR
+wire        dcache_coh_busy;   // dcache_pro.v may be in COH / COH_WR (below)
 
 wire [31:0] dcache_in_value_i;
 wire        dcache_in_valid_i;
@@ -765,12 +765,22 @@ wire [31:0] wb_result     = mem_writeback_value;
 
 // NPU line invalidations, also while the CPU runs: mem_busy (registered)
 // keeps them out while an access is in flight; dcache_pro.v only takes one in
-// IDLE with no CPU request, and MEM.v holds back an access dispatched while
-// it is in COH / COH_WR (dcache_coh_busy).
+// IDLE with no CPU request (COH the next cycle, COH_WR the one after), and
+// MEM.v holds back an access dispatched meanwhile. dcache_coh_busy covers
+// both states from registers of early signals only: dcache_pro.v can be in
+// COH only if dcache_coh_req was 1 one cycle before, and in COH_WR only if it
+// was 1 two cycles before. It may also be 1 when no invalidation was taken;
+// then an access just waits a cycle or two longer.
 wire dcache_coh_req = coh_req_i & ~mem_busy;
+reg  coh_req_q1, coh_req_q2;
+always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin coh_req_q1 <= 1'b0; coh_req_q2 <= 1'b0; end
+    else begin coh_req_q1 <= dcache_coh_req; coh_req_q2 <= coh_req_q1; end
+end
+assign dcache_coh_busy = coh_req_q1 | coh_req_q2;
 
 dcache_pro m_dcache (
-    .coh_req_i         (dcache_coh_req), .coh_line_i        (coh_line_i), .coh_ack_o         (coh_ack_o), .coh_busy_o (dcache_coh_busy),
+    .coh_req_i         (dcache_coh_req), .coh_line_i        (coh_line_i), .coh_ack_o         (coh_ack_o),
     .clk               (clk), .rst_n             (rst_n), .cpu_daddr_i       (mem_dcache_daddr),
     .idx_fast_i        (mem_dcache_idx_fast), .idx_slow_i (mem_dcache_idx_slow),
     .idx_fast_nx_i     (mem_dcache_idx_fast_nx),
