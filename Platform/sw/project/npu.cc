@@ -6,6 +6,18 @@
 #include "perf.h"
 
 uint64_t g_npu_busy_cycles = 0;
+#ifdef OP_PROFILE
+uint64_t g_npu_wait_cycles = 0;  // CPU time spent in WAIT
+uint64_t g_npu_op_cycles = 0;    // NPU op durations (WAIT's return values)
+#define NPU_WAIT_ACCT()                                        \
+  do {                                                         \
+    const uint64_t w0_ = perf_get_mcycle64();                  \
+    g_npu_op_cycles += (uint32_t)NPU_WAIT();                   \
+    g_npu_wait_cycles += perf_get_mcycle64() - w0_;            \
+  } while (0)
+#else
+#define NPU_WAIT_ACCT() NPU_WAIT()
+#endif
 namespace {
 bool g_npu_pending = false;     // an op was started and not waited for
 bool g_npu_defer = false;       // the next launch does not wait
@@ -20,7 +32,7 @@ void npu_defer_next() {
 
 void npu_sync() {
   if (!g_npu_pending) return;
-  NPU_WAIT();
+  NPU_WAIT_ACCT();
   g_npu_busy_cycles += perf_get_mcycle64() - g_npu_start_t;
   g_npu_pending = false;
 }
@@ -44,7 +56,7 @@ uint64_t npu_after_start(uint64_t t) {
     g_npu_pending = true;
     g_npu_start_t = t;
   } else {
-    NPU_WAIT();
+    NPU_WAIT_ACCT();
   }
   return t;
 }

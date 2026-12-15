@@ -52,7 +52,12 @@ void OpCycleProfiler::EndEvent(uint32_t h) {
   depth_ = h;
 }
 
+extern uint64_t g_npu_wait_cycles, g_npu_op_cycles;
+static uint64_t s_wait0 = 0, s_op0 = 0;
+
 void OpCycleProfiler::Reset() {
+  s_wait0 = g_npu_wait_cycles;
+  s_op0 = g_npu_op_cycles;
   for (int i = 0; i < ntags_; ++i) {
     cycles_[i] = 0;
     npu_[i] = 0;
@@ -96,6 +101,11 @@ void OpCycleProfiler::Print() const {
   print_u64(npu);
   printf("\n[PROF] npu_cache - ");
   print_u64(cache);
+  // CPU time blocked in WAIT, and the NPU ops' own durations (WAIT's return)
+  printf("\n[PROF] npu_wait - ");
+  print_u64(g_npu_wait_cycles - s_wait0);
+  printf("\n[PROF] npu_op - ");
+  print_u64(g_npu_op_cycles - s_op0);
   printf("\n[PROF] npu_ewise calls=%u fallbacks=%u\n", (unsigned)g_npu_ew_calls,
          (unsigned)g_npu_ew_fallbacks);
 #ifdef OP_PROFILE_TRACE
