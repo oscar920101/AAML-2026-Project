@@ -175,7 +175,13 @@ module dcache_pro(
 		coh_m1 <= vld_1 & (tag_1 == coh_tag);
 	end
 	assign coh_ack_o = (cs == COH_WR);
-	assign coh_busy_o = (cs == COH) | (cs == COH_WR);
+	// COH / COH_WR, from a register of its own (cs is decoded by everything)
+	reg coh_busy_q;
+	always@(posedge clk or negedge rst_n)begin
+		if(!rst_n) coh_busy_q <= 1'b0;
+		else       coh_busy_q <= (ns == COH) | (ns == COH_WR);
+	end
+	assign coh_busy_o = coh_busy_q;
 
 	// fence.i whole-cache writeback walk state
 	reg [8:0]walk_idx;
