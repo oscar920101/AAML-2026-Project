@@ -45,6 +45,7 @@ inline bool FullyConnectedInt8Npu(
   const int output_depth = output_shape.Dims(output_dim_count - 1);
   const int accum_depth = filter_shape.Dims(filter_dim_count - 1);
   if (!npu_gemm_supported(batches, accum_depth, output_depth, false)) {
+    npu_sync();  // the CPU path reads the input (npu_node_begin did not sync)
     return false;
   }
   NpuGemm g;
@@ -67,6 +68,7 @@ inline bool FullyConnectedInt8Npu(
   g.zp = params.output_offset;
   g.act_min = params.quantized_activation_min;
   g.act_max = params.quantized_activation_max;
+  npu_defer_next();  // nothing touches the output after this (npu.h)
   npu_gemm(g);
   return true;
 }

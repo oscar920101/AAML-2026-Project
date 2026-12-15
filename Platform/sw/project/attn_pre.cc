@@ -194,6 +194,9 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
   int8_t* C = tflite::micro::GetTensorData<int8_t>(tflite::micro::GetEvalOutput(context, node, 0));
   const int T = d.T, rows = d.n / T;
 
+  // npu_node_begin does not sync for this node: the NPU paths below only read
+  // the mask (a model input) before their launch; the table rebuild and the
+  // CPU paths sync first
   bool uniform = d.mask_fixed;
   if (!uniform) {
     uniform = true;
@@ -205,6 +208,7 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
     if (uniform && T <= NPU_RO_SOFTMAX_MAX_COLS) {
       const int m0 = (uint8_t)mask[0];
       if (d.lut_mask != m0) {
+        npu_sync();
         BuildTable(&d, (int8_t)m0);
         d.lut_mask = m0;
       }
@@ -219,6 +223,7 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
         r.rows = k; r.cols = T;
         r.mode = NPU_RO_SOFTMAX | NPU_RO_REMAP;
         r.lut = d.rtab;
+        if (left <= NPU_RO_MAX_ROWS) npu_defer_next();  // last launch (npu.h)
         npu_rowop(r);
         left -= k;
         in += (size_t)k * T;
@@ -228,6 +233,7 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
     }
 #endif
     // C into scratch on the CPU, then the stock softmax path
+    npu_sync();
     int8_t* c = static_cast<int8_t*>(context->GetScratchBuffer(context, d.scratch_idx));
     for (int r = 0; r < rows; ++r)
       for (int j = 0; j < T; ++j) c[r * T + j] = Chain(d, S[r * T + j], mask[j]);
@@ -239,6 +245,7 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
   if (uniform && T <= NPU_EW_MAX_COLS && rows <= NPU_EW_MAX_ROWS) {
     const int m0 = (uint8_t)mask[0];
     if (d.lut_mask != m0) {
+      npu_sync();
       BuildTable(&d, (int8_t)m0);
       d.lut_mask = m0;
     }
@@ -250,9 +257,11 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
     e.mode = NPU_EW_MODE_ADD;
     e.lut = d.lut;
     e.mult = 1 << 30; e.shift = 1; e.zp = 0; e.act_min = -128; e.act_max = 127;
+    npu_defer_next();  // the node's only launch (npu.h)
     npu_ewise(e);
     return kTfLiteOk;
   }
+  npu_sync();
   for (int r = 0; r < rows; ++r)
     for (int j = 0; j < T; ++j) C[r * T + j] = Chain(d, S[r * T + j], mask[j]);
   npu_note_cpu_write(C, d.n);

@@ -628,6 +628,9 @@ TfLiteStatus TailFromTables(const OpData& d, const int8_t* x, const int8_t* gamm
     // region A for FFN 2 (npu.cc). Not for the [CLS] layer's single row.
     e.x_bank = R > 1;
 #endif
+#ifndef STEP_PROFILE
+    npu_defer_next();  // the node's last launch; nothing follows it here
+#endif
     npu_ewise_counted(e);
     STEP_MARK(g_ln_steps);  // 9: xs and y
     STEP_MARK(g_ln_steps);  // 10
@@ -669,6 +672,9 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
   STEP_INFO(g_ln_steps, "add", d.add ? 1 : 0);
   // x and its row sums (for m = MEAN(x))
   const int8_t* x = GetTensorData<int8_t>(x_in);
+  // npu_node_begin does not sync for this node: the fused path touches no
+  // memory with the CPU before its first launch (which syncs); the others do
+  if (!d.fuse) npu_sync();
   if (d.fuse) {
     // x = ADD(a, b) into scratch, m and the SQD row sums, in one launch
     const int8_t* bd = GetTensorData<int8_t>(GetEvalInput(context, node, kX + 1));

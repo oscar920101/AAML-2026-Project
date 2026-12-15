@@ -195,6 +195,7 @@ bool ContextRowOnNpu(const OpData& d, const int8_t* V, int8_t* O) {
   }
   for (int n0 = 0; n0 < d.N; n0 += kChunk) {
     const int n = d.N - n0 < kChunk ? d.N - n0 : kChunk;
+    if (n0 + n >= d.N) npu_defer_next();  // last launch (npu.h)
     NpuGemm g;
     g.x = d.p; g.x_stride = (uint32_t)d.T;
     g.w = V + n0; g.w_stride = (uint32_t)d.N; g.w_trans = true; g.w_const = false;
@@ -217,6 +218,7 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
   const int T = d.T, N = d.N;
 
   if (!d.p_fixed) {
+    npu_sync();  // CPU stores below (npu_node_begin does not sync for this node)
     // softmax input row (the same for every head and query row)
     for (int j = 0; j < T; ++j) d.x[j] = d.f[(uint8_t)mask[j]];
     npu_note_cpu_write(d.x, T);  // drop any stale clean record of the scratch row
@@ -224,6 +226,7 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
   }
 
   if (ContextRowOnNpu(d, V, O)) return kTfLiteOk;
+  npu_sync();
   for (int c = 0; c < N; ++c) {
     int32_t acc = 0;
     for (int j = 0; j < T; ++j) acc += (d.p[j] + d.p_off) * (V[j * N + c] + d.v_off);

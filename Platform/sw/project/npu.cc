@@ -1,9 +1,60 @@
 #include "npu.h"
 
+#include <string.h>
+
 #include "cbo.h"
 #include "perf.h"
 
 uint64_t g_npu_busy_cycles = 0;
+namespace {
+bool g_npu_pending = false;     // an op was started and not waited for
+bool g_npu_defer = false;       // the next launch does not wait
+uint64_t g_npu_start_t = 0;     // its START time (busy-cycle accounting)
+}  // namespace
+
+void npu_defer_next() {
+#ifndef NPU_NO_DEFER
+  g_npu_defer = true;
+#endif
+}
+
+void npu_sync() {
+  if (!g_npu_pending) return;
+  NPU_WAIT();
+  g_npu_busy_cycles += perf_get_mcycle64() - g_npu_start_t;
+  g_npu_pending = false;
+}
+
+void npu_node_begin(int builtin_code, const char* custom_name) {
+  if (!g_npu_pending) return;
+  if (builtin_code == 9) return;  // BuiltinOperator_FULLY_CONNECTED
+  if (builtin_code == 32 && custom_name &&  // BuiltinOperator_CUSTOM
+      (!strcmp(custom_name, "AAML_HEAD_BMM") || !strcmp(custom_name, "AAML_UNIFORM_ATTN") ||
+       !strcmp(custom_name, "AAML_LAYER_NORM") || !strcmp(custom_name, "AAML_ATTN_PRE")))
+    return;
+  npu_sync();
+}
+
+namespace {
+// START, then wait unless npu_defer_next() was called; evaluates to the START
+// time. (A macro: NPU_START pastes the op into the instruction text.)
+uint64_t npu_after_start(uint64_t t) {
+  if (g_npu_defer) {
+    g_npu_defer = false;
+    g_npu_pending = true;
+    g_npu_start_t = t;
+  } else {
+    NPU_WAIT();
+  }
+  return t;
+}
+#define NPU_GO(op, t) \
+  do {                                  \
+    t = perf_get_mcycle64();            \
+    NPU_START(op);                      \
+    npu_after_start(t);                 \
+  } while (0)
+}  // namespace
 uint64_t g_npu_cache_cycles = 0;
 uint32_t g_npu_cpu_epoch = 0;
 bool g_npu_node_npu_only = false;
@@ -208,6 +259,7 @@ void npu_gemm(const NpuGemm& g) {
   if (!g.w_const) npu_prepare_input(g.w, w_len);
   if (g.bias && !g.w_const) npu_prepare_input(g.bias, 4u * g.n);
   const bool inval_after = npu_prepare_output(g.y, y_len, g.y_stride == (uint32_t)g.n);
+  if (inval_after) g_npu_defer = false;  // the invalidate must follow the op
   uint64_t t1 = perf_get_mcycle64();
 
   // X region to reuse (B first: only then can Y go into region A), or -1
@@ -224,6 +276,7 @@ void npu_gemm(const NpuGemm& g) {
   const uint32_t flags = (g.bias ? NPU_F_BIAS : 0u) | (g.w_trans ? NPU_F_WTRANS : 0u) |
                          (x_keep >= 0 ? NPU_F_XKEEP : 0u) |
                          (x_keep == kXB ? NPU_F_XREGB : 0u) | (y_xbank ? NPU_F_YXBANK : 0u);
+  npu_sync();
   NPU_REGW(0, g.x, g.x_stride);
   NPU_REGW(2, g.w, g.w_stride);
   NPU_REGW(4, g.y, g.y_stride);
@@ -234,8 +287,7 @@ void npu_gemm(const NpuGemm& g) {
   NPU_REGW(14, g.shift, g.zp);
   NPU_REGW(16, g.act_min, g.act_max);
   g_npu_node_npu_only = true;
-  NPU_START(NPU_OP_GEMM);
-  NPU_WAIT();
+  NPU_GO(NPU_OP_GEMM, t1);
   uint64_t t2 = perf_get_mcycle64();
 
   // Y may have overwritten the memory of a recorded X: drop that record
@@ -256,7 +308,7 @@ void npu_gemm(const NpuGemm& g) {
   if (inval_after) npu_cache_inval(g.y, y_len);
   else add_clean(g.y, y_len);
   uint64_t t3 = perf_get_mcycle64();
-  g_npu_busy_cycles += t2 - t1;
+  if (!g_npu_pending) g_npu_busy_cycles += t2 - t1;
   g_npu_cache_cycles += (t1 - t0) + (t3 - t2);
 }
 
@@ -272,6 +324,7 @@ void npu_gemm_launch(const NpuGemm& g) {
 #endif
   const uint32_t flags = (g.bias ? NPU_F_BIAS : 0u) | (g.w_trans ? NPU_F_WTRANS : 0u) |
                          (p_outer ? NPU_F_POUTER : 0u);
+  npu_sync();
   NPU_REGW(0, g.x, g.x_stride);
   NPU_REGW(2, g.w, g.w_stride);
   NPU_REGW(4, g.y, g.y_stride);
@@ -282,10 +335,9 @@ void npu_gemm_launch(const NpuGemm& g) {
   NPU_REGW(14, g.shift, g.zp);
   NPU_REGW(16, g.act_min, g.act_max);
   g_npu_node_npu_only = true;
-  uint64_t t1 = perf_get_mcycle64();
-  NPU_START(NPU_OP_GEMM);
-  NPU_WAIT();
-  g_npu_busy_cycles += perf_get_mcycle64() - t1;
+  uint64_t t1;
+  NPU_GO(NPU_OP_GEMM, t1);
+  if (!g_npu_pending) g_npu_busy_cycles += perf_get_mcycle64() - t1;
 }
 
 void npu_mark_clean(const void* p, size_t len) { add_clean(p, len); }
@@ -297,8 +349,10 @@ void npu_rowop(const NpuRowop& r) {
   const size_t y_len = span(r.rows, r.y_stride, out_row);
   if (!r.x_const) npu_prepare_input(r.x, x_len);
   const bool inval_after = npu_prepare_output(r.y, y_len, r.y_stride == out_row);
+  if (inval_after) g_npu_defer = false;  // the invalidate must follow the op
   uint64_t t1 = perf_get_mcycle64();
 
+  npu_sync();
   NPU_REGW(0, r.x, r.x_stride);
   NPU_REGW(4, r.y, r.y_stride);
   NPU_REGW(6, r.lut, r.mode);
@@ -306,14 +360,13 @@ void npu_rowop(const NpuRowop& r) {
   NPU_REGW(10, r.cols, 0);
   forget_gemm_x();
   g_npu_node_npu_only = true;
-  NPU_START(NPU_OP_ROWOP);
-  NPU_WAIT();
+  NPU_GO(NPU_OP_ROWOP, t1);
   uint64_t t2 = perf_get_mcycle64();
 
   if (inval_after) npu_cache_inval(r.y, y_len);
   else add_clean(r.y, y_len);
   uint64_t t3 = perf_get_mcycle64();
-  g_npu_busy_cycles += t2 - t1;
+  if (!g_npu_pending) g_npu_busy_cycles += t2 - t1;
   g_npu_cache_cycles += (t1 - t0) + (t3 - t2);
 }
 
@@ -328,6 +381,7 @@ void ewise_write_regs(const NpuEwise& e) {
                          (npu_ewise_x_bank_ok(e) ? NPU_EW_X_BANK | NPU_EW_X_BANK_B : 0u) |
                          (e.ln_fuse && e.ln_dedup ? NPU_EW_LN_DEDUP : 0u) |
                          e.mode;
+  npu_sync();
   NPU_REGW(0, e.a, e.a_stride);
   NPU_REGW(2, e.b, e.b_stride);
   NPU_REGW(4, e.y, e.y_stride);
@@ -354,10 +408,9 @@ void ewise_write_regs(const NpuEwise& e) {
 
 void npu_ewise_launch(const NpuEwise& e) {
   ewise_write_regs(e);
-  uint64_t t1 = perf_get_mcycle64();
-  NPU_START(NPU_OP_EWISE);
-  NPU_WAIT();
-  g_npu_busy_cycles += perf_get_mcycle64() - t1;
+  uint64_t t1;
+  NPU_GO(NPU_OP_EWISE, t1);
+  if (!g_npu_pending) g_npu_busy_cycles += perf_get_mcycle64() - t1;
 }
 
 void npu_ewise(const NpuEwise& e) {
@@ -375,11 +428,11 @@ void npu_ewise(const NpuEwise& e) {
   const bool s_inval_after = s_len ? npu_prepare_output(e.row_sums, s_len, true) : false;
   const size_t d_len = (e.ln_fuse && e.ln_dedup) ? npu_ew_dd_bytes(e.rows) : 0;
   const bool d_inval_after = d_len ? npu_prepare_output(e.dd_out, d_len, true) : false;
+  if (inval_after || s_inval_after || d_inval_after) g_npu_defer = false;  // see npu_gemm
   uint64_t t1 = perf_get_mcycle64();
 
   ewise_write_regs(e);
-  NPU_START(NPU_OP_EWISE);
-  NPU_WAIT();
+  NPU_GO(NPU_OP_EWISE, t1);
   uint64_t t2 = perf_get_mcycle64();
 
   // x_bank: X bank region B now holds y as a GEMM's X (ewise_write_regs
@@ -400,6 +453,6 @@ void npu_ewise(const NpuEwise& e) {
     else add_clean(e.dd_out, d_len);
   }
   uint64_t t3 = perf_get_mcycle64();
-  g_npu_busy_cycles += t2 - t1;
+  if (!g_npu_pending) g_npu_busy_cycles += t2 - t1;
   g_npu_cache_cycles += (t1 - t0) + (t3 - t2);
 }

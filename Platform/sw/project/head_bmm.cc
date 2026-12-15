@@ -137,6 +137,7 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
   const int M = d.lhs.rows, K = d.lhs.cols, N = d.out.cols;
 
   if (!npu_gemm_supported(M, K, N, !d.adj_y)) {
+    npu_sync();  // CPU path (npu_node_begin does not sync for this node)
     for (int h = 0; h < d.heads; ++h)
       HeadRef(d, L + h * d.lhs.head_step, R + h * d.rhs.head_step, O + h * d.out.head_step);
     return kTfLiteOk;
@@ -171,6 +172,7 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
     g.x = L + h * d.lhs.head_step;
     g.w = R + h * d.rhs.head_step;
     g.y = O + h * d.out.head_step;
+    if (h == d.heads - 1 && !inval_after) npu_defer_next();  // last launch (npu.h)
     npu_gemm_launch(g);
   }
 

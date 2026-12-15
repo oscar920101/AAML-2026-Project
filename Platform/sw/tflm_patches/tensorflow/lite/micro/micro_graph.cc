@@ -171,6 +171,10 @@ TfLiteStatus MicroGraph::InvokeSubgraph(int subgraph_idx) {
 #endif
 
     TFLITE_DCHECK(registration->invoke);
+    // deferred NPU wait: sync unless the kernel syncs itself (npu.h)
+    npu_node_begin(registration->builtin_code,
+                   registration->builtin_code == BuiltinOperator_CUSTOM
+                       ? registration->custom_name : nullptr);
     TfLiteStatus invoke_status = registration->invoke(context_, node);
     npu_note_node_done();  // D-cache dirty tracking (Platform/sw/project/npu.cc)
 

@@ -250,6 +250,25 @@ void npu_rowop(const NpuRowop& r);
 extern uint32_t g_npu_cpu_epoch;
 extern bool g_npu_node_npu_only;
 void npu_note_node_done();
+
+// Deferred WAIT (CPU / NPU overlap). A launch normally waits for the NPU at
+// once. npu_defer_next() makes the next launch return right after START,
+// leaving the op pending: the CPU goes on (rest of the node, the
+// interpreter, the next node's setup) while the NPU loads and computes. The
+// NPU's writes still go out only while the CPU waits (NPU.v: coh_req only
+// during WAIT), so the next npu_sync() lets it finish.
+//   npu_sync()        wait for a pending op (no-op if none). Every launch
+//                     calls it before writing NPU registers.
+//   npu_node_begin()  called by the interpreter before each node: syncs
+//                     unless the node's kernel does no CPU access to tensor
+//                     or scratch memory before its first launch (which
+//                     syncs) and syncs itself on its CPU paths:
+//                     FULLY_CONNECTED and the AAML_* kernels.
+// A kernel may defer only its last launch, and only if it touches no tensor
+// memory with the CPU after it. -DNPU_NO_DEFER turns deferring off.
+void npu_defer_next();
+void npu_sync();
+void npu_node_begin(int builtin_code, const char* custom_name);
 // For a CPU kernel whose only stores to live tensor memory are [p, p+len):
 // drops just the known-clean records overlapping it, so the node does not
 // bump the epoch. Call it on the exact path that made those stores.
