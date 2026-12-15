@@ -588,6 +588,12 @@ TfLiteStatus TailFromTables(const OpData& d, const int8_t* x, const int8_t* gamm
   const RuntimeShape t_shape(2, k2_dims), vec(1, vec_dims);
   STEP_MARK(g_ln_steps);  // 5: dedup
   // a = rg, one row per r: [k1, 1] x [C]
+  // Deferred (npu.h) on the chained path: until the last launch the CPU only
+  // prepares the next launch (cache maintenance of NPU-written, known-clean
+  // ranges) and touches no data, and each launch syncs first.
+#ifndef STEP_PROFILE
+  if (d.ew_ok[kMulRg] && d.chain_t && d.chain) npu_defer_next();
+#endif
   if (d.ew_ok[kMulRg]) Launch(d, kMulRg, ur, 1, true, gamma, 0, false, a, k1, C);
   else Step(d, kMulRg, ur_shape, ur, vec, gamma, rg_shape, a);
   STEP_MARK(g_ln_steps);  // 6: rg
@@ -601,6 +607,9 @@ TfLiteStatus TailFromTables(const OpData& d, const int8_t* x, const int8_t* gamm
     e.y = b; e.y_stride = (uint32_t)C; e.no_y = false;
     e.rows = k2; e.cols = C;
     e.row_sums = nullptr;
+#ifndef STEP_PROFILE
+    if (d.chain) npu_defer_next();
+#endif
     npu_ewise_counted(e);
     STEP_MARK(g_ln_steps);  // 7: ms and t
     STEP_MARK(g_ln_steps);  // 8
