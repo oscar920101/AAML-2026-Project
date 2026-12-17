@@ -64,8 +64,32 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
 | P2 | 2026-12-14 | exp/paul-100mhz (software only, P1 bitstream) | Compiler flags for our sources through `APP_DEFINES`: `-funroll-loops`, `-O2`, `-Os`, `-O1`, `-O2 -falign-functions=32 -falign-loops=32`. | 47,868,330 / 47,503,192 / 47,799,878 / 47,605,161 / 47,539,764 | 100 MHz | (same bitstream) | Dropped: +0.67% / −0.10% / +0.53% / +0.12% / −0.02%; all within the ±1% code-placement noise, none changes the ms (475–478). |
 | P3 | 2026-12-15 | exp/paul-async (software only, P1 bitstream) | Deferred NPU WAIT (CPU / NPU overlap): `npu_defer_next()` makes a launch return after START; `npu_sync()` waits before the next register write. Deferred: the last launch of FC, LayerNorm (chain), HEAD_BMM (last head), UNIFORM_ATTN (last chunk), ATTN_PRE. The interpreter calls `npu_node_begin()` before each node: FC and the AAML_* kernels do not sync there (no CPU access to memory before their first launch; their CPU paths sync), other nodes sync. | 46,802,156 (468 ms) | 100 MHz | +0.159 ns (P1 bitstream) | 5/5 PASS, −1.57% (P1 475 ms). Host sim 5/5, compare_models 100 IDENTICAL. Steps: FC + LN only 47,174,417 (471 ms); + HEAD_BMM / UNIFORM_ATTN / ATTN_PRE deferred 47,064,660 (470 ms); + LN / ATTN_PRE without node-begin sync 46,802,156. |
 | P3b | 2026-12-15 | exp/paul-async | P3 + LayerNorm's `rg` and `chain_t` launches also deferred (between them the CPU only prepares the next launch). | 46,748,439 (467 ms) | 100 MHz | +0.159 ns (P1 bitstream) | 5/5 PASS, −0.11% (P3); RERUN_OK (4 × 467 ms); host sim 5/5, compare_models 100 IDENTICAL. Kept. |
+| P4 | 2026-12-15..17 | exp/paul-coh (on exp/paul-async) | NPU line invalidations (coh) also while the CPU runs, not only during WAIT: `NPU.v` drops the `wait_pend` gate; `Backend_top.v` keeps `dcache_coh_req = coh_req_i & ~mem_busy` and adds `x_coh_dly` (that request one and two cycles ago: the only cycles `dcache_pro.v` can be in COH / COH_WR); `MEM.v` holds a dispatched access (`req_p` stays 1) while it is set. Software: the pending op's output range is recorded, ATTN_PRE syncs before reading the mask if it shares a line (`npu_sync_if_touches`); `npu_sync()` at the end of `InvokeSubgraph`. | 46,311,673 (463 ms) | 100 MHz | +0.048 ns, WHS +0.005 ns (fresh clone) | 5/5 PASS, −0.94% (P3b 467 ms); RERUN_OK (4 × 463 ms), STRESS_MATCH, hw_sim 167/167 STALL 0 and 1, compare_models 100 IDENTICAL. Slack is small (main +0.119). Variants (same function, fresh clone WNS): coh_busy decoded from `cs` −0.340 (5/5, 463 ms, measurement only); A own register from `ns` −1.214 (that register's path −0.293); B (A + MEM `req_held`) stopped; C two regs −0.512; C2 2-bit shift −0.060; C3 regs in MEM.v +0.047; C4 rename: synth failed (3 builds at once); **C5** rename +0.048, kept. |
 
 ## Notes
+
+- Round P4 (coherence while the CPU runs, exp/paul-coh).
+  - **Why.** With P3's overlap the NPU's writes waited for the CPU's WAIT
+    (coh only during WAIT). OP_PROFILE counters (`npu_op`, WAIT's return
+    values): sample 1 NPU op time 9,226,608 with deferral vs 9,016,708
+    without, i.e. +2.3% of NPU stall. After P4: 9,021,674 (the stall is gone),
+    TOTAL 9,119,825, so the NPU is busy ~99% of the sample; further gains must
+    come from the NPU ops themselves.
+  - **Correctness.** COH is entered only from IDLE without a CPU request
+    and with `~mem_busy`; the danger is an access dispatched in that cycle or
+    the next one reaching the cache during COH / COH_WR, where its one-cycle
+    request pulse would be ignored. MEM.v now holds `req_p` (fields are held
+    by EX_MEM_Reg since mem_busy is already 1) until `x_coh_dly` is 0; while
+    the access is in flight mem_busy blocks new invalidations, so the wait is
+    at most two cycles. `dcache_idx_fast_nx` uses `req_p & reg_mem_fast` so the
+    registered index select is right in the cycle the held access goes out.
+  - **New software rule.** While an op is pending the CPU must not load or
+    store any line the op writes (incl. the other bytes of its partial edge
+    lines): a load after the invalidation but before the NPU's write would
+    cache stale data. Only ATTN_PRE reads memory (the mask) before its first
+    launch; it calls `npu_sync_if_touches`. `docs/NPU_DESIGN.md` §4.
+  - **Timing.** The change is a few LUTs, but placement moves WNS by ±0.5 ns
+    between functionally equal sources (see the variant list in the table).
 
 - Round P3 / P3b (deferred NPU WAIT, exp/paul-async on exp/paul-100mhz).
   - **Idea.** NOTES (round 3x, "Async NPU (not possible as is)") rejected
