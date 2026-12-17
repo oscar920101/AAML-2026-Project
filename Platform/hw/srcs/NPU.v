@@ -96,7 +96,7 @@ module NPU (
     // Local reset tree (timing), as in CPU.v: asserted asynchronously,
     // released two clock edges after rst_n, replicated next to its loads.
     reg rst_n_q1;
-    (* max_fanout = 300 *) reg npu_rst_n;
+    (* max_fanout = 100 *) reg npu_rst_n;   // 100 (was 300): timing, 105 MHz
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin rst_n_q1 <= 1'b0; npu_rst_n <= 1'b0;     end
         else        begin rst_n_q1 <= 1'b1; npu_rst_n <= rst_n_q1; end

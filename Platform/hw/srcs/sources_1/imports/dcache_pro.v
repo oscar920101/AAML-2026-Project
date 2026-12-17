@@ -160,7 +160,10 @@ module dcache_pro(
 	// the boot ROM's fence.i then wrote its dirty lines over the new image.
 	parameter INIT = 13;
 
-    reg [3:0]cs, ns;
+    // one-hot (timing, 105 MHz: IDLE -> tag compare -> next state; each state
+    // bit is then a short function of the compare result)
+    (* fsm_encoding = "one_hot" *) reg [3:0]cs;
+    reg [3:0]ns;
 
 	// NPU invalidation: compare the requested tag with both ways at its index.
 	// The compare is registered and the clear lands one cycle later (timing,

@@ -165,7 +165,8 @@ wire redirect_flush = control_mispredict | fencei_flush;
 // an EX redirect cycle it may fire for the wrong-path return in ID: the
 // frontend then follows it for one cycle, until ex_redirect_q below overrides
 // it, and ID_clear drops that return.
-wire ras_predict_valid;
+wire ras_predict_valid;   // redirect pulse (once per return in ID, see RAS.v)
+wire ras_predicted;       // ID's return was predicted (for EX's check)
 wire [31:0] ras_predict_pc;
 
 // EX_done says three things at once: "my unit finished", "I am a bubble" and
@@ -189,7 +190,6 @@ wire admit_block;
 // registers and is short. If a wrong-path return in ID fires it on the same
 // cycle as ex_redirect_q, ex_redirect_q's PC wins below.
 reg        ex_redirect_q;
-reg [31:0] ex_redirect_pc_q;
 reg        ex_invalidate_q;
 always @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
@@ -200,8 +200,19 @@ always @(posedge clk or negedge rst_n) begin
         ex_invalidate_q <= fencei_flush;
     end
 end
-always @(posedge clk)
-    ex_redirect_pc_q <= control_mispredict ? control_next_pc : EX_pc_p4_out;
+// The redirect PC's candidates and the branch outcome are registered apart
+// (timing: the branch compare used to drive a 32-bit select in front of
+// ex_redirect_pc_q). The select happens on the next cycle, in the mux below.
+// Same value as before: a mispredict goes to control_next_pc (taken: target,
+// else pc + 4); fence.i (not a branch or jump, control_taken = 0) to pc + 4.
+reg [31:0] ex_redirect_tgt_q, ex_redirect_p4_q;
+reg        ex_redirect_tk_q;
+always @(posedge clk) begin
+    ex_redirect_tgt_q <= control_target;
+    ex_redirect_p4_q  <= EX_pc_p4_out;
+    ex_redirect_tk_q  <= control_taken;
+end
+wire [31:0] ex_redirect_pc_q = ex_redirect_tk_q ? ex_redirect_tgt_q : ex_redirect_p4_q;
 
 // max_fanout (timing, 100 MHz): this drives about 200 loads in the frontend
 // (PC, instruction queues, I-cache FSM). Synthesis replicates it.
@@ -302,10 +313,12 @@ Decode m_ID(
 RAS m_RAS(
     .clk        (clk), .rst_n      (rst_n),
     .en         (EX_en), .hold       (admit_block), .undo       (ex_redirect_q),
+    .id_load    (ID_en),
     .id_valid   (ID_pc_valid_out), .id_inst    (ID_inst_out),
     .id_rd      (decode_rd), .id_rs1     (decode_rs1),
     .id_pc_p4   (ID_pc_p4_out),
-    .predict_valid_o (ras_predict_valid), .predict_pc_o    (ras_predict_pc)
+    .predict_valid_o (ras_predict_valid), .predicted_o     (ras_predicted),
+    .predict_pc_o    (ras_predict_pc)
 );
 
 // Prediction metadata follows the same enables and clears as the instruction
@@ -382,7 +395,7 @@ Exec m_EX(
     .rs1_i            (decode_rs1), .rs2_i            (decode_rs2), .rs3_i            (decode_rs3),
     .reg_wr_en_i      (reg_wr_en), .reg_w_sel_i      (reg_w_sel), .mem_rd_en_i      (mem_rd_en),
     .mem_wr_en_i      (mem_wr_en), .mem_ctrl_i       (mem_ctrl), .is_j_i           (is_j),
-    .is_br_i          (is_br), .ras_predicted_i (ras_predict_valid), .ras_predicted_pc_i (ras_predict_pc),
+    .is_br_i          (is_br), .ras_predicted_i (ras_predicted), .ras_predicted_pc_i (ras_predict_pc),
     .jalr_target_valid_i (id_jalr_target_valid), .jalr_target_i (id_jalr_target),
     .cmp_op_i         (cmp_op), .ALU_sel1_i       (ALU_sel1),
     .ALU_sel2_i       (ALU_sel2), .ALU_ctrl_i       (ALU_ctrl), .is_MUL_DIV_i     (is_MUL_DIV),

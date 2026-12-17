@@ -36,6 +36,7 @@ module RAS #(
     input  wire        en,
     input  wire        hold,
     input  wire        undo,
+    input  wire        id_load,   // ID takes new content this cycle (ID_en)
 
     input  wire        id_valid,
     input  wire [31:0] id_inst,
@@ -44,6 +45,7 @@ module RAS #(
     input  wire [31:0] id_pc_p4,
 
     output wire        predict_valid_o,
+    output wire        predicted_o,
     output wire [31:0] predict_pc_o
 );
 
@@ -63,7 +65,23 @@ wire is_return = id_valid & is_jalr & rs1_is_link & ~rd_is_link;
 
 wire fire = en & ~hold;
 
-assign predict_valid_o = fire & is_return & (sp != {PTR_W{1'b0}});
+// The redirect is sent once, on the first cycle a return is in ID, whether or
+// not it is admitted then (timing, 105 MHz: fire, i.e. the stall cone, used to
+// gate the frontend redirect, its PC enable and queue flush). If ID is
+// stalled, the return stays there (ID_clear only acts with ID_en) while the
+// frontend refills from the target; when it is admitted, ID takes the
+// target's first instruction. sp cannot move while the return sits in ID
+// (only fire or undo move it; an undo also empties ID), so the predicted PC
+// is the same on the admission cycle: predicted_o tells EX that this return
+// was predicted, to that PC.
+reg done_q;   // the redirect for ID's instruction was sent
+always @(posedge clk or negedge rst_n) begin
+    if (~rst_n)       done_q <= 1'b0;
+    else if (id_load) done_q <= 1'b0;
+    else              done_q <= done_q | predict_valid_o;
+end
+assign predicted_o     = is_return & (sp != {PTR_W{1'b0}});
+assign predict_valid_o = predicted_o & ~done_q;
 assign predict_pc_o    = stack[sp - 1'b1];
 
 // The entry above the top, stack[sp], is written for every call in ID, not

@@ -76,7 +76,7 @@ module CPU(
     // clock edges after the block design releases it. max_fanout lets
     // synthesis replicate the last register next to its loads.
     reg rst_n_q1;
-    (* max_fanout = 300 *) reg cpu_rst_n;
+    (* max_fanout = 100 *) reg cpu_rst_n;   // 100 (was 300): timing, 105 MHz
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin rst_n_q1 <= 1'b0; cpu_rst_n <= 1'b0;     end
         else        begin rst_n_q1 <= 1'b1; cpu_rst_n <= rst_n_q1; end

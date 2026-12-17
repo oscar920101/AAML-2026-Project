@@ -513,15 +513,18 @@ module npu_ewise (
     wire [7:0] m_s1 = s1_par ? m_buf1 : m_buf0;   // m of the SQD row in stage 1
 
     // segment metadata queue: pushed at segment start
-    reg [31:0] mq_addr [0:7];
+    // The queue keeps the issuing stream's row address and element apart and
+    // adds them when the segment leaves (timing, 105 MHz: sel_sq arrives
+    // late, through the writer's space, the B queue head and can_issue; in
+    // front of a 32-bit adder it did not fit, even with the select after two
+    // adders, which synthesis folded back into the adder's first LUTs)
+    reg [31:0] mq_base [0:7];
+    reg [11:0] mq_e    [0:7];
     reg [ 2:0] mq_wp, mq_rp;
-    // the issuing stream's row address + element. Two adders straight from
-    // the registers, then the select (timing, 105 MHz: sel_sq arrives late,
-    // through the B queue head and can_issue; it used to go through a mux in
-    // front of the 32-bit adder)
-    wire [31:0] mq_a_cs = cs_rowaddr + {20'd0, cs_e};
-    wire [31:0] mq_a_sq = sq_rowaddr + {20'd0, sq_e};
-    always @(posedge clk) if (data_seg_issue) mq_addr[mq_wp] <= sel_sq ? mq_a_sq : mq_a_cs;
+    always @(posedge clk) if (data_seg_issue) begin
+        mq_base[mq_wp] <= sel_sq ? sq_rowaddr : cs_rowaddr;
+        mq_e[mq_wp]    <= sel_sq ? sq_e : cs_e;
+    end
 
     // control of stages 2..7 (stage 2: bytes, 3: LUT values, 4..7: arithmetic;
     // index 0 of the p* registers = stage 4)
@@ -747,7 +750,7 @@ module npu_ewise (
             if (q_v && (q_ph == lnc)) col <= col_next;
             if (data_emit) begin
                 seg_valid  <= 1'b1;
-                seg_addr   <= mq_addr[mq_rp];
+                seg_addr   <= mq_base[mq_rp] + {20'd0, mq_e[mq_rp]};
                 seg_nbytes <= {1'b0, q_pos, 2'b00} + {1'b0, q_cnt};
                 seg_data   <= col_next;
                 mq_rp <= mq_rp + 3'd1;

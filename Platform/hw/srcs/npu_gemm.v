@@ -151,6 +151,11 @@ module npu_gemm (
     reg [31:0] rq_ptr;
     reg [ 9:0] g_cdone;    // groups whose tiles have all been issued
     reg        rq_xkeep;   // X_KEEP: no X requests
+    // P_OUTER with normal W (Q.K^T): X pass 0 first, then W, then the rest
+    // of X, so pass 0's tiles start as W's groups arrive (each group is a few
+    // rows of W) instead of after all of W
+    reg        rq_xph;     // 0: X pass 0 (then W), 1: the rest of X
+    reg [31:0] rq_xsave;   // X pointer to resume at after W
 
     wire       rq_fire = rq_valid && rq_ready;
     wire [4:0] rq_ncols = (rq_g == NG - 10'd1) ? last_nc : GW;
@@ -162,6 +167,7 @@ module npu_gemm (
         if (!rst_n) begin
             rqs <= RQ_IDLE; rq_valid <= 1'b0; rq_addr <= 0; rq_len <= 0; rq_tag <= 0;
             rq_cnt <= 0; rq_g <= 0; rq_c <= 0; rq_ptr <= 0; rq_xkeep <= 1'b0;
+            rq_xph <= 1'b0; rq_xsave <= 0;
         end else begin
             if (rq_fire) rq_valid <= 1'b0;
             case (rqs)
@@ -169,10 +175,15 @@ module npu_gemm (
                     rq_cnt <= 0; rq_g <= 0; rq_c <= 0;
                     rq_ptr <= cfg_x_addr;
                     rq_xkeep <= cfg_flags[2];
-                    if (po_in) begin
-                        // P_OUTER: W first (no bias), X after it
+                    rq_xph <= 1'b1;
+                    if (po_in && !cfg_flags[1]) begin
+                        // P_OUTER, normal W: X pass 0, W, rest of X
+                        rq_xph <= 1'b0;
+                        rqs <= RQ_X;
+                    end else if (po_in) begin
+                        // P_OUTER, transposed W: W first (no bias), X after it
                         rq_ptr <= cfg_w_addr;
-                        rqs <= cfg_flags[1] ? RQ_WT : RQ_W;
+                        rqs <= RQ_WT;
                     end else if (cfg_flags[0]) begin
                         rqs <= RQ_BIAS;
                         rq_valid <= 1'b1;
@@ -185,7 +196,13 @@ module npu_gemm (
                 end
                 RQ_BIAS: if (rq_fire) rqs <= RQ_X;
                 RQ_X: if (!rq_valid || rq_fire) begin
-                    if (rq_cnt == {5'd0, M} || rq_xkeep) begin
+                    if (!rq_xph && (rq_cnt == 12'd25 || rq_cnt == {5'd0, M})) begin
+                        // P_OUTER, normal W: pass 0 requested, now W
+                        rq_xph   <= 1'b1;
+                        rq_xsave <= rq_ptr;
+                        rq_ptr   <= cfg_w_addr;
+                        rqs      <= RQ_W;
+                    end else if (rq_cnt == {5'd0, M} || rq_xkeep) begin
                         rq_cnt <= 0;
                         rq_ptr <= cfg_w_addr;
                         rqs <= po ? RQ_DONE : wtrans ? RQ_WT : RQ_W;
@@ -214,8 +231,8 @@ module npu_gemm (
                 end
                 RQ_W: if (!rq_valid || rq_fire) begin
                     if (rq_g == NG) begin
-                        rq_cnt <= 0;
-                        rq_ptr <= cfg_x_addr;
+                        // P_OUTER: back to X after pass 0 (rq_cnt rows done)
+                        rq_ptr <= rq_xsave;
                         rqs <= po ? RQ_X : RQ_DONE;
                     end else if (rq_w_ok) begin
                         rq_valid <= 1'b1;
@@ -287,6 +304,23 @@ module npu_gemm (
     reg [11:0] dx_wa;
     reg [31:0] dx_wd, dx_wd1;
 
+    // read bus registered once at the GEMM's input (timing, 105 MHz: the
+    // reader's output fans out to the 25 X banks and 16 W banks across the
+    // array). The loader works one cycle later; everything that waits for
+    // loaded data watches the loader's counters, and done waits for tiles
+    // that need every loaded word, so nothing else changes.
+    reg        rdq_v;
+    reg [ 2:0] rdq_tag;
+    reg [31:0] rdq_d;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) rdq_v <= 1'b0;
+        else        rdq_v <= rd_valid;
+    end
+    always @(posedge clk) begin
+        rdq_tag <= rd_tag;
+        rdq_d   <= rd_data;
+    end
+
     integer li;
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -308,12 +342,12 @@ module npu_gemm (
                 lx_rows <= cfg_flags[2] ? m_in : 7'd0;  // X_KEEP: X already loaded
                 lw_i <= 0; lw_c <= 0; lw_g <= 0; lw_gb <= 0;
                 lt_i <= 0; lt_k <= 0; lt_gb <= 0; lt_done <= 1'b0;
-            end else if (rd_valid) begin
-                case (rd_tag)
+            end else if (rdq_v) begin
+                case (rdq_tag)
                     TAG_B: begin
                         bb_wa <= lb_n2[10:0];
-                        bb_wd <= rd_data;
-                        bb_wd1 <= rd_data;
+                        bb_wd <= rdq_d;
+                        bb_wd1 <= rdq_d;
                         bb_we0 <= !lb_odd;
                         bb_we1 <= lb_odd;
                         lb_odd <= !lb_odd;
@@ -322,7 +356,7 @@ module npu_gemm (
                     TAG_X: begin
                         xb_we[lx_r] <= 4'hF;
                         xb_wa <= lx_base + {2'd0, lx_i};
-                        xb_wd <= rd_data;
+                        xb_wd <= rdq_d;
                         if (lx_i == KW - 10'd1) begin
                             lx_i <= 0;
                             lx_rows <= lx_rows + 7'd1;
@@ -339,7 +373,7 @@ module npu_gemm (
                     TAG_W: begin
                         wb_we[lw_bank] <= 4'hF;
                         wb_wa <= (po ? lw_gb : {lw_g[0], 9'd0}) + lw_i;
-                        wb_wd[lw_bank] <= rd_data;
+                        wb_wd[lw_bank] <= rdq_d;
                         if (lw_i == KW - 10'd1) begin
                             lw_i <= 0;
                             if (lw_c == lw_ncols - 5'd1) begin
@@ -358,7 +392,7 @@ module npu_gemm (
                         // (plain mode: column c of the group in bank 2c)
                         for (li = 0; li < 4; li = li + 1) begin
                             wb_we[{lt_i[0], li[1:0], 1'b0}] <= 4'b0001 << lt_k[1:0];
-                            wb_wd[{lt_i[0], li[1:0], 1'b0}] <= {4{rd_data[8*li +: 8]}};
+                            wb_wd[{lt_i[0], li[1:0], 1'b0}] <= {4{rdq_d[8*li +: 8]}};
                         end
                         wb_wa <= lt_gb + {8'd0, lt_k[11:2]};
                         if (lt_i == NWT - 11'd1) begin
@@ -413,8 +447,11 @@ module npu_gemm (
     reg        pop_row;    // drain FIFO pop (from the requant stage)
     reg [ 6:0] sq_xt;      // P_OUTER: X rows pass sq_p needs, 25 * (sq_p + 1)
 
-    // P_OUTER: all of W, and X up to pass sq_p (lx_rows never exceeds M)
-    wire w_ready_g = wtrans ? lt_done : po ? (lw_g == NG) : (lw_g > sq_g);
+    // P_OUTER: W group sq_g (all of W when transposed), and X up to pass sq_p
+    // (lx_rows never exceeds M)
+    // (P_OUTER with normal W: group sq_g is in, as in normal mode; W stays
+    // whole in the banks at g*KW)
+    wire w_ready_g = wtrans ? lt_done : (lw_g > sq_g);
     wire x_ready_p = po ? (x_ready || lx_rows >= sq_xt) : x_ready;
     wire tile_ok   = busy && !sq_run && !sq_fin && x_ready_p && w_ready_g && (credits >= R);
 
@@ -971,10 +1008,15 @@ module npu_gemm (
     // one segment per cycle at most: flush the open word, or the merged one
     wire        o_fl  = ph0_flush || fin_flush;
     wire        o_v   = o_fl ? wr_ok : (pc_v && pc_ph && k_reach && wr_ok);
-    wire [ 2:0] o_lo  = o_fl ? pa_lo : k_lo;
-    wire [28:0] o_aw  = o_fl ? pa_aw : k_aw;
-    wire [ 3:0] o_nb  = o_fl ? {1'b0, pa_hi} - {1'b0, pa_lo} + 4'd1 : 4'd8 - {1'b0, k_lo};
-    wire [63:0] o_d   = (o_fl ? pa_d : k_md) >> {o_lo, 3'b000};
+    // The segment's fields are selected by the merge step (registers) rather
+    // than by o_fl (timing, 105 MHz: o_fl comes from the 29-bit address
+    // compare k_cont). Same values whenever o_v: in the merge step o_fl is 0;
+    // outside it o_v needs o_fl.
+    wire        o_mg  = pc_v && pc_ph;
+    wire [ 2:0] o_lo  = o_mg ? k_lo : pa_lo;
+    wire [28:0] o_aw  = o_mg ? k_aw : pa_aw;
+    wire [ 3:0] o_nb  = o_mg ? 4'd8 - {1'b0, k_lo} : {1'b0, pa_hi} - {1'b0, pa_lo} + 4'd1;
+    wire [63:0] o_d   = (o_mg ? k_md : pa_d) >> {o_lo, 3'b000};
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
