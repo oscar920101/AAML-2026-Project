@@ -118,6 +118,28 @@ module NPU (
     reg        gemm_start, ewise_start, rowop_start;
     wire       gemm_done, ewise_done, rowop_done;
 
+    // Timing (105 MHz): the command from the CPU is registered once here
+    // before it writes regs / starts an engine (the CPU-to-NPU route left no
+    // room for the decode). Register writes and launches still answer
+    // NPU_done on the same cycle as before (decoded from funct3 alone); their
+    // effect lands one cycle later, in command order, so a later command
+    // (launch, status, wait) always sees it.
+    reg        c_v;
+    reg [ 2:0] c_f3;
+    reg [ 6:0] c_f7;
+    reg [31:0] c_rs1, c_rs2;
+    always @(posedge clk or negedge npu_rst_n) begin
+        if (!npu_rst_n) c_v <= 1'b0;
+        else            c_v <= NPU_start;
+    end
+    always @(posedge clk) begin
+        c_f3  <= funct3_i[2:0];
+        c_f7  <= funct7_i[6:0];
+        c_rs1 <= rs1_i;
+        c_rs2 <= rs2_i;
+    end
+    wire fast_done = NPU_start && (funct3_i[2:1] == 2'b00);   // funct3 0 / 1
+
     always @(posedge clk or negedge npu_rst_n) begin
         if (!npu_rst_n) begin
             for (i = 0; i < 32; i = i + 1) regs[i] <= 32'd0;
@@ -132,25 +154,25 @@ module NPU (
             if (op_busy) op_cycles <= op_cycles + 32'd1;
             if (gemm_done || ewise_done || rowop_done) op_busy <= 1'b0;
 
-            if (NPU_start) begin
-                case (funct3_i[2:0])
+            if (fast_done) begin
+                NPU_out  <= 32'd0;
+                NPU_done <= 1'b1;
+            end
+            if (c_v) begin
+                case (c_f3)
                     3'd0: begin
-                        regs[funct7_i[4:0]] <= rs1_i;
-                        if (funct7_i[4:0] != 5'd31) regs[funct7_i[4:0] + 5'd1] <= rs2_i;
-                        NPU_out  <= 32'd0;
-                        NPU_done <= 1'b1;
+                        regs[c_f7[4:0]] <= c_rs1;
+                        if (c_f7[4:0] != 5'd31) regs[c_f7[4:0] + 5'd1] <= c_rs2;
                     end
                     3'd1: begin
-                        if (!op_busy && (funct7_i[6:0] == OP_GEMM || funct7_i[6:0] == OP_EWISE ||
-                                         funct7_i[6:0] == OP_ROWOP)) begin
-                            gemm_start  <= (funct7_i[6:0] == OP_GEMM);
-                            ewise_start <= (funct7_i[6:0] == OP_EWISE);
-                            rowop_start <= (funct7_i[6:0] == OP_ROWOP);
+                        if (!op_busy && (c_f7 == OP_GEMM || c_f7 == OP_EWISE ||
+                                         c_f7 == OP_ROWOP)) begin
+                            gemm_start  <= (c_f7 == OP_GEMM);
+                            ewise_start <= (c_f7 == OP_EWISE);
+                            rowop_start <= (c_f7 == OP_ROWOP);
                             op_busy     <= 1'b1;
                             op_cycles   <= 32'd0;
                         end
-                        NPU_out  <= 32'd0;
-                        NPU_done <= 1'b1;
                     end
                     3'd2: begin
                         wait_pend <= 1'b1;

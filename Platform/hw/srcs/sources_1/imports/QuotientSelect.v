@@ -98,3 +98,68 @@ module QuotientSelect (
     end
 
 endmodule
+
+// Timing (105 MHz): QuotientSelect split in two pipeline halves. QSel does the
+// 8-bit estimate and the threshold compare; its q digit and the top 6 bits of
+// the estimate are registered (with the rest of the stage) before QApply,
+// which does the sub mux, the 3:2 compressor and the quotient shift.
+// QSel + QApply compute exactly what QuotientSelect computes.
+module QSel (
+    input  [65:0] r_1_i,
+    input  [65:0] r_2_i,
+    input  [33:0] d,
+    output [2:0]  q_o,
+    output [5:0]  pre6_o
+);
+    wire signed [7:0] pre_add_r = r_1_i[65:58] + r_2_i[65:58];
+    reg signed [7:0] m_n1, m_0, m_1, m_2;
+    always @(*) begin
+        case (d[30:28])
+            3'd0: begin m_n1 = -8'sd13; m_0 = -8'sd4; m_1 = 8'sd4; m_2 = 8'sd12; end
+            3'd1: begin m_n1 = -8'sd15; m_0 = -8'sd5; m_1 = 8'sd5; m_2 = 8'sd14; end
+            3'd2: begin m_n1 = -8'sd16; m_0 = -8'sd5; m_1 = 8'sd5; m_2 = 8'sd15; end
+            3'd3: begin m_n1 = -8'sd17; m_0 = -8'sd6; m_1 = 8'sd5; m_2 = 8'sd17; end
+            3'd4: begin m_n1 = -8'sd19; m_0 = -8'sd7; m_1 = 8'sd6; m_2 = 8'sd19; end
+            3'd5: begin m_n1 = -8'sd20; m_0 = -8'sd7; m_1 = 8'sd6; m_2 = 8'sd20; end
+            3'd6: begin m_n1 = -8'sd22; m_0 = -8'sd7; m_1 = 8'sd7; m_2 = 8'sd21; end
+            default: begin m_n1 = -8'sd24; m_0 = -8'sd8; m_1 = 8'sd8; m_2 = 8'sd23; end
+        endcase
+    end
+    assign q_o = (pre_add_r >= m_2)  ? 3'b010 :
+                 (pre_add_r >= m_1)  ? 3'b001 :
+                 (pre_add_r >= m_0)  ? 3'b000 :
+                 (pre_add_r >= m_n1) ? 3'b111 : 3'b110;
+    assign pre6_o = pre_add_r[5:0];
+endmodule
+
+module QApply (
+    input  [65:0] r_1_i,
+    input  [65:0] r_2_i,
+    input  [33:0] d,
+    input  [33:0] neg_d,
+    input  [31:0] pos_q,
+    input  [31:0] neg_q,
+    input  [2:0]  q,
+    input  [5:0]  pre6,
+    output [65:0] r_1_o,
+    output [65:0] r_2_o,
+    output reg [31:0] pos_q_o,
+    output reg [31:0] neg_q_o
+);
+    wire [65:0] r_1 = {pre6, r_1_i[57:0], 2'b0};
+    wire [65:0] r_2 = {6'b0, r_2_i[57:0], 2'b0};
+    reg [65:0] sub;
+    Compressor32 #(.WIDTH(66)) m_Compressor32(
+        .in1(r_1), .in2(r_2), .in3(sub), .out1(r_1_o), .out2(r_2_o)
+    );
+    always @(*) begin
+        case(q)
+            3'b000: begin sub = 0;                      pos_q_o = {pos_q[29:0], 2'b00}; neg_q_o = {neg_q[29:0], 2'b00}; end
+            3'b001: begin sub = {neg_d, 32'b0};         pos_q_o = {pos_q[29:0], 2'b01}; neg_q_o = {neg_q[29:0], 2'b00}; end
+            3'b010: begin sub = {(neg_d << 1), 32'b0};  pos_q_o = {pos_q[29:0], 2'b10}; neg_q_o = {neg_q[29:0], 2'b00}; end
+            3'b111: begin sub = {d, 32'b0};             pos_q_o = {pos_q[29:0], 2'b00}; neg_q_o = {neg_q[29:0], 2'b01}; end
+            3'b110: begin sub = {(d << 1), 32'b0};      pos_q_o = {pos_q[29:0], 2'b00}; neg_q_o = {neg_q[29:0], 2'b10}; end
+            default: begin sub = 0;                     pos_q_o = {pos_q[29:0], 2'b00}; neg_q_o = {neg_q[29:0], 2'b10}; end
+        endcase
+    end
+endmodule

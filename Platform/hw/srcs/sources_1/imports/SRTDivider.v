@@ -79,6 +79,17 @@ module SRTDivider (
     wire r_unsign_o [20:0];
     wire r_rem_o [20:0];
 
+    // Stage-select register outputs (see m_QuotientSelects), indexed by g_i
+    wire        ms_start_a [18:3];
+    wire [31:0] ms_r_a     [18:3];
+    wire [33:0] ms_d_a     [18:3];
+    wire [33:0] ms_nd_a    [18:3];
+    wire [4:0]  ms_shift_a [18:3];
+    wire        ms_rs_a    [18:3];
+    wire        ms_ds_a    [18:3];
+    wire        ms_un_a    [18:3];
+    wire        ms_rem_a   [18:3];
+
     assign q = r_pos_q_o[19] - r_neg_q_o[19]; // for restoration (18)
     assign r = r_r_1_o[19] + r_r_2_o[19]; // for restoration (18)
 
@@ -227,18 +238,41 @@ module SRTDivider (
     endgenerate
 
     generate
+        // Timing (105 MHz): each radix-4 step takes two cycles. QSel picks the
+        // digit, the m_DIV_Sel_Regs stage registers it with the stage state,
+        // QApply forms the next partial remainder. 16 more cycles per divide;
+        // Exec waits for DIV_done, so only the latency changes.
         for (g_i = 3; g_i < 19; g_i = g_i + 1) begin: m_QuotientSelects
-            QuotientSelect m_QuotientSelect(
-                .r_1_i(r_r_1_o[g_i]), // cur reg
-                .r_2_i(r_r_2_o[g_i]),
-                .d(r_d_o[g_i]),
-                .neg_d(r_neg_d_o[g_i]),
-                .pos_q(r_pos_q_o[g_i]),
-                .neg_q(r_neg_q_o[g_i]),
-                .r_1_o(r_1[g_i - 3]), // cur QS
-                .r_2_o(r_2[g_i - 3]),
-                .pos_q_o(pos_q[g_i - 3]),
-                .neg_q_o(neg_q[g_i - 3])
+            wire [2:0] q_w;
+            wire [5:0] pre6_w;
+            reg  [2:0] q_r;
+            reg  [5:0] pre6_r;
+            wire [31:0] ms_pq, ms_nq;
+            wire [65:0] ms_r1, ms_r2;
+            QSel m_QSel(
+                .r_1_i(r_r_1_o[g_i]), .r_2_i(r_r_2_o[g_i]), .d(r_d_o[g_i]),
+                .q_o(q_w), .pre6_o(pre6_w)
+            );
+            always @(posedge clk) begin
+                q_r    <= q_w;
+                pre6_r <= pre6_w;
+            end
+            DIV_Reg m_DIV_Sel_Reg(
+                .clk(clk), .rst_n(rst_n),
+                .start_i(r_start_o[g_i]), .r_i(r_r_o[g_i]), .d_i(r_d_o[g_i]), .neg_d_i(r_neg_d_o[g_i]),
+                .r_1_i(r_r_1_o[g_i]), .r_2_i(r_r_2_o[g_i]), .pos_q_i(r_pos_q_o[g_i]), .neg_q_i(r_neg_q_o[g_i]),
+                .shift_i(r_shift_o[g_i]), .r_sign_i(r_r_sign_o[g_i]), .d_sign_i(r_d_sign_o[g_i]),
+                .unsign_i(r_unsign_o[g_i]), .rem_i(r_rem_o[g_i]),
+                .start_o(ms_start_a[g_i]), .r_o(ms_r_a[g_i]), .d_o(ms_d_a[g_i]), .neg_d_o(ms_nd_a[g_i]),
+                .r_1_o(ms_r1), .r_2_o(ms_r2), .pos_q_o(ms_pq), .neg_q_o(ms_nq),
+                .shift_o(ms_shift_a[g_i]), .r_sign_o(ms_rs_a[g_i]), .d_sign_o(ms_ds_a[g_i]),
+                .unsign_o(ms_un_a[g_i]), .rem_o(ms_rem_a[g_i])
+            );
+            QApply m_QApply(
+                .r_1_i(ms_r1), .r_2_i(ms_r2), .d(ms_d_a[g_i]), .neg_d(ms_nd_a[g_i]),
+                .pos_q(ms_pq), .neg_q(ms_nq), .q(q_r), .pre6(pre6_r),
+                .r_1_o(r_1[g_i - 3]), .r_2_o(r_2[g_i - 3]),
+                .pos_q_o(pos_q[g_i - 3]), .neg_q_o(neg_q[g_i - 3])
             );
         end
 
@@ -246,19 +280,19 @@ module SRTDivider (
             DIV_Reg m_DIV_Reg(
                 .clk(clk),
                 .rst_n(rst_n),
-                .start_i(r_start_o[g_i]),
-                .r_i(r_r_o[g_i]),
-                .d_i(r_d_o[g_i]),
-                .neg_d_i(r_neg_d_o[g_i]),
+                .start_i(ms_start_a[g_i]),
+                .r_i(ms_r_a[g_i]),
+                .d_i(ms_d_a[g_i]),
+                .neg_d_i(ms_nd_a[g_i]),
                 .r_1_i(r_1[g_i - 3]), // last QS
                 .r_2_i(r_2[g_i - 3]), // last QS
                 .pos_q_i(pos_q[g_i - 3]), // last QS
                 .neg_q_i(neg_q[g_i - 3]), // last QS
-                .shift_i(r_shift_o[g_i]),
-                .r_sign_i(r_r_sign_o[g_i]),
-                .d_sign_i(r_d_sign_o[g_i]),
-                .unsign_i(r_unsign_o[g_i]),
-                .rem_i(r_rem_o[g_i]),
+                .shift_i(ms_shift_a[g_i]),
+                .r_sign_i(ms_rs_a[g_i]),
+                .d_sign_i(ms_ds_a[g_i]),
+                .unsign_i(ms_un_a[g_i]),
+                .rem_i(ms_rem_a[g_i]),
 
                 .start_o(r_start_o[g_i + 1]),
                 .r_o(r_r_o[g_i + 1]),

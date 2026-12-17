@@ -20,17 +20,27 @@ module lsu_queue
     output valid_o                  // Pop success
 );
 
-localparam ADDRSIZE = 32;
+// Timing (105 MHz): pointers and count only need log2 bits (they were 32-bit,
+// and full/empty compared all 32 bits on the EX forwarding path). empty /
+// full are kept as registered flags, updated from the next count; values
+// and behavior are the same as before.
+localparam ADDRSIZE = 8;
 
 reg [DATASIZE-1:0] ram_q[LENGTH-1:0];
 reg [ADDRSIZE-1:0] wr_ptr;
 reg [ADDRSIZE-1:0] rd_ptr;
 reg [ADDRSIZE-1:0] count;
+reg empty_q, full_q;
 
-wire empty = (count == 0);
-wire full  = (count == DEPTH);
+wire empty = empty_q;
+wire full  = full_q;
 wire accept = ~full;
 wire valid  = ~empty;
+
+wire do_push = accept && push_i;
+wire do_pop  = valid && pop_i;
+wire [ADDRSIZE-1:0] count_nx = (do_push && !do_pop) ? count + 1'b1 :
+                               (!do_push && do_pop) ? count - 1'b1 : count;
 
 integer i;
 
@@ -43,6 +53,8 @@ always @(posedge clk_i or negedge rst_i) begin
         wr_ptr <= 0;
         rd_ptr <= 0;
         count  <= 0;
+        empty_q <= 1'b1;
+        full_q  <= (DEPTH == 0);
         for (i = 0; i < LENGTH; i = i + 1) begin
             ram_q[i] <= 0;
         end
@@ -59,11 +71,9 @@ always @(posedge clk_i or negedge rst_i) begin
         end
 
         // Count Element
-        case ({accept && push_i, valid && pop_i})
-            2'b10: count <= count + 1;
-            2'b01: count <= count - 1;
-            default: count <= count;
-        endcase
+        count   <= count_nx;
+        empty_q <= (count_nx == 0);
+        full_q  <= (count_nx == DEPTH);
 
     end
 end
