@@ -772,12 +772,12 @@ wire [31:0] wb_result     = mem_writeback_value;
 // was 1 two cycles before. It may also be 1 when no invalidation was taken;
 // then an access just waits a cycle or two longer.
 wire dcache_coh_req = coh_req_i & ~mem_busy;
-reg  coh_req_q1, coh_req_q2;
+reg  [1:0] x_coh_dly;   // dcache_coh_req one and two cycles ago
 always @(posedge clk or negedge rst_n) begin
-    if (!rst_n) begin coh_req_q1 <= 1'b0; coh_req_q2 <= 1'b0; end
-    else begin coh_req_q1 <= dcache_coh_req; coh_req_q2 <= coh_req_q1; end
+    if (!rst_n) x_coh_dly <= 2'b00;
+    else        x_coh_dly <= {x_coh_dly[0], dcache_coh_req};
 end
-assign dcache_coh_busy = coh_req_q1 | coh_req_q2;
+assign dcache_coh_busy = |x_coh_dly;
 
 dcache_pro m_dcache (
     .coh_req_i         (dcache_coh_req), .coh_line_i        (coh_line_i), .coh_ack_o         (coh_ack_o),
