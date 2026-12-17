@@ -87,15 +87,36 @@ module SRTDivider (
     wire d_zero;
     wire d_one;
 
-    assign q_out = r_pos_q_o[20] - r_neg_q_o[20];
-    assign r_out = (r_r_1_o[20][65:32] + r_r_2_o[20][65:32]) >>> r_shift_o[20];
-    assign d_zero = ~(|r_d_o[20]);
-    assign d_one = (r_shift_o[20] == 5'd31); // |divisor| == 1: initial r ~ d breaks SRT bound r <= 2/3 d, bypass
+    // Stage 21 (timing, 105 MHz: q_out / r_out and the sign fix-up did not
+    // fit in one cycle): q_out, the shifted remainder and the flags are
+    // registered first; DIV_done comes one cycle later (Exec waits for it).
+    reg [31:0] s_q, s_r_in;
+    reg [33:0] s_r;
+    reg        s_dzero, s_done_pre, s_none, s_rsgn, s_dsgn, s_uns, s_rem;
+    always @(posedge clk) begin
+        s_q     <= r_pos_q_o[20] - r_neg_q_o[20];
+        s_r     <= (r_r_1_o[20][65:32] + r_r_2_o[20][65:32]) >>> r_shift_o[20];
+        s_r_in  <= r_r_o[20];
+        s_dzero <= ~(|r_d_o[20]);
+        s_none  <= (r_shift_o[20] == 5'd31); // |divisor| == 1: initial r ~ d breaks SRT bound r <= 2/3 d, bypass
+        s_rsgn  <= r_r_sign_o[20];
+        s_dsgn  <= r_d_sign_o[20];
+        s_uns   <= r_unsign_o[20];
+        s_rem   <= r_rem_o[20];
+    end
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) s_done_pre <= 1'b0;
+        else        s_done_pre <= r_start_o[20];
+    end
+    assign q_out = s_q;
+    assign r_out = s_r;
+    assign d_zero = s_dzero;
+    assign d_one = s_none;
 
     assign quotient = d_zero ? -1 :
-                      d_one  ? (r_d_sign_o[20] & (~r_unsign_o[20]) ? -r_r_o[20] : r_r_o[20]) :
-                      (r_r_sign_o[20] ^ r_d_sign_o[20]) & (~r_unsign_o[20]) ? -q_out : q_out; // divide by 0: q = -1
-    assign remain = d_zero ? r_r_o[20] : d_one ? 32'b0 : r_r_sign_o[20] & (~r_unsign_o[20]) ? -r_out[31:0] : r_out[31:0]; // divide by 0: r = r_input
+                      d_one  ? (s_dsgn & (~s_uns) ? -s_r_in : s_r_in) :
+                      (s_rsgn ^ s_dsgn) & (~s_uns) ? -q_out : q_out; // divide by 0: q = -1
+    assign remain = d_zero ? s_r_in : d_one ? 32'b0 : s_rsgn & (~s_uns) ? -r_out[31:0] : r_out[31:0]; // divide by 0: r = r_input
 
     // Output stage (timing): the sign fix-up, remainder shift and
     // quotient/remainder select are registered, so DIV_out comes straight from
@@ -108,8 +129,8 @@ module SRTDivider (
             div_out_r  <= 32'b0;
             div_done_r <= 1'b0;
         end else begin
-            div_out_r  <= r_rem_o[20] ? remain : quotient;
-            div_done_r <= r_start_o[20];
+            div_out_r  <= s_rem ? remain : quotient;
+            div_done_r <= s_done_pre;
         end
     end
     assign DIV_out  = div_out_r;

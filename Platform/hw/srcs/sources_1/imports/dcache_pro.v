@@ -554,9 +554,13 @@ module dcache_pro(
 			   mem_addr = {hold_match1 ? hold_tag1 : hold_tag0, hold_idx_i,5'd0};
 			end
 			else begin
-			   wm_data = lru ? mem_data_o1 : mem_data_o0;
-			   //mem_addr = {lru? tag_1 : tag_0, hold_idx_i,5'd0};
-			   mem_addr = {lru? hold_tag1 : hold_tag0, hold_idx_i,5'd0};
+			   // lru_q (timing, 105 MHz: LRU RAM read -> victim -> 256-bit
+			   // mux -> bridge WDATA). Equal to lru in every WM cycle: IDLE
+			   // chose WM from the LRU of hold_idx_i's set (the request's
+			   // index), and no LRU write happens between that IDLE cycle and
+			   // RECOMP (a miss does no IDLE LRU update).
+			   wm_data = lru_q ? mem_data_o1 : mem_data_o0;
+			   mem_addr = {lru_q ? hold_tag1 : hold_tag0, hold_idx_i,5'd0};
 			end
 	   end
 	   else if(cs == CL_WM)begin

@@ -291,7 +291,7 @@ module npu_rowop (
     // rows are in different buffer slots (f_row[1:0] != cs_row[1:0]).
     // ------------------------------------------------------------------
     localparam F_IDLE = 3'd0, F_WAIT = 3'd1, F_SUM = 3'd2, F_DRAIN = 3'd3, F_HAND = 3'd4;
-    localparam B_IDLE = 3'd0, B_RSW = 3'd4, B_RECIP = 3'd5, B_OUT = 3'd6;
+    localparam B_IDLE = 3'd0, B_RSW = 3'd4, B_OUT = 3'd6;
     reg [ 2:0] fst;           // front state
     reg [11:0] f_row;         // front row
     reg [ 2:0] bst;           // back state
@@ -311,30 +311,42 @@ module npu_rowop (
     // OUT pipeline valid flags (o1..o9)
     reg [ 9:1] ov;
     wire out_pipe_busy  = |ov;
-    // RECIP takes lane 0's operand registers (o3), so it starts only when no
-    // OUT entry is in o1..o3; entries further on do not use them, and sh /
-    // scale change only at the end of RECIP
-    wire out_front_busy = ov[1] | ov[2] | ov[3];
+    // RECIP (mid FSM) and OUT (back FSM) share lane 0's multiplier one
+    // cycle at a time: RECIP raises r_req for one cycle, OUT issues no pair
+    // in that cycle, and two cycles later (when that missing pair would have
+    // reached o3) RECIP's operands go into o3 instead. Its product is in q0
+    // seven cycles after r_req.
 
+    // mid FSM (RECIP of the row after the back's)
+    localparam M_IDLE = 2'd0, M_RECIP = 2'd1, M_FULL = 2'd2;
+    reg [ 1:0] mst;
+    reg [31:0] m_acc;         // row sum of the mid row
+    reg signed [7:0] mx_m;    // row max of the mid row
+    reg [31:0] m_scale;       // RECIP result of the mid row
+    reg [ 5:0] m_sh;
     // recip state
     reg [ 1:0] r_step;        // 0: x0, 1: t, 2: v
     reg [ 1:0] r_it;
     reg [ 2:0] r_wait;
-    reg        r_issue;       // multiplier operands valid this cycle
+    reg [ 1:0] r_ph;          // 0: wait for q0, 1: use it, 2: final scale
+    reg [31:0] r_q, r_qs;     // q0 and sat_shl(q0, 2), registered
+    reg        r_req;         // RECIP takes lane 0 two cycles from now
+    reg        rp1, rp2;      // r_req delayed: rp2 = operands go into o3
     reg        r_started;
     reg [31:0] r_hs, r_x, r_u;
-    reg [31:0] scale;
+    reg [31:0] scale;         // back row's scale and sh (copied into each OUT entry)
     reg [ 5:0] sh;
-    reg [ 5:0] sh_n;          // sh of the row in RECIP, applied with scale
+    reg [ 5:0] sh_n;          // sh of the row in RECIP
     reg [31:0] r_a, r_b;      // operands for the shared multiplier
 
     wire row_ready   = (ld_row_d > f_row) && lut_ready_d;
     wire sum_issue   = (fst == F_SUM);
     wire sum_last    = (cs_w == NWm1);
     wire su_busy     = su1_v || su2_v || su3_v || su4_v;
-    wire hand        = (fst == F_HAND) && (bst == B_IDLE) && !out_front_busy;
+    wire hand        = (fst == F_HAND) && (mst == M_IDLE);
+    wire take        = (bst == B_IDLE) && (mst == M_FULL) && !cs_fin;
     wire o_seg_start = (cs_p[1:0] == 2'd0);
-    wire out_issue   = (bst == B_OUT) &&
+    wire out_issue   = (bst == B_OUT) && !r_req &&
                        (!o_seg_start || ({1'b0, seg_inflight} < {1'b0, seg_space}));
     wire out_last    = (cs_p == NP - 11'd1);
     wire rs_push     = (bst == B_RSW) && ({1'b0, seg_inflight} < {1'b0, seg_space});
@@ -391,32 +403,100 @@ module npu_rowop (
         end
     end
 
-    // back FSM
+    // mid FSM (RECIP) and back FSM (OUT / ROWSUM write)
     reg [4:0] r_clz;
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             bst <= B_IDLE; cs_fin <= 1'b0; cs_row <= 0; cs_rowaddr <= 0; cs_p <= 0;
             mx_b <= 0; b_acc <= 0; rows_done <= 0;
-            r_step <= 0; r_it <= 0; r_wait <= 0; r_issue <= 1'b0; r_started <= 1'b0;
+            mst <= M_IDLE; m_acc <= 0; mx_m <= 0; m_scale <= 0; m_sh <= 0;
+            r_step <= 0; r_it <= 0; r_wait <= 0; r_ph <= 0; r_q <= 0; r_qs <= 0; r_req <= 1'b0; rp1 <= 1'b0; rp2 <= 1'b0;
+            r_started <= 1'b0;
             r_hs <= 0; r_x <= 0; r_u <= 0; scale <= 0; sh <= 0; sh_n <= 0;
             r_a <= 0; r_b <= 0; r_clz <= 0;
         end else begin
-            r_issue <= 1'b0;
+            r_req <= 1'b0;
+            rp1 <= r_req;
+            rp2 <= rp1;
             if (start) begin
                 bst <= B_IDLE;
+                mst <= M_IDLE;
                 cs_fin <= (cfg_m[11:0] == 12'd0);
                 cs_row <= 0; rows_done <= 0; cs_rowaddr <= cfg_y_addr;
             end else begin
-                case (bst)
-                    B_IDLE: if (hand) begin
-                        b_acc <= acc;
-                        mx_b  <= mx_s;
-                        if (rowsum) bst <= B_RSW;
+                // ---- mid ----
+                case (mst)
+                    M_IDLE: if (hand) begin
+                        m_acc <= acc;
+                        mx_m  <= mx_s;
+                        if (rowsum) mst <= M_FULL;
                         else begin
-                            bst <= B_RECIP;
+                            mst <= M_RECIP;
                             r_started <= 1'b0;
                             r_clz <= clz32(acc);
                         end
+                    end
+                    M_RECIP: begin
+                        if (!r_started) begin
+                            // half_denominator = (sum << clz) >> 1 ; issue SRDHM(hs, -32/17)
+                            r_started <= 1'b1;
+                            r_hs   <= (m_acc << r_clz) >> 1;
+                            sh_n   <= 6'd35 - {1'b0, r_clz};
+                            r_a    <= (m_acc << r_clz) >> 1;
+                            r_b    <= 32'hC3C3C3C4;      // -1010580540
+                            r_req  <= 1'b1;
+                            r_step <= 2'd0; r_it <= 0; r_wait <= 3'd7; r_ph <= 2'd0;
+                        end else if (r_wait != 3'd0) begin
+                            r_wait <= r_wait - 3'd1;
+                        end else if (r_ph == 2'd0) begin
+                            // q0 holds RECIP's product only in this cycle
+                            // (timing: the adds and saturations below use
+                            // these registers one cycle later)
+                            r_q  <= q0;
+                            r_qs <= sat_shl(q0, 2'd2);
+                            r_ph <= 2'd1;
+                        end else if (r_ph == 2'd2) begin
+                            m_scale <= sat_shl(r_x, 2'd1);
+                            m_sh    <= sh_n;
+                            mst     <= M_FULL;
+                        end else begin
+                            r_ph <= 2'd0;
+                            case (r_step)
+                                2'd0: begin   // x = 48/17 + hs * (-32/17)
+                                    r_x <= 32'd1515870810 + r_q;
+                                    r_a <= r_hs; r_b <= 32'd1515870810 + r_q;
+                                    r_req <= 1'b1; r_wait <= 3'd7; r_step <= 2'd1;
+                                end
+                                2'd1: begin   // u = 1 - hs * x
+                                    r_u <= 32'h20000000 - r_q;
+                                    r_a <= r_x; r_b <= 32'h20000000 - r_q;
+                                    r_req <= 1'b1; r_wait <= 3'd7; r_step <= 2'd2;
+                                end
+                                default: begin   // x += Rescale<2>(x * u)
+                                    r_x <= r_x + r_qs;
+                                    if (r_it == 2'd2) begin
+                                        r_ph <= 2'd2;   // scale = Rescale<1>(x) next
+                                    end else begin
+                                        r_it <= r_it + 2'd1;
+                                        r_a <= r_hs; r_b <= r_x + r_qs;
+                                        r_req <= 1'b1; r_wait <= 3'd7; r_step <= 2'd1;
+                                    end
+                                end
+                            endcase
+                        end
+                    end
+                    default: ;   // M_FULL: until the back takes the row
+                endcase
+                if (take) mst <= M_IDLE;   // (take needs M_FULL: no case above fires)
+                // ---- back ----
+                case (bst)
+                    B_IDLE: if (take) begin
+                        b_acc <= m_acc;
+                        mx_b  <= mx_m;
+                        scale <= m_scale;
+                        sh    <= m_sh;
+                        cs_p  <= 0;
+                        bst   <= rowsum ? B_RSW : B_OUT;
                     end
                     B_RSW: if (rs_push) begin
                         rows_done  <= rows_done + 12'd1;
@@ -424,46 +504,6 @@ module npu_rowop (
                         cs_rowaddr <= cs_rowaddr + cfg_y_stride;
                         if (cs_row == M - 12'd1) cs_fin <= 1'b1;
                         bst <= B_IDLE;
-                    end
-                    B_RECIP: begin
-                        if (!r_started) begin
-                            // half_denominator = (sum << clz) >> 1 ; issue SRDHM(hs, -32/17)
-                            r_started <= 1'b1;
-                            r_hs   <= (b_acc << r_clz) >> 1;
-                            sh_n   <= 6'd35 - {1'b0, r_clz};
-                            r_a    <= (b_acc << r_clz) >> 1;
-                            r_b    <= 32'hC3C3C3C4;      // -1010580540
-                            r_issue <= 1'b1;
-                            r_step <= 2'd0; r_it <= 0; r_wait <= 3'd5;
-                        end else if (r_wait != 3'd0) begin
-                            r_wait <= r_wait - 3'd1;
-                        end else begin
-                            case (r_step)
-                                2'd0: begin   // x = 48/17 + hs * (-32/17)
-                                    r_x <= 32'd1515870810 + q0;
-                                    r_a <= r_hs; r_b <= 32'd1515870810 + q0;
-                                    r_issue <= 1'b1; r_wait <= 3'd5; r_step <= 2'd1;
-                                end
-                                2'd1: begin   // u = 1 - hs * x
-                                    r_u <= 32'h20000000 - q0;
-                                    r_a <= r_x; r_b <= 32'h20000000 - q0;
-                                    r_issue <= 1'b1; r_wait <= 3'd5; r_step <= 2'd2;
-                                end
-                                default: begin   // x += Rescale<2>(x * u)
-                                    r_x <= r_x + sat_shl(q0, 2'd2);
-                                    if (r_it == 2'd2) begin
-                                        scale <= sat_shl(r_x + sat_shl(q0, 2'd2), 2'd1);
-                                        sh    <= sh_n;
-                                        cs_p  <= 0;
-                                        bst   <= B_OUT;
-                                    end else begin
-                                        r_it <= r_it + 2'd1;
-                                        r_a <= r_hs; r_b <= r_x + sat_shl(q0, 2'd2);
-                                        r_issue <= 1'b1; r_wait <= 3'd5; r_step <= 2'd1;
-                                    end
-                                end
-                            endcase
-                        end
                     end
                     B_OUT: if (out_issue) begin
                         cs_p <= cs_p + 11'd1;
@@ -519,6 +559,7 @@ module npu_rowop (
     //   o5 product    o6 nudged    o7 SRDHM    o8 RDBPOT parts  o9 int8
     // ------------------------------------------------------------------
     reg        o1_v2, o1_end, o1_half;   reg [2:0] o1_pos;
+    reg [ 4:0] osh [1:7];                // the entry's sh (see below)
     reg [ 7:0] o2_d0, o2_d1;
     reg [ 4:0] otag [2:9];               // {v2, end, pos[2:0]}
     reg signed [31:0] m0_a, m0_b, m1_a, m1_b;
@@ -532,12 +573,20 @@ module npu_rowop (
 
     wire signed [63:0] m0_adj = m0_n6 + (m0_n6[63] ? 64'sh7FFFFFFF : 64'sd0);
     wire signed [63:0] m1_adj = m1_n6 + (m1_n6[63] ? 64'sh7FFFFFFF : 64'sd0);
-    wire [31:0] mask_sh = (32'd1 << sh[4:0]) - 32'd1;
+    wire [31:0] mask_sh = (32'd1 << osh[7]) - 32'd1;
     wire signed [31:0] o8_y0 = $signed(o8_r0) + ((o8_rem0 > o8_thr) ? 32'sd1 : 32'sd0) - 32'sd128;
     wire signed [31:0] o8_y1 = $signed(o8_r1) + ((o8_rem1 > o8_thr) ? 32'sd1 : 32'sd0) - 32'sd128;
 
+    // the back row's mx_b / scale / sh travel with each OUT entry, so the back
+    // may take the next row while this row's entries are still in the pipe
+    reg signed [7:0] o1_mx;
+    reg [31:0] o1_sc, o2_sc;
     always @(posedge clk) begin
         ov[1]   <= out_issue && !start;
+        o1_mx   <= mx_b;
+        o1_sc   <= scale;
+        osh[1]  <= sh[4:0];
+        o2_sc   <= o1_sc;
         o1_v2   <= (cs_p == NP - 11'd1) ? (N[0] == 1'b0) : 1'b1;
         o1_end  <= (cs_p[1:0] == 2'd3) || out_last;
         o1_pos  <= {cs_p[1:0], 1'b0};
@@ -545,18 +594,19 @@ module npu_rowop (
 
         ov[2]   <= ov[1];
         otag[2] <= {o1_v2, o1_end, o1_pos};
-        o2_d0   <= mx_b - byte_of(buf_rd_o, {o1_half, 1'b0});
-        o2_d1   <= mx_b - byte_of(buf_rd_o, {o1_half, 1'b1});
+        o2_d0   <= o1_mx - byte_of(buf_rd_o, {o1_half, 1'b0});
+        o2_d1   <= o1_mx - byte_of(buf_rd_o, {o1_half, 1'b1});
 
-        // o3: multiplier operands (RECIP borrows lane 0)
-        if (bst == B_RECIP) begin
+        // o3: multiplier operands (RECIP borrows lane 0 when rp2: no OUT
+        // entry is in o2 then, see out_issue)
+        if (rp2) begin
             m0_a <= r_a; m0_b <= r_b;
             m0_ovf <= (r_a == 32'h80000000) && (r_b == 32'h80000000);
         end else begin
-            m0_a <= lut_e0[o2_d0]; m0_b <= scale;
+            m0_a <= lut_e0[o2_d0]; m0_b <= o2_sc;
             m0_ovf <= 1'b0;
         end
-        m1_a <= lut_e1[o2_d1]; m1_b <= scale;
+        m1_a <= lut_e1[o2_d1]; m1_b <= o2_sc;
         // o4, o5: product
         m0_p4 <= m0_a * m0_b;  m1_p4 <= m1_a * m1_b;  m0_ovf4 <= m0_ovf;
         m0_p5 <= m0_p4;        m1_p5 <= m1_p4;        m0_ovf5 <= m0_ovf4;
@@ -568,8 +618,8 @@ module npu_rowop (
         q0 <= m0_ovf6 ? 32'h7FFFFFFF : m0_adj[62:31];
         q1 <= m1_adj[62:31];
         // o8: RDBPOT parts (values are >= 0 in OUT)
-        o8_r0 <= q0 >> sh[4:0];   o8_rem0 <= q0 & mask_sh;
-        o8_r1 <= q1 >> sh[4:0];   o8_rem1 <= q1 & mask_sh;
+        o8_r0 <= q0 >> osh[7];    o8_rem0 <= q0 & mask_sh;
+        o8_r1 <= q1 >> osh[7];    o8_rem1 <= q1 & mask_sh;
         o8_thr <= mask_sh >> 1;
         // o9: round, -128, clamp to 127
         o9_y0 <= (o8_y0 > 32'sd127) ? 8'd127 : o8_y0[7:0];
@@ -579,6 +629,7 @@ module npu_rowop (
             ov[k]   <= ov[k-1];
             otag[k] <= otag[k-1];
         end
+        for (k = 2; k <= 7; k = k + 1) osh[k] <= osh[k-1];
     end
 
     // segment metadata queue: pushed at segment start

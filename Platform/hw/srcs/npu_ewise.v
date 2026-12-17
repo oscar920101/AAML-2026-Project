@@ -515,10 +515,13 @@ module npu_ewise (
     // segment metadata queue: pushed at segment start
     reg [31:0] mq_addr [0:7];
     reg [ 2:0] mq_wp, mq_rp;
-    // one adder: the issuing stream's row address and element
-    wire [31:0] mq_base = sel_sq ? sq_rowaddr : cs_rowaddr;
-    wire [11:0] mq_e    = sel_sq ? sq_e : cs_e;
-    always @(posedge clk) if (data_seg_issue) mq_addr[mq_wp] <= mq_base + {20'd0, mq_e};
+    // the issuing stream's row address + element. Two adders straight from
+    // the registers, then the select (timing, 105 MHz: sel_sq arrives late,
+    // through the B queue head and can_issue; it used to go through a mux in
+    // front of the 32-bit adder)
+    wire [31:0] mq_a_cs = cs_rowaddr + {20'd0, cs_e};
+    wire [31:0] mq_a_sq = sq_rowaddr + {20'd0, sq_e};
+    always @(posedge clk) if (data_seg_issue) mq_addr[mq_wp] <= sel_sq ? mq_a_sq : mq_a_cs;
 
     // control of stages 2..7 (stage 2: bytes, 3: LUT values, 4..7: arithmetic;
     // index 0 of the p* registers = stage 4)
@@ -800,7 +803,7 @@ module npu_ewise (
     // compare, as the m search), DD_RV reads it, DD_RL looks up / adds r,
     // DD_PR probes the pair table (linear probing), DD_ST stores the row.
     localparam DD_IDLE = 3'd0, DD_SRCH = 3'd1, DD_RV = 3'd2, DD_RL = 3'd3,
-               DD_PR = 3'd4, DD_ST = 3'd5;
+               DD_PR = 3'd4, DD_ST = 3'd5, DD_RH = 3'd6;
     reg  [ 2:0] dd_st;
     reg  [31:0] sd_s, sd_th;
     reg  [ 7:0] sd_m, sd_pos, sd_rv;
@@ -823,7 +826,11 @@ module npu_ewise (
     wire [ 7:0] sd_probe = sd_pos | (sd_bit - 8'd1);
     wire [ 7:0] sd_next  = ($signed(sd_th) <= $signed(sd_s)) ? (sd_pos | sd_bit) : sd_pos;
     wire [31:0] vr_w     = vr_ram[sd_pos[7:2]];
-    wire        r_hit    = r_val[sd_rv];
+    // r_val[sd_rv] read in DD_RH, one cycle before DD_RL uses it (timing,
+    // 105 MHz: the 256:1 read was in front of the urb / r_off write enables).
+    // r_val only changes in DD_RL, so the value read is current.
+    reg         r_hit_r;
+    wire        r_hit    = r_hit_r;
     wire [16:0] r_off_q  = r_off[sd_rv];
     // p_val[sd_h] for the DD_PR probe, read one cycle ahead into a register
     // (timing, 100 MHz: the 512:1 read was in front of the write enables of
@@ -855,7 +862,7 @@ module npu_ewise (
             k1 <= 0; k2 <= 0; r_next <= 0; p_next <= 0; r_val <= 0; p_val <= 0;
             sd_s <= 0; sd_th <= 0; sd_m <= 0; sd_pos <= 0; sd_rv <= 0; sd_i <= 0; sd_cmp <= 1'b0;
             sd_key <= 0; sd_h <= 0; cur_roff <= 0; cur_toff <= 0;
-            p_used_r <= 1'b0;
+            p_used_r <= 1'b0; r_hit_r <= 1'b0;
         end else if (start) begin
             dd_st <= DD_IDLE; dd_done <= 0; df_wp <= 0; df_rp <= 0; df_n <= 0;
             k1 <= 0; k2 <= 0; r_next <= 0; p_next <= 0; r_val <= 0; p_val <= 0;
@@ -880,6 +887,10 @@ module npu_ewise (
                 end
                 DD_RV: begin
                     sd_rv <= vr_w[8 * sd_pos[1:0] +: 8];
+                    dd_st <= DD_RH;
+                end
+                DD_RH: begin
+                    r_hit_r <= r_val[sd_rv];
                     dd_st <= DD_RL;
                 end
                 DD_RL: begin
