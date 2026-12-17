@@ -612,10 +612,14 @@ The NPU sees DDR, while the CPU may hold dirty lines.
   `Backend_top.v` → `dcache_pro.v`.
 * The D-cache invalidates the line in a one-cycle `COH` state and acks. Any
   dirty copy is dropped.
-* Requests go out only while the CPU is stalled in WAIT, and only when the
-  MEM stage is idle (`~mem_busy`). `COH` is entered only from IDLE with no
-  CPU request pending, so the CPU never sees a busy cache. This matters
-  because the cache's ready output is not used by the pipeline.
+* Requests may come at any time (since round P4; before, only while the CPU
+  was stalled in WAIT). The D-cache takes one only when the MEM stage is idle
+  (`~mem_busy`) and enters `COH` only from IDLE with no CPU request. An
+  access EX dispatches while the cache may be in COH / COH_WR is held back in
+  `MEM.v` (its `req_p` stays set while `dcache_coh_busy`, which is
+  `dcache_coh_req` delayed by one or two cycles, in `Backend_top.v`) and sent
+  when the cache is back in IDLE, so the CPU never sees a busy cache. This matters because the
+  cache's ready output is not used by the pipeline.
 * The block design wires this with three extra non-AXI nets.
 
 **Software part, in [`npu.cc`](../Platform/sw/project/npu.cc):**
@@ -629,6 +633,12 @@ The NPU sees DDR, while the CPU may hold dirty lines.
   - Strided outputs: the whole span.
   
   Nothing is needed after the op.
+* **Deferred ops** (`npu_defer_next()`, round P3): while an op is pending
+  the CPU must not load or store any line the op writes, including the
+  other bytes of its partial edge lines. A load there could cache the line
+  again between the invalidation and the NPU's write, and the CPU would
+  then keep stale data. `npu_sync_if_touches(p, len)` syncs if `[p, p+len)`
+  shares a line with the pending op's outputs (ATTN_PRE's mask read uses it).
 * `-DNPU_SW_COHERENCE` restores the old software-only scheme, for a bitstream
   without the coherence port:
   - Invalidate contiguous outputs before the op.

@@ -189,9 +189,13 @@ TfLiteStatus MicroGraph::InvokeSubgraph(int subgraph_idx) {
                   OpNameFromRegistration(registration), i, invoke_status);
       return kTfLiteError;
     } else if (invoke_status != kTfLiteOk) {
+      npu_sync();
       return invoke_status;
     }
   }
+  // a deferred NPU op of the last node finishes inside Invoke(): its output
+  // is complete when Invoke() returns, and its time is in the measured cycles
+  npu_sync();
   current_subgraph_index_ = previous_subgraph_idx;
   return kTfLiteOk;
 }

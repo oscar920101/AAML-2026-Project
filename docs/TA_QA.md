@@ -141,3 +141,24 @@ MODEL_FILE := bert_medium_int8.tflite
 
 > Hi, the final project submission is opened on E3, please make only ONE submission per team.
 > Thank you
+
+### 12/15 問題（自訂模型的 .h、加速呼叫的位置）
+
+> 助教您好，我們使用自訂模型，已上傳 .tflite，model_data.h/.c 是 build 時由 sw/Makefile 自動從 .tflite 產生（產生的檔案超過 GitHub 100MB 上限）。請問這樣是否符合「上傳 .h」的要求？
+> 另外請問 FC/BMM 的加速呼叫是否一定要寫在 kernels/internal/reference/fully_connected.h 和 batch_matmul.h？我們是在 tflm_patches 的 micro/kernels/fully_connected.cc、batch_matmul.cc 中（Prepare 建 descriptor、Eval 發 NPU 指令）完成，FC/BMM 全部由 NPU 計算。
+
+**助教（12/16）：** 兩題都回「OK」。
+
+### 12/16 公告（助教）
+
+> For your link submission, please put your github link inside a text file named team_<team number>.txt
+
+### 12/17 問題（baseline、排名依據）
+
+> Hello TAs, do we need to implement the baseline as the description " baseline implementation using SIMD MAC and AXI burst transfers." to compare with our accelarator? Can we use our first version of implementation as a baseline?
+
+**助教（12/17）：** no need
+
+> 請問排名是以執行週期數（Cycles）還是實際執行時間（Execution Time）作為評比標準？
+
+**助教（12/17）：** 五次inference的累積cycles / cpu freq
