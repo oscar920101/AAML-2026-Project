@@ -68,6 +68,27 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
 
 ## Notes
 
+- NPU launch tracer (2026-12-17, exp/paul-coh; `-DOP_PROFILE -DNPU_TRACE`,
+  `tools/board/npu_trace.py <log>`). Every NPU launch is recorded by node,
+  engine, flags and size with the NPU's own op cycles (WAIT's value), then
+  compared with a simple lower bound (compute: GEMM array / EWISE quad rate;
+  memory: bytes read / 4). Board, P4 bitstream, sample 2 (153 launches,
+  NPU op 9,024,052 of TOTAL 9,167,268):
+
+  | node / engine | cycles | share | above bound |
+  |---|---|---|---|
+  | FULLY_CONNECTED GEMM | 6,907,780 | 76.5% | 181,892 (FC 125x2048x512: 97%, 125x512x2048: 99%) |
+  | AAML_LAYER_NORM EWISE | 1,376,796 | 15.3% | 241,948 (the two 125x512 chain launches 82% / 85%) |
+  | AAML_HEAD_BMM GEMM | 343,815 | 3.8% | 167,395 (Q·Kᵀ 125x64x125: 11.9 K per head vs 5.1 K compute, 4.0 K read) |
+  | AAML_ATTN_PRE ROWOP | 221,890 | 2.5% | (1000x125 softmax, 111 K per call; the bound is rough) |
+  | AAML_UNIFORM_ATTN GEMM | 147,431 | 1.6% | 51,243 (M = 1, 65%) |
+
+  The big FCs run at 97–99% of the DSP bound, so their time can only drop
+  with more MACs per cycle or a higher clock. The largest gaps over the
+  simple bound are per-launch fixed costs in the small attention ops (load,
+  then compute, then drain, without overlap between heads) and the LN chain's
+  shared issue port (Findings 2026-12-14).
+
 - Round P4 (coherence while the CPU runs, exp/paul-coh).
   - **Why.** With P3's overlap the NPU's writes waited for the CPU's WAIT
     (coh only during WAIT). OP_PROFILE counters (`npu_op`, WAIT's return

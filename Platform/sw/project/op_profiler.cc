@@ -56,6 +56,9 @@ extern uint64_t g_npu_wait_cycles, g_npu_op_cycles;
 static uint64_t s_wait0 = 0, s_op0 = 0;
 
 void OpCycleProfiler::Reset() {
+#ifdef NPU_TRACE
+  npu_trace_reset();
+#endif
   s_wait0 = g_npu_wait_cycles;
   s_op0 = g_npu_op_cycles;
   for (int i = 0; i < ntags_; ++i) {
@@ -106,6 +109,10 @@ void OpCycleProfiler::Print() const {
   print_u64(g_npu_wait_cycles - s_wait0);
   printf("\n[PROF] npu_op - ");
   print_u64(g_npu_op_cycles - s_op0);
+#ifdef NPU_TRACE
+  printf("\n");
+  npu_trace_print();
+#endif
   printf("\n[PROF] npu_ewise calls=%u fallbacks=%u\n", (unsigned)g_npu_ew_calls,
          (unsigned)g_npu_ew_fallbacks);
 #ifdef OP_PROFILE_TRACE

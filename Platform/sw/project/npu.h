@@ -141,7 +141,17 @@ inline int npu_xb_words(int m, int k) { return ((m + 24) / 25) * ((k + 3) / 4); 
 #define NPU_GEMM_MAX_N 2048   // bias banks: 1024 words each (round 43)
 
 // two registers per instruction: reg[idx] = a, reg[idx+1] = b
+#ifndef NPU_TRACE
 #define NPU_REGW(idx, a, b) cfu_raw_op(0, idx, (CfuWord)(a), (CfuWord)(b))
+#else  // also keep a copy of the registers for the launch trace (npu.cc)
+extern uint32_t g_npu_shadow[32];
+#define NPU_REGW(idx, a, b)                                   \
+  do {                                                        \
+    cfu_raw_op(0, idx, (CfuWord)(a), (CfuWord)(b));           \
+    g_npu_shadow[(idx) & 31] = (uint32_t)(uintptr_t)(a);      \
+    g_npu_shadow[((idx) + 1) & 31] = (uint32_t)(uintptr_t)(b); \
+  } while (0)
+#endif
 #define NPU_START(op) cfu_raw_op(1, op, 0, 0)
 #define NPU_WAIT() cfu_raw_op(2, 0, 0, 0)
 #define NPU_STATUS() cfu_raw_op(3, 0, 0, 0)
@@ -275,6 +285,10 @@ void npu_sync();
 void npu_node_begin(int builtin_code, const char* custom_name);
 // Syncs if an op is pending and writes any D-cache line of [p, p+len).
 void npu_sync_if_touches(const void* p, size_t len);
+// -DNPU_TRACE (with -DOP_PROFILE): per-launch NPU trace, aggregated by
+// node, engine, flags and size; printed with the op profile (tools/board/npu_trace.py)
+void npu_trace_reset();
+void npu_trace_print();
 // For a CPU kernel whose only stores to live tensor memory are [p, p+len):
 // drops just the known-clean records overlapping it, so the node does not
 // bump the epoch. Call it on the exact path that made those stores.

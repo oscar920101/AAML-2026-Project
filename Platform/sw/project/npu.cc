@@ -1,5 +1,6 @@
 #include "npu.h"
 
+#include <stdio.h>
 #include <string.h>
 
 #include "cbo.h"
@@ -17,6 +18,74 @@ uint64_t g_npu_op_cycles = 0;    // NPU op durations (WAIT's return values)
   } while (0)
 #else
 #define NPU_WAIT_ACCT() NPU_WAIT()
+#endif
+
+#ifdef NPU_TRACE
+// Launches aggregated by (node, engine, flags/mode, size). The NPU's own
+// cycle count of an op is WAIT's return value; a deferred op gets it at
+// its npu_sync().
+uint32_t g_npu_shadow[32];
+namespace {
+struct TraceEnt {
+  const char* node; int code;
+  uint32_t op, flags, a, b, c;     // GEMM: m, k, n; EWISE / ROWOP: rows, 0, cols
+  uint32_t count; uint64_t sum; uint32_t mn, mx;
+};
+constexpr int kTraceEnts = 160;
+TraceEnt g_tr[kTraceEnts];
+int g_tr_n = 0, g_tr_cur = -1, g_tr_lost = 0;
+const char* g_tr_node = nullptr; int g_tr_code = -1;
+void trace_start(uint32_t op) {
+  const uint32_t fl = g_npu_shadow[7], a = g_npu_shadow[8], c = g_npu_shadow[10];
+  const uint32_t b = op == NPU_OP_GEMM ? g_npu_shadow[9] : 0u;
+  g_tr_cur = -1;
+  for (int i = 0; i < g_tr_n; ++i) {
+    const TraceEnt& t = g_tr[i];
+    if (t.node == g_tr_node && t.code == g_tr_code && t.op == op && t.flags == fl &&
+        t.a == a && t.b == b && t.c == c) { g_tr_cur = i; break; }
+  }
+  if (g_tr_cur < 0) {
+    if (g_tr_n == kTraceEnts) { ++g_tr_lost; return; }
+    g_tr_cur = g_tr_n++;
+    g_tr[g_tr_cur] = {g_tr_node, g_tr_code, op, fl, a, b, c, 0, 0, 0xFFFFFFFFu, 0};
+  }
+}
+void trace_done(uint32_t cyc) {
+  if (g_tr_cur < 0) return;
+  TraceEnt& t = g_tr[g_tr_cur];
+  ++t.count; t.sum += cyc;
+  if (cyc < t.mn) t.mn = cyc;
+  if (cyc > t.mx) t.mx = cyc;
+  g_tr_cur = -1;
+}
+}  // namespace
+void npu_trace_reset() { g_tr_n = 0; g_tr_cur = -1; g_tr_lost = 0; }
+void npu_trace_print() {
+  // node op flags a b c count sum min max
+  for (int i = 0; i < g_tr_n; ++i) {
+    const TraceEnt& t = g_tr[i];
+    printf("[TRACE] %s %d %u %u %u %u %u %u %lu %u %u\n", t.node ? t.node : "-", t.code,
+           (unsigned)t.op, (unsigned)t.flags, (unsigned)t.a, (unsigned)t.b, (unsigned)t.c,
+           (unsigned)t.count, (unsigned long)t.sum, (unsigned)t.mn, (unsigned)t.mx);
+  }
+  printf("[TRACE] entries=%d lost=%d\n", g_tr_n, g_tr_lost);
+}
+#undef NPU_WAIT_ACCT
+#ifdef OP_PROFILE
+#define NPU_WAIT_ACCT()                                        \
+  do {                                                         \
+    const uint64_t w0_ = perf_get_mcycle64();                  \
+    const uint32_t c_ = (uint32_t)NPU_WAIT();                  \
+    g_npu_op_cycles += c_;                                     \
+    g_npu_wait_cycles += perf_get_mcycle64() - w0_;            \
+    trace_done(c_);                                            \
+  } while (0)
+#else
+#define NPU_WAIT_ACCT() trace_done((uint32_t)NPU_WAIT())
+#endif
+#define NPU_TRACE_START(op) trace_start(op)
+#else
+#define NPU_TRACE_START(op) ((void)0)
 #endif
 namespace {
 bool g_npu_pending = false;     // an op was started and not waited for
@@ -49,6 +118,10 @@ void npu_sync_if_touches(const void* p, size_t len) {
 }
 
 void npu_node_begin(int builtin_code, const char* custom_name) {
+#ifdef NPU_TRACE
+  g_tr_node = custom_name;
+  g_tr_code = builtin_code;
+#endif
   if (!g_npu_pending) return;
   if (builtin_code == 9) return;  // BuiltinOperator_FULLY_CONNECTED
   if (builtin_code == 32 && custom_name &&  // BuiltinOperator_CUSTOM
@@ -80,6 +153,7 @@ uint64_t npu_after_start(uint64_t t) {
 #define NPU_GO(op, t) \
   do {                                  \
     t = perf_get_mcycle64();            \
+    NPU_TRACE_START(op);                \
     NPU_START(op);                      \
     npu_after_start(t);                 \
   } while (0)
