@@ -83,7 +83,7 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
   `1 START` launches op `f7` (1 GEMM, 2 EWISE, 3 ROWOP) and returns at once;
   `2 WAIT` blocks until the op finishes and returns its cycle count;
   `3 STATUS` returns the busy bit.
-  On branch `exp/paul-105` (105 MHz timing) the NPU registers each command
+  On branch `exp/105mhz` (105 MHz timing) the NPU registers each command
   once before it writes a register or starts an engine. REGW and START
   still answer (`NPU_done`) in the same cycle; STATUS answers one cycle
   later.
@@ -268,7 +268,7 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
     read by SUM and one by OUT. A 125-column softmax row costs about 111
     cycles instead of 145 (SUM 32 + drain 5 + reciprocal 43 + OUT 63 in
     series before); ATTN_PRE 296 K → 228 K cycles per inference.
-  - RECIP overlaps OUT (branch `exp/paul-105`, round P6): a middle FSM
+  - RECIP overlaps OUT (branch `exp/105mhz`, round 55): a middle FSM
     computes the next row's reciprocal while the back one writes this row's
     outputs. Both use lane 0's multiplier, shared cycle by cycle, and each
     OUT entry carries its row's max, scale and shift. ATTN_PRE 110.9 K →
@@ -297,7 +297,7 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
   −5.5 tiles (111.5 → 106), no cycle changes. Larger shapes go to the CPU. Packed GEMM added about 8 K
   LUTs (wrap counters, wider row capture and drain FIFO) and 8 RAMB36
   (16 W banks).
-* Branch `exp/paul-105` runs at 105 MHz: WNS +0.022 ns (WHS +0.010 ns)
+* Branch `exp/105mhz` runs at 105 MHz: WNS +0.022 ns (WHS +0.010 ns)
   from a fresh clone with the unmodified `build_SoC.tcl` (two fresh-clone
   builds of the same hardware gave the same result); 56.7 K LUT, 131.5 BRAM
   tiles, 240 DSPs (NPU 28.0 K LUT). The worst path is the D-cache load-hit
@@ -628,7 +628,7 @@ The NPU sees DDR, while the CPU may hold dirty lines.
   `Backend_top.v` → `dcache_pro.v`.
 * The D-cache invalidates the line in a one-cycle `COH` state and acks. Any
   dirty copy is dropped.
-* Requests may come at any time (since round P4; before, only while the CPU
+* Requests may come at any time (since round 53; before, only while the CPU
   was stalled in WAIT). The D-cache takes one only when the MEM stage is idle
   (`~mem_busy`) and enters `COH` only from IDLE with no CPU request. An
   access EX dispatches while the cache may be in COH / COH_WR is held back in
@@ -649,7 +649,7 @@ The NPU sees DDR, while the CPU may hold dirty lines.
   - Strided outputs: the whole span.
   
   Nothing is needed after the op.
-* **Deferred ops** (`npu_defer_next()`, round P3): while an op is pending
+* **Deferred ops** (`npu_defer_next()`, round 52): while an op is pending
   the CPU must not load or store any line the op writes, including the
   other bytes of its partial edge lines. A load there could cache the line
   again between the invalidation and the NPU's write, and the CPU would
