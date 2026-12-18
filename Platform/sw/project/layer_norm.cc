@@ -464,7 +464,7 @@ TfLiteStatus TailFromTables(const OpData& d, const int8_t* x, const int8_t* gamm
                             const int8_t* beta, const int8_t* ur, const int8_t* um,
                             const uintptr_t* row_rg, const uintptr_t* row_t,
                             const uintptr_t* pair_rg, int k1, int k2, int8_t* a, int8_t* b,
-                            int8_t* c, int8_t* y);
+                            int8_t* c, int8_t* y, NpuEwise* rg_pre = nullptr);
 
 // The LN_DEDUP D block of the fused launch (npu.h): written by the NPU,
 // read by the CPU (k1, k2) and by the launches after it.
@@ -580,7 +580,7 @@ TfLiteStatus TailFromTables(const OpData& d, const int8_t* x, const int8_t* gamm
                             const int8_t* beta, const int8_t* ur, const int8_t* um,
                             const uintptr_t* row_rg, const uintptr_t* row_t,
                             const uintptr_t* pair_rg, int k1, int k2, int8_t* a, int8_t* b,
-                            int8_t* c, int8_t* y) {
+                            int8_t* c, int8_t* y, NpuEwise* rg_pre) {
   const int R = d.rows, C = d.cols;
   const int32_t k1_dims[2] = {k1, C}, k1_col[2] = {k1, 1};
   const int32_t k2_dims[2] = {k2, C}, vec_dims[1] = {C};
@@ -594,8 +594,14 @@ TfLiteStatus TailFromTables(const OpData& d, const int8_t* x, const int8_t* gamm
 #ifndef STEP_PROFILE
   if (d.ew_ok[kMulRg] && d.chain_t && d.chain) npu_defer_next();
 #endif
-  if (d.ew_ok[kMulRg]) Launch(d, kMulRg, ur, 1, true, gamma, 0, false, a, k1, C);
-  else Step(d, kMulRg, ur_shape, ur, vec, gamma, rg_shape, a);
+  if (rg_pre) {  // built while the fused launch ran (see Eval): the same launch as below
+    rg_pre->rows = k1;
+    npu_ewise_counted(*rg_pre);
+  } else if (d.ew_ok[kMulRg]) {
+    Launch(d, kMulRg, ur, 1, true, gamma, 0, false, a, k1, C);
+  } else {
+    Step(d, kMulRg, ur_shape, ur, vec, gamma, rg_shape, a);
+  }
   STEP_MARK(g_ln_steps);  // 6: rg
   if (d.chain_t) {
     // b = t = beta - m * rg, one row per pair, ms on chip, beta read once
@@ -696,7 +702,31 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
       e.ln_dedup = true;
       e.dd_out = g_ln_dd; e.dd_a = a; e.dd_b = b; e.dd_beta = beta;
     }
+    // Common path (NPU dedup, chained tail): the fused launch is deferred
+    // and the rg launch that follows it is built meanwhile (the same NpuEwise
+    // Launch() builds; only its row count k1 comes from the D block). The CPU
+    // touches only the stack and OpData until npu_sync(), none of the
+    // launch's outputs (npu.h). Not in STEP_PROFILE builds, which time the
+    // steps one by one.
+#ifndef STEP_PROFILE
+    const bool rg_early = d.hw_dedup && d.ew_ok[kMulRg] && d.chain_t && d.chain;
+#else
+    const bool rg_early = false;
+#endif
+    if (rg_early) npu_defer_next();
     npu_ewise_counted(e);
+    NpuEwise rg;
+    if (rg_early) {
+      const int8_t* ur = reinterpret_cast<const int8_t*>(g_ln_dd + npu_ew_dd_ur(R));
+      rg = d.ew[kMulRg];
+      rg.a = ur; rg.a_stride = 1; rg.a_bcast = true; rg.a_const = npu_is_model_const(ur);
+      rg.b = gamma; rg.b_stride = 0; rg.b_bcast = false; rg.b_const = npu_is_model_const(gamma);
+      rg.y = a; rg.y_stride = (uint32_t)C; rg.no_y = false;
+      rg.rows = 0; rg.cols = C;
+      rg.b_rows = nullptr; rg.b_len = 0;
+      rg.row_sums = nullptr;
+      npu_sync();
+    }
     STEP_INFO(g_ln_steps, "fb", 0);
     STEP_MARK(g_ln_steps);  // 1: x = ADD(a, b), m and the SQD row sums
     STEP_MARK(g_ln_steps);  // 2
@@ -714,7 +744,8 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
       return TailFromTables(d, xb, gamma, beta,
                             reinterpret_cast<const int8_t*>(g_ln_dd + npu_ew_dd_ur(R)),
                             reinterpret_cast<const int8_t*>(g_ln_dd + npu_ew_dd_um(R)), tabs,
-                            tabs + R, tabs + 2 * R, k1, k2, a, b, c, y);
+                            tabs + R, tabs + 2 * R, k1, k2, a, b, c, y,
+                            rg_early ? &rg : nullptr);
     }
     return SharedRowsTail<true>(d, scratch, xb, gamma, beta, m, nullptr, sums, a, b, c, y);
   }
