@@ -3,7 +3,8 @@
 // NPU.v -- BERT accelerator top (CUSTOM-0 command interface + AXI4 master)
 //
 // Command set (funct3):
-//   0 REGW   reg[funct7] = rs1, reg[funct7+1] = rs2
+//   0 REGW   reg[funct7] = rs1, reg[funct7+1] = rs2; returns rs1 + rs2 + funct7
+//            (the course stub's scalar compute, checked by lab menu test `a`)
 //   1 START  launch operation funct7 (1 GEMM, 2 EWISE, 3 ROWOP); returns immediately
 //   2 WAIT   stall until the running op has finished; returns its cycle count
 //   3 STATUS returns {31'b0, busy}
@@ -120,10 +121,11 @@ module NPU (
 
     // Timing (105 MHz): the command from the CPU is registered once here
     // before it writes regs / starts an engine (the CPU-to-NPU route left no
-    // room for the decode). Register writes and launches still answer
-    // NPU_done on the same cycle as before (decoded from funct3 alone); their
-    // effect lands one cycle later, in command order, so a later command
-    // (launch, status, wait) always sees it.
+    // room for the decode). Launches still answer NPU_done on the same cycle
+    // as before (decoded from funct3 alone); register writes answer one cycle
+    // later, like status, with rs1 + rs2 + funct7 from the registered copies
+    // (the adder stays off the CPU-to-NPU route). Every effect lands in
+    // command order, so a later command (launch, status, wait) always sees it.
     reg        c_v;
     reg [ 2:0] c_f3;
     reg [ 6:0] c_f7;
@@ -138,7 +140,7 @@ module NPU (
         c_rs1 <= rs1_i;
         c_rs2 <= rs2_i;
     end
-    wire fast_done = NPU_start && (funct3_i[2:1] == 2'b00);   // funct3 0 / 1
+    wire fast_done = NPU_start && (funct3_i[2:0] == 3'd1);    // START
 
     always @(posedge clk or negedge npu_rst_n) begin
         if (!npu_rst_n) begin
@@ -161,6 +163,8 @@ module NPU (
             if (c_v) begin
                 case (c_f3)
                     3'd0: begin
+                        NPU_out  <= c_rs1 + c_rs2 + {25'd0, c_f7};
+                        NPU_done <= 1'b1;
                         regs[c_f7[4:0]] <= c_rs1;
                         if (c_f7[4:0] != 5'd31) regs[c_f7[4:0] + 5'd1] <= c_rs2;
                     end

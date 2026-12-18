@@ -2,7 +2,9 @@
 // npu.h -- driver for the BERT NPU (see Platform/hw/srcs/NPU.v)
 //
 // CUSTOM-0 command set
-//   funct3 0  REGW   reg[funct7] = rs1, reg[funct7+1] = rs2      (1 cycle)
+//   funct3 0  REGW   reg[funct7] = rs1, reg[funct7+1] = rs2      (2 cycles);
+//                    returns rs1 + rs2 + funct7 (the course stub's scalar
+//                    compute, lab menu test `a`; the driver ignores it)
 //   funct3 1  START  launch operation funct7 (non-blocking)
 //   funct3 2  WAIT   block until idle; returns busy cycles of last op
 //   funct3 3  REGR   return status word (bit0 = busy)

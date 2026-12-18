@@ -328,7 +328,7 @@ uint32_t software_cfu_raw(uint32_t funct3, uint32_t funct7, CfuWord rs1,
     case 0:
       if (funct7 < NPU_NUM_REGS) regs[funct7] = rs1;
       if (funct7 + 1 < NPU_NUM_REGS) regs[funct7 + 1] = rs2;
-      return 0;
+      return (uint32_t)rs1 + (uint32_t)rs2 + funct7;  // as NPU.v (stub compute)
     case 1:
       if (funct7 == NPU_OP_GEMM) run_gemm();
       if (funct7 == NPU_OP_EWISE) run_ewise();

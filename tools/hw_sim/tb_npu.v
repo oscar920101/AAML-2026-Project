@@ -170,8 +170,14 @@ module tb_npu;
         repeat (5) @(posedge clk);
         eoff = 0;
         for (c = 0; c < NCASES; c = c + 1) begin
-            for (r = 0; r < 32; r = r + 2)
+            for (r = 0; r < 32; r = r + 2) begin
                 cmd(0, r, cfg[c*35 + r], cfg[c*35 + r + 1], res);
+                // REGW returns rs1 + rs2 + funct7 (the course stub's compute)
+                if (res !== cfg[c*35 + r] + cfg[c*35 + r + 1] + r) begin
+                    $display("REGW return mismatch: case %0d reg %0d got %h", c, r, res);
+                    errors = errors + 1;
+                end
+            end
             for (i = 0; i < NLINES; i = i + 1) inv_done[i] = 1'b0;
             coh_reqs = 0;
             cmd(1, cfg[c*35 + 34], 0, 0, res);
