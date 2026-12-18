@@ -591,6 +591,43 @@ GATHER 複製（EWISE 引擎）；SOFTMAX、MEAN（ROWOP 引擎）；LayerNorm�
 | + ROWOP 兩列重疊（SUM 與 RECIP / OUT 同時） | 9.5 M（5 筆 504 ms） |
 | + HEAD_BMM 載入與計算重疊、寫回合成整條 line（GEMM `P_OUTER`，交件版，95 MHz） | 9.5 M（5 筆 499 ms） |
 
+**Paul 負責的部分（分支 `exp/105mhz`，round 50–62，2026-12-14～12-18）：**
+
+出發點是先在板子上量 main（round 49）的 profile。FC 佔 74.6%，大的 FC 已經達到 DSP 運算下限的
+97–99%；NPU 忙碌的時間佔每筆的 96%。DSP 已經 240/240 用滿，NPU 很難再加運算單元，所以剩下兩條路：
+
+- **拉高時脈。** cycles 不變，時間就直接變短。
+- **讓 CPU 和 NPU 同時工作。** 把 NPU 閒著等 CPU 的時間補起來。
+
+每一輪都先從乾淨 clone build，看 timing report 裡最差的路徑，再決定改哪裡。另外寫了 NPU launch
+tracer（`-DNPU_TRACE`、`tools/board/npu_trace.py`）：它把每次 NPU launch 的 cycles 依 node、引擎、大小
+分類，再和運算量、讀取頻寬算出的下限比較，用來找還能省的地方。
+
+| Round | 做了什麼 | 5 筆總時間 | 時脈 / WNS |
+|---|---|---|---|
+| main（起點） | — | 499 ms | 95 MHz / +0.119 ns |
+| 50 | CPU 時序：分支比較結果不再接 EX 清除（下一拍用 `kill_i` 變 bubble）、ALU 運算元一層 mux；NPU 兩條路徑先存一拍 | 475 ms | 100 MHz / +0.159 ns |
+| 52、52b | CPU／NPU 重疊：NPU launch 在 START 後就返回，CPU 先做下一個 op 的準備，要用結果時才 WAIT | 467 ms | 100 MHz |
+| 53 | CPU 執行中 NPU 也能讓 D-cache 失效（原本只能在 WAIT 時），NPU 寫入不再等 CPU | 463 ms | 100 MHz / +0.048 ns |
+| 55 | ROWOP：下一列的倒數（RECIP）和這一列的輸出重疊，ATTN_PRE 每次 110.9 K → 81.7 K cycles | — | — |
+| 56、57 | 105 MHz 時序：除法器每步拆兩拍、EX redirect PC 分開存、RAS、D-cache FSM one-hot、LSU queue、NPU 指令先存一拍 | 438 ms | 105 MHz / +0.022 ns |
+| 60 | LayerNorm：fused launch 執行時先建好下一個 launch | **437 ms** | 105 MHz / +0.022 ns |
+
+結果：5/5 PASS，45,940,678 cycles、437 ms，比 main 快 12.4%。乾淨 clone 的 WNS 是 +0.022 ns、
+WHS 是 +0.010 ns；LUT 56.7 K（89%）、BRAM 131.5/135、DSP 240/240。驗證項目：`compare_models` 100 筆隨機輸入
+IDENTICAL、RERUN_OK、STRESS_MATCH、hw_sim 167/167。
+
+試過但沒留下來的（原因都在 NOTES）：
+
+| Round | 做法 | 沒留下的原因 |
+|---|---|---|
+| 51 | 編譯參數 | 差異都在 ±1% 雜訊內 |
+| 54 | M = 1 的 FC 分一部分給 CPU 算 | CPU 每個 MAC 約 14 cycles，反而慢 |
+| 57b | D-cache tag index 複製四份 | WNS −0.051 ns |
+| 58、59 | 量 ATTN_PRE、LayerNorm 的等待時間（只量測） | 後者促成了 round 60 |
+| 61 | EWISE LUT 預載 | LayerNorm 省 24 K，但搶走 FC 的讀取頻寬，淨效益約 0；WNS −0.065 ns |
+| — | 110 MHz | 約 60 條路徑的 slack 不到 0.433 ns，做不到 |
+
 **HW utilization（95 MHz 交件版 round 49，post-route）：**
 
 | | LUT | FF | BRAM tile | DSP |
