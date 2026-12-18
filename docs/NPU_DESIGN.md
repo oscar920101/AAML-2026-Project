@@ -84,9 +84,10 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
   `2 WAIT` blocks until the op finishes and returns its cycle count;
   `3 STATUS` returns the busy bit.
   On branch `exp/105mhz` (105 MHz timing) the NPU registers each command
-  once before it writes a register or starts an engine. REGW and START
-  still answer (`NPU_done`) in the same cycle; STATUS answers one cycle
-  later.
+  once before it writes a register or starts an engine. START still
+  answers (`NPU_done`) in the same cycle; REGW and STATUS answer one cycle
+  later. REGW returns `rs1 + rs2 + funct7` (the course stub's scalar
+  compute, checked by lab menu test `a`); the driver ignores it.
 * The NPU reads and writes DDR directly. It invalidates the D-cache lines it
   writes through a dedicated non-AXI port, and the driver cleans the lines
   the NPU reads (Section 4).
@@ -297,11 +298,11 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
   −5.5 tiles (111.5 → 106), no cycle changes. Larger shapes go to the CPU. Packed GEMM added about 8 K
   LUTs (wrap counters, wider row capture and drain FIFO) and 8 RAMB36
   (16 W banks).
-* Branch `exp/105mhz` runs at 105 MHz: WNS +0.022 ns (WHS +0.010 ns)
-  from a fresh clone with the unmodified `build_SoC.tcl` (two fresh-clone
-  builds of the same hardware gave the same result); 56.7 K LUT, 131.5 BRAM
-  tiles, 240 DSPs (NPU 28.0 K LUT). The worst path is the D-cache load-hit
-  check (`idx_fast_w0` → `idx_cpu_w*`). The changes that got it there are
+* Branch `exp/105mhz` runs at 105 MHz: WNS +0.075 ns (WHS +0.005 ns)
+  from a fresh clone with the unmodified `build_SoC.tcl` (round 63; rounds
+  57–62 had +0.022 ns, the same in two fresh-clone builds); 56.4 K LUT,
+  131.5 BRAM tiles, 240 DSPs (NPU 27.9 K LUT). The worst path is the
+  D-cache load-hit check (`idx_fast_w0` → the D-cache FSM). The changes that got it there are
   listed in README ("for 105 MHz", "for 100 MHz, second set").
 * The submission runs at 95 MHz: WNS +0.119 ns (WHS +0.009 ns) with the
   course's unmodified `build_SoC.tcl` (which must not be changed), built

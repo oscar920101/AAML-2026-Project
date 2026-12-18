@@ -89,16 +89,16 @@ LAT_rank（最多 20 分）看各組 latency 排名；再優化就是為了這�
 
 ### 分支 `exp/105mhz`：105 MHz、437 ms（尚未 merge 進 main）
 
-main 之後的優化放在這個分支（各輪細節見 `NOTES.md` 的 round 50–61），**還沒 merge 進 main**，
+main 之後的優化放在這個分支（各輪細節見 `NOTES.md` 的 round 50–63），**還沒 merge 進 main**，
 要不要拿它交件由全組決定。
 
 | 項目 | 數值 |
 |---|---|
 | 正確性 | 5 / 5 golden PASS；`compare_models.sh 100` IDENTICAL |
-| Latency（5 筆總和） | **437 ms**（45,940,678 cycles），比 main 快約 12.4% |
+| Latency（5 筆總和） | **437 ms**（45,946,169 cycles），比 main 快約 12.4% |
 | Clock | 105 MHz |
-| WNS / WHS | +0.022 ns / +0.010 ns（乾淨 clone、未修改的 `build_SoC.tcl`；最差路徑是 D-cache load-hit 檢查 `idx_fast_w0` → `idx_cpu_w*`） |
-| 其他驗證 | RERUN_OK（燒一次連跑 4 次 `make run`）、STRESS_MATCH、hw_sim 167/167（STALL 0、1） |
+| WNS / WHS | +0.075 ns / +0.005 ns（乾淨 clone、未修改的 `build_SoC.tcl`；最差路徑是 D-cache load-hit 檢查 `idx_fast_w0` → D-cache FSM） |
+| 其他驗證 | RERUN_OK（燒一次連跑 4 次 `make run`）、STRESS_MATCH、hw_sim 167/167（STALL 0、1）、Lab 選單 `a` ALL PASS |
 
 和 main 的差別：
 
@@ -109,7 +109,7 @@ main 之後的優化放在這個分支（各輪細節見 `NOTES.md` 的 round 50
 | NPU 寫入時的 D-cache 失效（round 53） | CPU 執行中也能做，不必等到 WAIT | 約 −1% cycles |
 | ROWOP（round 55） | 下一列的 RECIP 和這一列的輸出重疊 | ATTN_PRE 每次 −26% |
 
-**風險：** WNS 只有約 +0.02 ns。同一份程式從乾淨 clone build 結果是固定的，但換 Vivado
+**風險：** WNS 只有 +0.075 ns。同一份程式從乾淨 clone build 結果是固定的，但換 Vivado
 版本或機器可能有 ±0.3 ns 的差異。95 MHz 的 main（+0.119 ns）比較保險；100 MHz 的
 round 53 的版本（100 MHz、463 ms，WNS +0.048 ns，本分支的 commit e4d553a）介於兩者之間。
 
@@ -591,7 +591,7 @@ GATHER 複製（EWISE 引擎）；SOFTMAX、MEAN（ROWOP 引擎）；LayerNorm�
 | + ROWOP 兩列重疊（SUM 與 RECIP / OUT 同時） | 9.5 M（5 筆 504 ms） |
 | + HEAD_BMM 載入與計算重疊、寫回合成整條 line（GEMM `P_OUTER`，交件版，95 MHz） | 9.5 M（5 筆 499 ms） |
 
-**Paul 負責的部分（分支 `exp/105mhz`，round 50–62，2026-12-14～12-18）：**
+**Paul 負責的部分（分支 `exp/105mhz`，round 50–63，2026-12-14～12-19）：**
 
 出發點是先在板子上量 main（round 49）的 profile。FC 佔 74.6%，大的 FC 已經達到 DSP 運算下限的
 97–99%；NPU 忙碌的時間佔每筆的 96%。DSP 已經 240/240 用滿，NPU 很難再加運算單元，所以剩下兩條路：
@@ -612,9 +612,10 @@ tracer（`-DNPU_TRACE`、`tools/board/npu_trace.py`）：它把每次 NPU launch
 | 55 | ROWOP：下一列的倒數（RECIP）和這一列的輸出重疊，ATTN_PRE 每次 110.9 K → 81.7 K cycles | — | — |
 | 56、57 | 105 MHz 時序：除法器每步拆兩拍、EX redirect PC 分開存、RAS、D-cache FSM one-hot、LSU queue、NPU 指令先存一拍 | 438 ms | 105 MHz / +0.022 ns |
 | 60 | LayerNorm：fused launch 執行時先建好下一個 launch | **437 ms** | 105 MHz / +0.022 ns |
+| 63 | NPU 的暫存器寫入回傳 `rs1 + rs2 + funct7`（和模板 stub 相同），Lab 選單 `a` 的 NPU stub 測試從 FAIL 變 PASS | 437 ms | 105 MHz / +0.075 ns |
 
-結果：5/5 PASS，45,940,678 cycles、437 ms，比 main 快 12.4%。乾淨 clone 的 WNS 是 +0.022 ns、
-WHS 是 +0.010 ns；LUT 56.7 K（89%）、BRAM 131.5/135、DSP 240/240。驗證項目：`compare_models` 100 筆隨機輸入
+結果：5/5 PASS，45,946,169 cycles、437 ms，比 main 快 12.4%。乾淨 clone 的 WNS 是 +0.075 ns、
+WHS 是 +0.005 ns；LUT 56.4 K（89%）、BRAM 131.5/135、DSP 240/240。驗證項目：`compare_models` 100 筆隨機輸入
 IDENTICAL、RERUN_OK、STRESS_MATCH、hw_sim 167/167。
 
 試過但沒留下來的（原因都在 NOTES）：

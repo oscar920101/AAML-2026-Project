@@ -5,10 +5,10 @@
 | | |
 |---|---|
 | Result | 5 / 5 public tests PASS (outputs identical to the golden values) |
-| Latency, 5 samples | **437 ms** (45,940,678 cycles at 105 MHz); baseline about 4,049 s |
-| Clock / timing | 105 MHz, WNS +0.022 ns, WHS +0.010 ns (fresh clone, unmodified `build_SoC.tcl`) |
+| Latency, 5 samples | **437 ms** (45,946,169 cycles at 105 MHz); baseline about 4,049 s |
+| Clock / timing | 105 MHz, WNS +0.075 ns, WHS +0.005 ns (fresh clone, unmodified `build_SoC.tcl`) |
 | How to run | the course flow, unchanged: `make prog`, then `make run`, menu `t` |
-| Resources | 56.7 K / 63.4 K LUT, 131.5 / 135 BRAM, 240 / 240 DSP (NPU: 28.0 K LUT, 236 DSP) |
+| Resources | 56.4 K / 63.4 K LUT, 131.5 / 135 BRAM, 240 / 240 DSP (NPU: 27.9 K LUT, 236 DSP) |
 
 - **NPU** (`Platform/hw/srcs/NPU.v`, `npu_*.v`), driven by the patched
   `batch_matmul.h` and `fully_connected.h` (`Platform/sw/tflm_patches/`):
@@ -218,9 +218,12 @@ Please specify any additional comment you want the TAs to know when grading your
     (was 300).
 - **NPU changes for 105 MHz:**
   - `NPU.v`: a CPU command is registered once inside the NPU before it
-    writes the NPU registers or starts an engine. `NPU_done` of register
-    writes and launches still comes in the same cycle; a status read takes
-    one more cycle.
+    writes the NPU registers or starts an engine. `NPU_done` of a launch
+    still comes in the same cycle; register writes and status reads answer
+    one cycle later. A register write (funct3 0) returns
+    `rs1 + rs2 + funct7`, the course stub's scalar compute, so the lab menu
+    test `a` ("NPU Scalar Compute", 100 + 200 + 5 = 305) passes; the driver
+    ignores the value.
   - `npu_ewise.v`: the read segment queue stores each stream's row address
     and element offset separately and adds them when the segment leaves
     the queue; LayerNorm dedup reads its r-value table one cycle early.
