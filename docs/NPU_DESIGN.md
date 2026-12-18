@@ -83,6 +83,10 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
   `1 START` launches op `f7` (1 GEMM, 2 EWISE, 3 ROWOP) and returns at once;
   `2 WAIT` blocks until the op finishes and returns its cycle count;
   `3 STATUS` returns the busy bit.
+  On branch `exp/paul-105` (105 MHz timing) the NPU registers each command
+  once before it writes a register or starts an engine. REGW and START
+  still answer (`NPU_done`) in the same cycle; STATUS answers one cycle
+  later.
 * The NPU reads and writes DDR directly. It invalidates the D-cache lines it
   writes through a dedicated non-AXI port, and the driver cleans the lines
   the NPU reads (Section 4).
@@ -264,6 +268,12 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
     read by SUM and one by OUT. A 125-column softmax row costs about 111
     cycles instead of 145 (SUM 32 + drain 5 + reciprocal 43 + OUT 63 in
     series before); ATTN_PRE 296 K → 228 K cycles per inference.
+  - RECIP overlaps OUT (branch `exp/paul-105`, round P6): a middle FSM
+    computes the next row's reciprocal while the back one writes this row's
+    outputs. Both use lane 0's multiplier, shared cycle by cycle, and each
+    OUT entry carries its row's max, scale and shift. ATTN_PRE 110.9 K →
+    81.7 K cycles per call on the board (hw_sim: 71.7 cycles a 125-column
+    row against OUT's 63).
 * ROWSUM writes one int32 sum per row. MEAN uses it; its float tail stays on
   the CPU.
 * Input remap (flag 5): the table read grows by 256 bytes G after E and S,
@@ -287,6 +297,12 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
   −5.5 tiles (111.5 → 106), no cycle changes. Larger shapes go to the CPU. Packed GEMM added about 8 K
   LUTs (wrap counters, wider row capture and drain FIFO) and 8 RAMB36
   (16 W banks).
+* Branch `exp/paul-105` runs at 105 MHz: WNS +0.022 ns (WHS +0.010 ns)
+  from a fresh clone with the unmodified `build_SoC.tcl` (two fresh-clone
+  builds of the same hardware gave the same result); 56.7 K LUT, 131.5 BRAM
+  tiles, 240 DSPs (NPU 28.0 K LUT). The worst path is the D-cache load-hit
+  check (`idx_fast_w0` → `idx_cpu_w*`). The changes that got it there are
+  listed in README ("for 105 MHz", "for 100 MHz, second set").
 * The submission runs at 95 MHz: WNS +0.119 ns (WHS +0.009 ns) with the
   course's unmodified `build_SoC.tcl` (which must not be changed), built
   from a fresh clone (twice, same result). Since round 49 (GEMM `P_OUTER`,

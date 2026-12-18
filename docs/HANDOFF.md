@@ -87,6 +87,37 @@ slack 會飄 ±0.3 ns，負 slack 會讓 BASIC 直接變 0，所以交 95 MHz。
 
 LAT_rank（最多 20 分）看各組 latency 排名；再優化就是為了這部分。
 
+### 分支 `exp/paul-105`：105 MHz、437 ms（尚未 merge 進 main）
+
+main 之後的優化放在這個分支（各輪細節見 `NOTES.md` 的 P1–P12），**還沒 merge 進 main**，
+要不要拿它交件由全組決定。
+
+| 項目 | 數值 |
+|---|---|
+| 正確性 | 5 / 5 golden PASS；`compare_models.sh 100` IDENTICAL |
+| Latency（5 筆總和） | **437 ms**（45,940,678 cycles），比 main 快約 12.4% |
+| Clock | 105 MHz |
+| WNS / WHS | +0.022 ns / +0.010 ns（乾淨 clone、未修改的 `build_SoC.tcl`；最差路徑是 D-cache load-hit 檢查 `idx_fast_w0` → `idx_cpu_w*`） |
+| 其他驗證 | RERUN_OK（燒一次連跑 4 次 `make run`）、STRESS_MATCH、hw_sim 167/167（STALL 0、1） |
+
+和 main 的差別：
+
+| 項目 | 內容 | 效果 |
+|---|---|---|
+| CPU／NPU 時序（P1、R1–R3） | EX 清除不再接分支比較結果（下一拍用 `kill_i` 變 bubble）、ALU 運算元一層 mux、EX redirect PC 分開存下一拍再選、RAS return redirect 只送一次、D-cache FSM one-hot、LDQ 指標縮成 8 bit；除法器每個 radix-4 步驟拆兩拍（每次除法 22 → 40 拍）；NPU 指令在 NPU 端先存一拍 | 95 → 105 MHz |
+| CPU／NPU 重疊（P3、P3b、P11） | NPU launch 在 START 後就返回，下一次要用 NPU 或碰到它的輸出時才 WAIT；LayerNorm 在 fused launch 執行時先建好下一個 launch | 約 −2% cycles |
+| NPU 寫入時的 D-cache 失效（P4） | CPU 執行中也能做，不必等到 WAIT | 約 −1% cycles |
+| ROWOP（R1） | 下一列的 RECIP 和這一列的輸出重疊 | ATTN_PRE 每次 −26% |
+
+**風險：** WNS 只有約 +0.02 ns。同一份程式從乾淨 clone build 結果是固定的，但換 Vivado
+版本或機器可能有 ±0.3 ns 的差異。95 MHz 的 main（+0.119 ns）比較保險；100 MHz 的
+P4 版本（463 ms，WNS +0.048 ns，本機分支 `exp/paul-coh`，未推上 GitHub）介於兩者之間。
+
+試過但沒留下來的：編譯參數（P2，都在 ±1% 雜訊內）、M = 1 的 FC 分一部分給 CPU 算
+（P5，CPU 每個 MAC 約 14 cycles，反而慢）、D-cache tag index 複製四份（P8b，WNS −0.051 ns）、
+EWISE LUT 預載（P12，LayerNorm 省 24 K，但搶走 FC 的讀取頻寬，淨效益約 0，WNS −0.065 ns）。
+110 MHz 不可行：約 60 條路徑的 slack 不到 0.433 ns，包含 D-cache load-hit 路徑。
+
 ### 接下來要做的事（截止 2026/12/24 10:00）
 
 | # | 事項 | 誰 | 必要？ |
