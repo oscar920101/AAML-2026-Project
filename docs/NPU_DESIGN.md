@@ -48,23 +48,24 @@ bit-exact with the golden outputs.
 | + LayerNorm row dedup in the NPU (EWISE `LN_DEDUP`) | 9.6 M | the fused first launch also numbers the distinct r and (m, r) and writes the row tables; no CPU dedup (round 47, 507 ms) |
 | + ROWOP two rows overlapped (front FSM sums row r + 1 while the back FSM does RECIP and OUT of row r) | 9.5 M | about 111 instead of 145 cycles per 125-wide softmax row; ATTN_PRE 296 K → 228 K cycles (round 48, 504 ms) |
 | + HEAD_BMM: W first and X under the compute, Y written back as whole lines (GEMM `P_OUTER`) | 9.5 M | HEAD_BMM 445 K → 358 K cycles per inference (round 49, 499 ms) |
+| + CPU/NPU timing to 105 MHz, CPU/NPU overlap (deferred NPU wait), ROWOP RECIP under OUT, early D-cache invalidation | 9.2 M | rounds 50–63 on branch exp/105mhz, merged 2026-12-19 (437 ms) |
 
 Full board run of the submission (8,000,000-byte arena, unmodified
-`build_SoC.tcl`, **95 MHz**, WNS +0.119 ns / WHS +0.009 ns, built from a
-fresh clone with `make prog`). An earlier version (round 27) met 100 MHz
-with +0.031 ns (64.3 M cycles, 0.643 s); 95 MHz was chosen for timing
-margin.
+`build_SoC.tcl`, **105 MHz**, WNS +0.075 ns / WHS +0.005 ns, built from a
+fresh clone with `make prog`; round 63). The round 49 version ran at 95 MHz
+(47.4 M cycles, 0.499 s, WNS +0.119 ns), kept for timing margin until the
+CPU timing fixes of rounds 50–57.
 
 | Samples | Result | Cycles |
 |---|---|---|
-| 0–4 | all PASS | 9.46 M, 9.41 M, 9.47 M, 9.52 M, 9.59 M |
-| Total | 5 / 5 PASS | **47.4 M** (0.499 s at 95 MHz) |
+| 0–4 | all PASS | 9.15 M, 9.12 M, 9.17 M, 9.22 M, 9.29 M |
+| Total | 5 / 5 PASS | **45.9 M** (0.437 s at 105 MHz) |
 
 Per-round history, including failed attempts, is in [`NOTES.md`](../NOTES.md).
 The rules for which files may change are in [`CLAUDE.md`](../CLAUDE.md).
 
 The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
-(about 4,049 s), so this is about 7,300x faster in wall-clock time.
+(about 4,049 s), so this is about 9,300x faster in wall-clock time.
 
 ## 1. Overview
 
