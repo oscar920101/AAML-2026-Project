@@ -222,8 +222,8 @@ struct GemmX {
   bool valid;
   // region A, written by a Y_XBANK GEMM: the NPU's column mask (npu_sparse.v)
   // describes it, "zero" being the value zp
-  bool mask = false;
-  int32_t zp = 0;
+  bool mask;
+  int32_t zp;
 };
 constexpr int kXA = 0, kXB = 1;   // X bank regions
 GemmX g_gemm_x[2] = {};
