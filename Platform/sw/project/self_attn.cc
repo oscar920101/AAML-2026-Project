@@ -398,6 +398,7 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
     f.w = W + h0 * D;
     f.y = Y; f.y_stride = (uint32_t)f.n;
     f.m = T; f.k = (h1 - h0) * D;
+    npu_next_y_tensor(node->outputs->data[0]);
     npu_defer_next();   // last launch (npu.h)
     npu_gemm(f);
   }

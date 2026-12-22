@@ -36,6 +36,8 @@
 //   with a constant row, e.g. a uniform attention's context:
 //     YS[n] = clamp8(MBQM((sum_t Y[t,n] << s) + add, mult, shift) + zp)
 //   s = flags[10:9], the rest in registers 18..22.
+//   NO_Y (flag 16384, packed): Y is not written to memory, only to the X
+//   banks and the Y_SUM row ("Outputs nobody reads from memory" below).
 //   STATUS after a GEMM has the smallest / largest Y it wrote.
 //   ACC_BIAS (flag 2048, packed, M = 1, with bias): no Y; the bias banks get
 //   bias[n] + sum_k instead. BIAS_KEEP (flag 4096, with flag 1): the bias is
@@ -88,6 +90,7 @@
 #define NPU_F_YXBANKB 128u  // Y also into X bank region B
 #define NPU_F_YSUM 256u     // the sum row (Y_SUM); s in bits 10:9
 #define NPU_F_YSUM_SHIFT(s) ((uint32_t)(s) << 9)
+#define NPU_F_NOY 16384u
 #define NPU_F_ACCBIAS 2048u
 #define NPU_F_BIASKEEP 4096u
 #define NPU_F_REF 8192u     // x - ref[k] instead of x + x_off (npu_ref_note)
@@ -182,6 +185,26 @@ void npu_pack_weights(const int8_t* w, int n, int k, int8_t* dst);
 const int8_t* npu_packed_weights(const int8_t* w);
 // Launch a GEMM and wait for it (handles D-cache maintenance).
 void npu_gemm(const NpuGemm& g);
+
+// Outputs nobody reads from memory. A tensor with exactly one reader, the next
+// node, does not have to be in memory if that node takes it from inside the
+// NPU. This follows from the graph alone, so it is decided in Prepare:
+//   npu_tensor_next_only(t)   MicroGraph, before Prepare: t has one reader, the
+//                             node after its producer
+//   npu_claim(t, how)         the reader's Prepare: Eval reads t only as
+//     NPU_SKIP_A                the SPARSE X in region A (FFN 2)
+//     NPU_SKIP_B                the LN engine's A in region B
+//     NPU_SKIP_SUM              its Y_SUM row (uniform attention)
+//   npu_next_y_tensor(t)      the producer's Eval: the next npu_gemm() makes t
+//                             (-1: forget it)
+// npu_gemm() then leaves Y out of memory if the launch does put it there.
+// host_sim fills such a Y's memory with a marker value (npu_model.cc).
+#define NPU_SKIP_A 1u
+#define NPU_SKIP_B 2u
+#define NPU_SKIP_SUM 4u
+void npu_tensor_next_only(int tensor);
+void npu_claim(int tensor, uint8_t how);
+void npu_next_y_tensor(int tensor);
 
 // Y_SUM requests. An attention kernel whose context is c0 * sum_t (V[t,n] +
 // v_off), requantized (a constant softmax row, c0 = 1 << s) asks in Prepare

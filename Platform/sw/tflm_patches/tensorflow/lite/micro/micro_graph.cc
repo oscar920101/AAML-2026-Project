@@ -94,6 +94,30 @@ TfLiteStatus MicroGraph::PrepareSubgraphs() {
        subgraph_idx++) {
     current_subgraph_index_ = subgraph_idx;
     uint32_t operators_size = NumSubgraphOperators(model_, subgraph_idx);
+    // [AAML final project] tell the NPU driver which node outputs have exactly
+    // one reader, the next node (npu.h, "Outputs nobody reads from memory")
+    if (subgraph_idx == 0) {
+      const auto* graph_outputs = subgraphs_->Get(0)->outputs();
+      auto* nodes = subgraph_allocations_[0].node_and_registrations;
+      for (size_t i = 0; i + 1 < operators_size; ++i) {
+        const TfLiteIntArray* outs = nodes[i].node.outputs;
+        for (int o = 0; o < outs->size; ++o) {
+          const int t = outs->data[o];
+          int reads = 0, next_reads = 0;
+          for (size_t j = 0; j < operators_size; ++j) {
+            const TfLiteIntArray* in = nodes[j].node.inputs;
+            for (int k = 0; k < in->size; ++k)
+              if (in->data[k] == t) {
+                ++reads;
+                next_reads += j == i + 1;
+              }
+          }
+          for (size_t k = 0; graph_outputs != nullptr && k < graph_outputs->size(); ++k)
+            reads += graph_outputs->Get(k) == t;
+          if (reads == 1 && next_reads == 1) npu_tensor_next_only(t);
+        }
+      }
+    }
     for (size_t i = 0; i < operators_size; ++i) {
       TfLiteNode* node =
           &(subgraph_allocations_[subgraph_idx].node_and_registrations[i].node);

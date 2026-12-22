@@ -496,6 +496,8 @@ static void emit_gemm(const Case& c, size_t ci, FILE* fc, FILE* fe,
 
     // reference result into a copy of the y region
     std::vector<uint8_t> yr(mem.begin() + yg, mem.begin() + yg + r_len);
+    std::vector<uint8_t> yv((size_t)c.m * c.n);
+    const bool noy = (xflags & 16384u) && !c.trans && wo == 0;   // NO_Y
     std::vector<int32_t> col(c.n, 0);
     int ymin = 127, ymax = -128;
     for (int t = 0; t < c.m; ++t)
@@ -515,7 +517,8 @@ static void emit_gemm(const Case& c, size_t ci, FILE* fc, FILE* fe,
         if (g_acc) { g_bbank.resize(c.n); g_bbank[n] = acc; continue; }
         int32_t v = npu_mbqm(acc, mult, shift) + zp;
         v = v < lo ? lo : (v > hi ? hi : v);
-        yr[8 + t * ys + n] = (uint8_t)v;
+        if (!noy) yr[8 + t * ys + n] = (uint8_t)v;
+        yv[(size_t)t * c.n + n] = (uint8_t)v;
         col[n] += v; ymin = std::min(ymin, v); ymax = std::max(ymax, v);
       }
     uint32_t regs[32] = {MEM_BASE + x, xs, MEM_BASE + w, ws, MEM_BASE + y, ys,
@@ -547,9 +550,7 @@ static void emit_gemm(const Case& c, size_t ci, FILE* fc, FILE* fe,
     fprintf(fc, "%08x\n%08x\n%08x\n", yg, r_len, 1u);
     for (uint8_t v : yr) fprintf(fe, "%02x\n", v);
     if (yout) {
-      yout->assign((size_t)c.m * c.n, 0);
-      for (int t = 0; t < c.m; ++t)
-        for (int n = 0; n < c.n; ++n) (*yout)[(size_t)t * c.n + n] = yr[8 + t * ys + n];
+      *yout = g_acc ? std::vector<uint8_t>((size_t)c.m * c.n, 0) : yv;
     }
     printf("case %zu: m=%d k=%d n=%d trans=%d bias=%d keep=%d xo=%d wo=%d shift=%d xflags=%u\n",
            ci, c.m, c.k, c.n, c.trans, c.bias, c.keep, xo, wo, shift, xflags);
@@ -793,6 +794,42 @@ static int gen_ref(FILE* fc, FILE* fe, std::uniform_int_distribution<int>& b8, i
   return n;
 }
 
+// ---------------------------------------------------------------------------
+// NO_Y: memory keeps its old contents (the testbench compares the whole
+// region), while the X banks, the Y_SUM row and STATUS get Y as before.
+// ---------------------------------------------------------------------------
+static int gen_noy(FILE* fc, FILE* fe, std::uniform_int_distribution<int>& b8, int base) {
+  int n = 0;
+  uint32_t px = 0, pxs = 0;
+  std::vector<uint8_t> y, y1, y2;
+  const uint32_t NY = 16384;
+  struct S { int m, n1, n2, plain; };
+  const S ss[] = {{125, 2048, 512, 0}, {125, 512, 256, 0}, {37, 256, 41, 0}, {1, 128, 64, 0}, {26, 96, 40, 1}};  // (K >= 25)
+  for (const S& t : ss) {
+    emit_ln({t.m, 512, 0, 0, false, true, false, 0, 0, 0, 0, 0, 0}, fc, fe, b8, &y); ++n;
+    // FFN 1-like: Y only in region A
+    int32_t zp = 0;
+    const SpOpt o1 = {true, 60, 30, &zp, false, 0, 2};
+    emit_gemm({t.m, 512, t.n1, false, true, 0, 0, 0, 0, 0, 0, 0, 1}, base + n, fc, fe, b8, px, pxs, &y,
+              0, 8 | 16 | NY, &y1, &o1); ++n;
+    // FFN 2-like on it: Y only in region B, then used from there
+    const SpOpt o2 = {false, 0, 0, nullptr, true, zp, 2};
+    emit_gemm({t.m, t.n1, t.n2, false, true, 0, 0, 0, 0, 0, 0, 0, 1}, base + n, fc, fe, b8, px, pxs, &y1,
+              0, 64 | 128 | NY, &y2, &o2); ++n;
+    emit_gemm({t.m, t.n2, 24, false, true, 0, 0, 0, 0, 0, 0, 0, 1}, base + n, fc, fe, b8, px, pxs, &y2,
+              0, 8, nullptr); ++n;
+    // only the Y_SUM row goes out (misaligned, odd N); then a normal Y again
+    g_ysum = n % 4;
+    emit_gemm({t.m, 512, 41, false, false, 0, 0, 3, 0, 0, 5, 0, 0}, base + n, fc, fe, b8, px, pxs, nullptr,
+              0, NY, nullptr); ++n;
+    g_ysum = -1;
+    // plain mode ignores the flag
+    emit_gemm({t.m, 64, 40, false, t.plain != 0, 0, 0, 0, 0, 0, 0, 0, 0}, base + n, fc, fe, b8, px, pxs, nullptr,
+              t.plain, t.plain ? NY : 0u, nullptr); ++n;
+  }
+  return n;
+}
+
 int main() {
   std::vector<Case> cases = {
       // m    k     n   trans  bias  xmis wmis ymis xpad wpad ypad
@@ -848,6 +885,7 @@ int main() {
   nc += gen_ffn(fc, fe, b8, 500);
   nc += gen_ysum(fc, fe, b8, 600);
   nc += gen_ref(fc, fe, b8, 700);
+  nc += gen_noy(fc, fe, b8, 800);
   fclose(fc);
   fclose(fe);
   FILE* fm = fopen("mem.hex", "w");

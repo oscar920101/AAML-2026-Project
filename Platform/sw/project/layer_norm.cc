@@ -223,6 +223,9 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
       MicroPrintf("[HASH] ln block %x", npu_debug_hash(blk, (kLnWords + kLnRefWords) * 4));
 #endif
       d->hw = blk;
+      // a (or b) from the GEMM before comes from X bank region B (npu_ln())
+      npu_claim(node->inputs->data[kX], NPU_SKIP_B);
+      npu_claim(node->inputs->data[kX + 1], NPU_SKIP_B);
     }
   }
 #endif

@@ -50,6 +50,10 @@
 //   emitter reads each finished row back in order (t, g) and re-cuts the
 //   bytes into aligned 8-byte segments (packer), which the writer merges into
 //   whole 32-byte lines. Y bytes and values are the same as without it.
+// NO_Y (flags[14], packed mode): Y is not written to memory, only to the X
+//   banks (Y_XBANK / Y_XBANK_B) and into the Y_SUM row, which still goes out.
+//   For a Y that is only read there: its 8..16-byte writes in between slow
+//   the W read stream down.
 // Y_SUM (flags[8], packed mode only): one more output row per op,
 //     YS[n] = clamp8(MBQM((sum_t Y[t,n]) << flags[10:9] + ys_add, ys_mult, ys_shift) + ys_zp),
 //   the product of Y with a constant row (a uniform attention's context). The
@@ -182,6 +186,7 @@ module npu_gemm (
     reg        rf;         // REF
     reg        sk;         // the k come from the scanner: SPARSE or REF
     reg        ab;         // ACC_BIAS
+    reg        ny;         // NO_Y: Y only to the X bank / the Y_SUM row
     reg        ys;         // Y_SUM
     reg [ 1:0] ys_ps;      // ... shift of the sums
     reg [ 5:0] ys_ls, ys_rs;
@@ -1007,7 +1012,7 @@ module npu_gemm (
             if (cap2_v) df_wp <= df_wp + 7'd1;
             // (P_OUTER: the drain does not write to the writer, the packer does)
             if (!po)
-                inflight <= inflight + ((do_pop && d_keep && !ab) ? d_nseg[3:0] : ys_feed ? h_nseg[3:0] : 4'd0)
+                inflight <= inflight + ((do_pop && d_keep && !ab && !ny) ? d_nseg[3:0] : ys_feed ? h_nseg[3:0] : 4'd0)
                                      - (seg_valid ? 4'd1 : 4'd0);
             if (start) begin
                 df_wp <= 0; df_rp <= 0;
@@ -1464,7 +1469,7 @@ module npu_gemm (
                     pw_bi <= mq_bi[mq_rp];
                     pw_lg <= mq_lg[mq_rp];
                     pw_d  <= {q1, q0, col};
-                end else if (!ab) begin
+                end else if (!ab && (!ny || h_ys)) begin
                     seg_valid  <= 1'b1;
                     seg_addr   <= mq_addr[mq_rp];
                     seg_nbytes <= mq_nb[mq_rp];
@@ -1492,7 +1497,7 @@ module npu_gemm (
             has_bias <= 0; wtrans <= 0; pk <= 0; M <= 0; K <= 0; N <= 0; KW <= 0; NG <= 0;
             NWT <= 0; NP <= 0; GW <= 0; last_nc <= 0; ls <= 0; rs <= 0; xo <= 0; wo <= 0;
             xrb <= 1'b0; yxb <= 1'b0; po <= 1'b0; sp <= 1'b0; rf <= 1'b0; sk <= 1'b0; yxc <= 1'b0; yx0 <= 0;
-            ab <= 1'b0; ys <= 1'b0; ys_ps <= 0; ys_ls <= 0; ys_rs <= 0;
+            ab <= 1'b0; ny <= 1'b0; ys <= 1'b0; ys_ps <= 0; ys_ls <= 0; ys_rs <= 0;
         end else begin
             done <= 1'b0;
             if (start) begin
@@ -1525,6 +1530,7 @@ module npu_gemm (
                 sk  <= sp_in || rf_in;
                 po  <= po_in;
                 ab    <= cfg_flags[11] && pk_in;
+                ny    <= cfg_flags[14] && pk_in;
                 ys    <= cfg_flags[8] && pk_in;
                 ys_ps <= cfg_flags[10:9];
                 ys_ls <= $signed(cfg_ys_shift) > 0 ? cfg_ys_shift[5:0] : 6'd0;

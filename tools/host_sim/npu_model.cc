@@ -22,17 +22,17 @@ uint64_t g_ops = 0;
 // launch counts, printed at exit when NPU_MODEL_STATS is set
 uint64_t g_gemms = 0, g_gemm_keeps = 0, g_gemm_keeps_b = 0, g_gemm_yxbank = 0, g_gemm_yxbankb = 0,
          g_gemm_sparse = 0, g_lns = 0, g_ln_abank = 0, g_ln_bbank = 0, g_gemm_ysum = 0,
-         g_gemm_ref = 0;
+         g_gemm_ref = 0, g_gemm_noy = 0;
 struct StatsAtExit {
   ~StatsAtExit() {
     if (getenv("NPU_MODEL_STATS"))
       fprintf(stderr,
               "NPU model: %llu GEMMs (%llu X_KEEP, %llu of them from region B; Y_XBANK %llu, "
-              "Y_XBANK_B %llu, SPARSE %llu, Y_SUM %llu, REF %llu), %llu LNs (A bank %llu, B bank %llu)\n",
+              "Y_XBANK_B %llu, SPARSE %llu, Y_SUM %llu, REF %llu, NO_Y %llu), %llu LNs (A bank %llu, B bank %llu)\n",
               (unsigned long long)g_gemms, (unsigned long long)g_gemm_keeps,
               (unsigned long long)g_gemm_keeps_b, (unsigned long long)g_gemm_yxbank,
               (unsigned long long)g_gemm_yxbankb, (unsigned long long)g_gemm_sparse,
-              (unsigned long long)g_gemm_ysum, (unsigned long long)g_gemm_ref,
+              (unsigned long long)g_gemm_ysum, (unsigned long long)g_gemm_ref, (unsigned long long)g_gemm_noy,
               (unsigned long long)g_lns, (unsigned long long)g_ln_abank,
               (unsigned long long)g_ln_bbank);
   }
@@ -75,7 +75,7 @@ void run_gemm() {
   const int8_t* w = (const int8_t*)regs[NPU_R_W_ADDR];
   const uint32_t ws = (uint32_t)regs[NPU_R_W_STRIDE];
   int8_t* y = (int8_t*)regs[NPU_R_Y_ADDR];
-  const uint32_t ys = (uint32_t)regs[NPU_R_Y_STRIDE];
+  uint32_t ys = (uint32_t)regs[NPU_R_Y_STRIDE];
   const int32_t* bias = (const int32_t*)regs[NPU_R_B_ADDR];
   const uint32_t flags = (uint32_t)regs[NPU_R_FLAGS];
   const int M = R32(NPU_R_M), K = R32(NPU_R_K), N = R32(NPU_R_N);
@@ -136,6 +136,19 @@ void run_gemm() {
   } else {
     if (ab) { fprintf(stderr, "NPU model: ACC_BIAS without bias\n"); abort(); }
     if (flags & NPU_F_POUTER) g_bias.clear();   // the pass buffer
+  }
+  // NO_Y: Y goes to a buffer; its memory gets a marker value here, so that
+  // anything that does read it gives wrong results in the host simulation
+  // (with the co-simulation the memory must stay as the RTL leaves it)
+  std::vector<int8_t> ybuf;
+  if ((flags & NPU_F_NOY) && pk && !ab) {
+    ++g_gemm_noy;
+#ifndef NPU_COSIM
+    for (int t = 0; t < M; ++t) memset(y + (size_t)t * ys, 0x55, N);
+#endif
+    ybuf.resize((size_t)M * N);
+    y = ybuf.data();
+    ys = N;
   }
   g_ymin = 127; g_ymax = -128;
   const std::vector<int8_t> refv = g_ref;

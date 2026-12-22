@@ -295,6 +295,26 @@ YsumSlot* ysum_of(const NpuGemm& g) {
 
 }  // namespace
 
+// Outputs nobody reads from memory (npu.h): bit 7 = one reader, the next node
+namespace {
+constexpr int kMaxTensors = 1024;
+uint8_t g_skip[kMaxTensors];
+uint8_t g_next_skip = 0;
+}  // namespace
+
+void npu_tensor_next_only(int tensor) {
+  if (tensor >= 0 && tensor < kMaxTensors) g_skip[tensor] |= 0x80;
+}
+void npu_claim(int tensor, uint8_t how) {
+  if (tensor >= 0 && tensor < kMaxTensors) g_skip[tensor] |= how;
+}
+void npu_next_y_tensor(int tensor) {
+  g_next_skip = 0;
+#ifndef NPU_DISABLE_NOY
+  if (tensor >= 0 && tensor < kMaxTensors && (g_skip[tensor] & 0x80)) g_next_skip = g_skip[tensor] & 0x7F;
+#endif
+}
+
 void npu_fc_note(int tensor, const int8_t* w) {
   int i = 0;
   while (i < g_num_fcs && g_fcs[i].tensor != tensor) ++i;
@@ -538,7 +558,14 @@ void npu_gemm(const NpuGemm& g) {
                          (y_xbank_b ? NPU_F_YXBANKB : 0u) | (rb ? NPU_F_REF : 0u);
   // Y_SUM: the row an attention kernel asked for (npu_ysum_request)
   YsumSlot* const ys = !g.w_trans && g.w_off == 0 ? ysum_of(g) : nullptr;
-  const uint32_t ys_flags = ys ? NPU_F_YSUM | NPU_F_YSUM_SHIFT(ys->r.s) : 0u;
+  // NO_Y: its only reader takes Y from where this launch puts it
+  const uint8_t y_skip = g_next_skip;
+  g_next_skip = 0;
+  const bool no_y = !g.acc_bias && !g.w_trans && g.w_off == 0 &&
+                    (((y_skip & NPU_SKIP_A) && y_xbank && g.n % 16 == 0) ||
+                     ((y_skip & NPU_SKIP_B) && y_xbank_b) || ((y_skip & NPU_SKIP_SUM) && ys));
+  const uint32_t ys_flags = (ys ? NPU_F_YSUM | NPU_F_YSUM_SHIFT(ys->r.s) : 0u) |
+                            (no_y ? NPU_F_NOY : 0u);
   npu_sync();
   if (ys) {
     NPU_REGW(18, ys->r.y, ys->r.add);
@@ -576,7 +603,7 @@ void npu_gemm(const NpuGemm& g) {
   if (y_xbank_b)
     g_gemm_x[kXB] = {(const int8_t*)g.y, g.y_stride, g_npu_cpu_epoch, g.m, g.n, true};
   if (inval_after) npu_cache_inval(g.y, y_len);
-  else add_clean(g.y, y_len);
+  else if (!no_y) add_clean(g.y, y_len);
   uint64_t t3 = perf_get_mcycle64();
   if (!g_npu_pending) g_npu_busy_cycles += t2 - t1;
   g_npu_cache_cycles += (t1 - t0) + (t3 - t2);

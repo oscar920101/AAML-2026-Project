@@ -192,6 +192,7 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
     y.add = (d->T * d->v_off) * (1 << s);
     y.mult = d->mult; y.shift = d->shift; y.zp = d->out_zp;
     d->ysum = npu_ysum_request(node->inputs->data[0], y);
+    if (d->ysum >= 0) npu_claim(node->inputs->data[0], NPU_SKIP_SUM);
   }
 
   mc->DeallocateTempTfLiteTensor(v);

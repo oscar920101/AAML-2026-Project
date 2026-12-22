@@ -84,6 +84,8 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
       TF_LITE_ENSURE(context, p != nullptr);
       p += -reinterpret_cast<uintptr_t>(p) & 63;
       npu_pack_weights(w, n, k, reinterpret_cast<int8_t*>(p));
+      // the input then comes from the X banks (FFN 1's Y_XBANK output)
+      npu_claim(node->inputs->data[kFullyConnectedInputTensor], NPU_SKIP_A);
     }
   }
 
@@ -157,6 +159,7 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
     case kTfLiteInt8: {
       switch (filter->type) {
         case kTfLiteInt8: {
+          npu_next_y_tensor(node->outputs->data[kFullyConnectedOutputTensor]);
           tflite::reference_integer_ops::FullyConnected(
               FullyConnectedParamsQuantized(data),
               tflite::micro::GetTensorShape(input),
@@ -167,6 +170,7 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
               tflite::micro::GetOptionalTensorData<int32_t>(bias),
               tflite::micro::GetTensorShape(output),
               tflite::micro::GetTensorData<int8_t>(output));
+          npu_next_y_tensor(-1);
           break;
         }
         case kTfLiteInt4: {
