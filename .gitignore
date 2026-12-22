@@ -12,3 +12,4 @@ vivado*.log
 tools/host_sim/build.log
 tools/hw_sim/vl/build/
 tools/hw_sim/dcache_eq/build/
+tools/hw_sim/build_par/

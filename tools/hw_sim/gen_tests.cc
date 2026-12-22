@@ -5,6 +5,7 @@
 //   mem.hex   initial memory image (byte per entry, "@addr" sparse format)
 //   cfg.hex   per case: 32 NPU registers + y_region_off + y_region_len + op (32-bit)
 //   exp.hex   expected y regions, concatenated (byte per entry)
+//   mem32.hex, exp32.hex   the same, 32 bytes per entry (tb_npu.v)
 //   ncases.txt number of cases (run.sh hands it to the TB as NCASES)
 // Memory offsets are relative to MEM_BASE (0x60000000) in the TB.
 // =============================================================================
@@ -894,6 +895,32 @@ int main() {
       fprintf(fm, "@%x %02x\n", i, mem[i]);
     }
   fclose(fm);
+  // the same two images with 32 bytes per entry for tb_npu.v (byte 0 last;
+  // bytes nobody set stay xx)
+  fm = fopen("mem32.hex", "w");
+  for (uint32_t l = 0; l < brk_off && l < MEM_SIZE; l += 32) {
+    bool any = false;
+    for (int b = 0; b < 32; ++b) any |= used[l + b];
+    if (!any) continue;
+    fprintf(fm, "@%x ", l / 32);
+    for (int b = 31; b >= 0; --b)
+      if (used[l + b]) fprintf(fm, "%02x", mem[l + b]); else fprintf(fm, "xx");
+    fprintf(fm, "\n");
+  }
+  fclose(fm);
+  FILE* fi = fopen("exp.hex", "r");
+  fm = fopen("exp32.hex", "w");
+  for (bool more = true; more;) {
+    char h[32][4];
+    int k = 0;
+    while (k < 32 && fscanf(fi, "%2s", h[k]) == 1) ++k;
+    more = k == 32;
+    if (!k) break;
+    for (int b = 31; b >= 0; --b) fprintf(fm, "%s", b < k ? h[b] : "xx");
+    fprintf(fm, "\n");
+  }
+  fclose(fm);
+  fclose(fi);
   printf("ncases=%d mem_used=%u\n", nc, brk_off);
   FILE* fn = fopen("ncases.txt", "w");  // run.sh passes it to the TB
   fprintf(fn, "%d\n", nc);

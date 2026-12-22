@@ -1,7 +1,7 @@
 `timescale 1ns / 1ps
 // =============================================================================
 // tb_npu.v -- NPU testbench with a randomized AXI4 memory model
-// Inputs (from gen_tests): mem.hex, cfg.hex, exp.hex
+// Inputs (from gen_tests): mem32.hex, cfg.hex, exp32.hex
 // =============================================================================
 module tb_npu;
     parameter NCASES   = 24;     // set by run.sh from gen_tests' ncases.txt
@@ -50,9 +50,13 @@ module tb_npu;
         .M_AXI_RVALID(rvalid), .M_AXI_RREADY(rready)
     );
 
-    reg [7:0]  mem [0:MEM_SIZE-1];
+    // 32 bytes per element: xsim needs about 56 bytes per array element, so a
+    // byte array of 64 MB took 4.7 GB. Bytes gen_tests never set stay X.
+    reg [255:0] mem [0:MEM_SIZE/32-1];
     reg [31:0] cfg [0:NCASES*35-1];
-    reg [7:0]  expv [0:EXP_SIZE-1];
+    reg [255:0] expv [0:EXP_SIZE/32-1];
+    function [7:0] memb; input [31:0] a; memb = mem[a >> 5][8*(a & 31) +: 8]; endfunction
+    function [7:0] expb; input [31:0] a; expb = expv[a >> 5][8*(a & 31) +: 8]; endfunction
     integer errors = 0;
 
     function [31:0] off; input [31:0] a; off = a & (MEM_SIZE - 1); endfunction
@@ -83,8 +87,9 @@ module tb_npu;
             rvalid <= 0;
         end
     end
-    always @(*) begin
-        rdata = {mem[off(r_addr)+3], mem[off(r_addr)+2], mem[off(r_addr)+1], mem[off(r_addr)]};
+    // not always @(*): that makes xsim watch every element of mem (slow). negedge: picks up a write to the word that is waiting.
+    always @(negedge clk or r_addr or r_left) begin
+        rdata = mem[off(r_addr) >> 5][8*(r_addr & 28) +: 32];
         rlast = (r_left == 1);
     end
 
@@ -93,12 +98,12 @@ module tb_npu;
     // records the line; every AXI write burst must only touch lines that
     // were invalidated earlier in the same case.
     localparam NLINES = MEM_SIZE / 32;
-    reg inv_done [0:NLINES-1];
+    reg [255:0] inv_done [0:NLINES/256-1];
     integer coh_reqs = 0, li, l_lo, l_hi;
     always @(posedge clk) begin
         coh_ack <= coh_req && !coh_ack && (STALL ? (($random & 3) == 0) : 1);
         if (coh_req && coh_ack) begin
-            inv_done[coh_line & (NLINES - 1)] = 1'b1;   // line within MEM_SIZE
+            inv_done[(coh_line & (NLINES - 1)) >> 8][coh_line & 255] = 1'b1;   // line within MEM_SIZE
             coh_reqs = coh_reqs + 1;
         end
     end
@@ -108,7 +113,7 @@ module tb_npu;
             l_hi = (off(awaddr) + 4 * awlen + 3) >> 5;
             if (l_hi >= NLINES) l_hi = NLINES - 1;
             for (li = l_lo; li <= l_hi; li = li + 1)
-                if (!inv_done[li]) begin
+                if (inv_done[li >> 8][li & 255] !== 1'b1) begin
                     $display("ERROR: write to line %0d (addr %h) before its invalidation", li, awaddr);
                     errors = errors + 1;
                 end
@@ -134,7 +139,7 @@ module tb_npu;
         if (wvalid && wready) begin
             if (!w_busy) begin $display("ERROR: W beat without AW"); errors = errors + 1; end
             for (bi = 0; bi < 4; bi = bi + 1)
-                if (wstrb[bi]) mem[off(w_addr) + bi] = wdata[8*bi +: 8];
+                if (wstrb[bi]) mem[off(w_addr) >> 5][8*((w_addr & 28) + bi) +: 8] = wdata[8*bi +: 8];
             if (wlast != (w_left == 1)) begin $display("ERROR: WLAST mismatch"); errors = errors + 1; end
             w_addr = w_addr + 4; w_left = w_left - 1;
             if (w_left == 0) begin w_busy = 0; b_pend = b_pend + 1; end
@@ -161,15 +166,22 @@ module tb_npu;
 
     integer c, i, eoff, yoff, ylen, bad, r;
     reg [31:0] res, st;
+    reg [7:0] got_b, exp_b;
+    // +FIRST=a +LAST=b: only cases a..b (default: all)
+    integer first = 0, last = NCASES - 1;
     initial begin
-        $readmemh("mem.hex", mem);
+        if ($value$plusargs("FIRST=%d", first)) ;
+        if ($value$plusargs("LAST=%d", last)) ;
+        $readmemh("mem32.hex", mem);
         $readmemh("cfg.hex", cfg);
-        $readmemh("exp.hex", expv);
+        $readmemh("exp32.hex", expv);
         repeat (5) @(posedge clk);
         rst_n = 1;
         repeat (5) @(posedge clk);
         eoff = 0;
-        for (c = 0; c < NCASES; c = c + 1) begin
+        for (c = 0; c < NCASES; c = c + 1)
+          if (c < first || c > last) eoff = eoff + cfg[c*35 + 33];
+          else begin
             for (r = 0; r < 32; r = r + 2) begin
                 cmd(0, r, cfg[c*35 + r], cfg[c*35 + r + 1], res);
                 // REGW returns rs1 + rs2 + funct7 (the course stub's compute)
@@ -178,7 +190,7 @@ module tb_npu;
                     errors = errors + 1;
                 end
             end
-            for (i = 0; i < NLINES; i = i + 1) inv_done[i] = 1'b0;
+            for (i = 0; i < NLINES / 256; i = i + 1) inv_done[i] = 256'd0;
             coh_reqs = 0;
             cmd(1, cfg[c*35 + 34], 0, 0, res);
             cmd(2, 0, 0, 0, res);
@@ -191,11 +203,14 @@ module tb_npu;
                 $display("  case %0d STATUS %h exp %h", c, st, cfg[c*35 + 30]);
                 bad = bad + 1;
             end
-            for (i = 0; i < ylen; i = i + 1)
-                if (mem[yoff + i] !== expv[eoff + i]) begin
-                    if (bad < 8) $display("  case %0d mismatch @%0d: got %h exp %h", c, i, mem[yoff + i], expv[eoff + i]);
+            for (i = 0; i < ylen; i = i + 1) begin
+                got_b = memb(yoff + i);
+                exp_b = expb(eoff + i);
+                if (got_b !== exp_b) begin
+                    if (bad < 8) $display("  case %0d mismatch @%0d: got %h exp %h", c, i, got_b, exp_b);
                     bad = bad + 1;
                 end
+            end
             $display("case %0d: op=%0d M=%0d K=%0d N=%0d flags=%0d cycles=%0d mismatches=%0d coh_lines=%0d",
                      c, cfg[c*35+34], cfg[c*35+8], cfg[c*35+9], cfg[c*35+10], cfg[c*35+7], res, bad,
                      coh_reqs);
