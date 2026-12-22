@@ -20,7 +20,6 @@ limitations under the License.
 #include "tensorflow/lite/micro/kernels/kernel_util.h"
 #include "tensorflow/lite/micro/micro_context.h"
 #include "tensorflow/lite/micro/micro_log.h"
-#include "npu_tflm.h"
 #include "op_params.h"
 
 namespace tflite {
@@ -92,8 +91,6 @@ TfLiteStatus SquaredDifferencePrepare(TfLiteContext* context,
     // parameter code shared with the fused LayerNorm op (op_params.cc)
     SquaredDifferenceOpParams(QuantOf(input1), QuantOf(input2), QuantOf(output),
                               &data->arithmetic_params);
-    // build the NPU LUTs ahead of the first Invoke
-    npu_binary_prewarm(NPU_BIN_SQD, data->arithmetic_params);
   }
 
   data->requires_broadcast = !HaveSameShapes(input1, input2);
@@ -170,14 +167,6 @@ TfLiteStatus SquaredDifferenceEval(TfLiteContext* context, TfLiteNode* node) {
   } else if (output->type == kTfLiteInt32) {
     EvalSquaredDifference<int32_t>(context, node, data, input1, input2, output);
   } else if (output->type == kTfLiteInt8) {
-    if (npu_binary_int8(NPU_BIN_SQD, data->arithmetic_params,
-                        tflite::micro::GetTensorShape(input1),
-                        tflite::micro::GetTensorData<int8_t>(input1),
-                        tflite::micro::GetTensorShape(input2),
-                        tflite::micro::GetTensorData<int8_t>(input2),
-                        tflite::micro::GetTensorShape(output),
-                        tflite::micro::GetTensorData<int8_t>(output)))
-      return kTfLiteOk;
     EvalQuantizedSquaredDifference<int8_t>(context, node, data, input1, input2,
                                            output);
   } else {

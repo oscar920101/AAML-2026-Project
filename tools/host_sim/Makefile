@@ -12,7 +12,7 @@ OBJ    := $(B)/obj
 CXX    := g++
 CC     := gcc
 DEFS   := -DHOST_SIM -DTFLM_MODEL_ENABLED=1 -DMODEL_NAME=\"bert_medium_int8.tflite\" \
-          -DTENSOR_ARENA_SIZE=8388608
+          -DTENSOR_ARENA_SIZE=18000000
 OPT    ?= -O2
 CFLAGS_COMMON := $(OPT) -g -ffunction-sections -fdata-sections -MMD -MP -w $(DEFS)
 CXXFLAGS := $(CFLAGS_COMMON) -std=c++17 -fno-rtti -fno-exceptions -fpermissive
@@ -75,6 +75,22 @@ $(B)/libtflm.a: $(TFLM_OBJS)
 $(B)/host_sim: $(APP_OBJS) $(OBJ)/model_data.o $(B)/libtflm.a
 	$(CXX) -o $@ $(APP_OBJS) $(OBJ)/model_data.o $(B)/libtflm.a -Wl,--gc-sections -lm
 
+# host_sim with every NPU launch also run on the Verilated RTL (rtl_cosim.cc):
+#   make cosim && HOST_SAMPLE=0 ./build/host_cosim
+HW   := $(ROOT)/Platform/hw/srcs
+VLR  := $(shell verilator --getenv VERILATOR_ROOT 2>/dev/null)
+VLIB := $(B)/vl/VNPU__ALL.a
+$(VLIB): $(wildcard $(HW)/npu_*.v) $(HW)/NPU.v ../hw_sim/vl/dsp48e1_stub.v
+	verilator --cc --build -O3 --x-assign fast -Wno-fatal -Wno-lint -Wno-TIMESCALEMOD -CFLAGS "-O2" \
+	  --top-module NPU --Mdir $(B)/vl $^ > $(B)/vl.log 2>&1
+$(B)/host_cosim: all $(VLIB) rtl_cosim.cc npu_model.cc
+	$(CXX) $(CXXFLAGS) -DNPU_COSIM $(INC) -c npu_model.cc -o $(OBJ)/npu_model_cosim.o
+	$(CXX) -O2 -std=c++17 -w -I$(B)/vl -I$(VLR)/include -I$(SW)/project -I$(SW)/app -c rtl_cosim.cc -o $(OBJ)/rtl_cosim.o
+	$(CXX) -O2 -w -I$(VLR)/include -c $(VLR)/include/verilated.cpp -o $(OBJ)/verilated.o
+	$(CXX) -no-pie -o $@ $(filter-out %/npu_model.o,$(APP_OBJS)) $(OBJ)/npu_model_cosim.o $(OBJ)/rtl_cosim.o \
+	  $(OBJ)/verilated.o $(VLIB) $(OBJ)/model_data.o $(B)/libtflm.a -Wl,--gc-sections -lm
+cosim: $(B)/host_cosim
+
 run: all
 	./$(B)/host_sim
 
@@ -85,4 +101,4 @@ clean:
 	rm -rf $(B)
 
 -include $(shell find $(OBJ) -name "*.d" 2>/dev/null)
-.PHONY: all run prof clean
+.PHONY: all cosim run prof clean

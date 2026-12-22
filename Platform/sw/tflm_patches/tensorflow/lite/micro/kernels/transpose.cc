@@ -19,7 +19,6 @@ limitations under the License.
 #include "tensorflow/lite/kernels/internal/types.h"
 #include "tensorflow/lite/kernels/kernel_util.h"
 #include "tensorflow/lite/micro/kernels/kernel_util.h"
-#include "npu_tflm.h"
 #include "tensorflow/lite/micro/micro_log.h"
 
 #include <string.h>
@@ -90,11 +89,6 @@ bool TransposeRowsInt8(const TransposeParams& params, const RuntimeShape& in_sha
   const int n = params.perm_count;
   if (n < 2 || n > 6 || in_shape.DimensionsCount() != n || params.perm[n - 1] != n - 1)
     return false;
-  {
-    int perm[6], dims[6];
-    for (int i = 0; i < n; ++i) { perm[i] = params.perm[i]; dims[i] = in_shape.Dims(i); }
-    if (npu_transpose_rows_int8(perm, n, dims, in, out)) return true;
-  }
   int in_stride[6];
   int s = 1;
   for (int i = n - 1; i >= 0; --i) {

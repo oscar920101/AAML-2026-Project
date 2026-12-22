@@ -113,8 +113,8 @@ void OpCycleProfiler::Print() const {
   printf("\n");
   npu_trace_print();
 #endif
-  printf("\n[PROF] npu_ewise calls=%u fallbacks=%u\n", (unsigned)g_npu_ew_calls,
-         (unsigned)g_npu_ew_fallbacks);
+  printf("\n[PROF] npu_ln calls=%u fallbacks=%u\n", (unsigned)g_npu_ln_calls,
+         (unsigned)g_npu_ln_fallbacks);
 #ifdef OP_PROFILE_TRACE
   printf("[TRACE] node op cycles npu cache\n");
   for (int i = 0; i < ntrace_; ++i) {

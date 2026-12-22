@@ -18,15 +18,23 @@
 // X_KEEP (flags[2]): X is not read; the X banks still hold the previous
 //   GEMM's X, which the driver guarantees has the same M, K and contents
 //   (consecutive FULLY_CONNECTEDs on one input, e.g. Q / K / V), or that
-//   EWISE wrote there (ext_xb_*, chain mode flags[11]: the LayerNorm output).
+//   the LayerNorm engine wrote there (ext_xb_*).
 // X_REGB (flags[3], only with X_KEEP): X is read from region B of the X
-//   banks (words 3072.., where an EWISE chain with X_BANK_B wrote it) instead
+//   banks (words 3072.., where the LayerNorm engine wrote it) instead
 //   of region A (words 0..2559, where X loads go).
 // Y_XBANK (flags[4], only with X_REGB, packed mode): every segment of Y also
 //   goes into region A in the layout a GEMM with M = M, K = N loads (row t in
 //   bank t % 25 at (t / 25) * ceil(N/4) + n / 4), so a following GEMM on
 //   X = Y can use X_KEEP (FFN 1 -> FFN 2). Y is still written as usual.
 //   The driver uses it only when ceil(M/25) * ceil(N/4) <= 2560.
+// Y_XBANK_B (flags[7], packed mode, not with X_REGB): the same into region B
+//   (ceil(M/25) * ceil(N/4) <= 1024), for the LayerNorm engine (npu_ln.v).
+// SPARSE (flags[6], packed mode, only with X_KEEP after a Y_XBANK GEMM whose
+//   Y is this X, and with x_off = -zp of that GEMM): columns k whose X is the
+//   zero point in all 25 rows of a pass are skipped, and only the W columns
+//   some pass uses are loaded (npu_sparse.v). W then has another layout:
+//   byte (g * W_STRIDE) + 16 * k + c = W(16g + c, k), N a multiple of 16.
+//   Tiles take one cycle per used k (at least 25).
 // P_OUTER (flags[5], only plain mode without bias or X_KEEP; ignored
 //   otherwise; the driver also needs N <= 128 and NG * KW <= 1024):
 //   W is loaded first and kept whole (group g at g*KW, as in trans mode),
@@ -79,6 +87,7 @@ module npu_gemm (
     input      [31:0] cfg_zp,
     input      [31:0] cfg_act_min,
     input      [31:0] cfg_act_max,
+    input      [ 3:0] cfg_gap,       // SPARSE run list: longest hole loaded
     // read engine
     output reg        rq_valid,
     input             rq_ready,
@@ -96,11 +105,18 @@ module npu_gemm (
     output reg [63:0] seg_data,
     input      [ 3:0] seg_space,
     input             wr_idle,
-    // X bank writes from EWISE (only while the GEMM is idle)
+    // X bank writes and reads by the LayerNorm engine (only while the GEMM is
+    // idle). A read (bank, word) enters every cycle at most; its data comes
+    // back in order, a fixed 27 cycles later (see "X bank reads" below).
     input             ext_xb_v,
     input      [ 4:0] ext_xb_bank,
     input      [11:0] ext_xb_wa,
-    input      [31:0] ext_xb_wd
+    input      [31:0] ext_xb_wd,
+    input             ext_rd_v,
+    input      [ 4:0] ext_rd_bank,
+    input      [11:0] ext_rd_ra,
+    output            ext_rq_v,
+    output     [31:0] ext_rq
 );
     localparam R = 25;
     localparam C = 8;             // DSP columns
@@ -129,6 +145,9 @@ module npu_gemm (
     reg [ 8:0] xo, wo;     // offsets (9-bit signed)
     reg        xrb;        // X_REGB: X from region B
     reg        yxb;        // Y_XBANK: Y also into region A
+    reg        yxc;        // Y_XBANK or Y_XBANK_B: Y also into the X banks
+    reg [11:0] yx0;        // ... from this word on
+    reg        sp;         // SPARSE
     reg        po;         // P_OUTER: pass-outer order, pass buffer, packer
 
     wire [12:0] n_in = cfg_n[12:0];
@@ -138,12 +157,16 @@ module npu_gemm (
     wire        po_in = cfg_flags[5] && !pk_in && !cfg_flags[0] && !cfg_flags[2] &&
                         (n_in <= 13'd128);   // pass buffer entry: g < 16
     wire        xrb_in = cfg_flags[3] && cfg_flags[2];
+    wire        sp_in  = cfg_flags[6] && cfg_flags[2] && pk_in;
+    wire        yxb_in = cfg_flags[4] && xrb_in && pk_in;
+    wire        yxbb_in = cfg_flags[7] && !xrb_in && pk_in;
     wire [11:0] xb0_in = xrb_in ? 12'd3072 : 12'd0;   // X read base
 
     // ------------------------------------------------------------------
     // request generator
     // ------------------------------------------------------------------
-    localparam RQ_IDLE = 3'd0, RQ_BIAS = 3'd1, RQ_X = 3'd2, RQ_W = 3'd3, RQ_WT = 3'd4, RQ_DONE = 3'd5;
+    localparam RQ_IDLE = 3'd0, RQ_BIAS = 3'd1, RQ_X = 3'd2, RQ_W = 3'd3, RQ_WT = 3'd4, RQ_DONE = 3'd5,
+               RQ_SW = 3'd6;
     reg [ 2:0] rqs;
     reg [11:0] rq_cnt;     // rows (X), k (WT)
     reg [ 9:0] rq_g;       // group (W)
@@ -157,6 +180,13 @@ module npu_gemm (
     reg        rq_xph;     // 0: X pass 0 (then W), 1: the rest of X
     reg [31:0] rq_xsave;   // X pointer to resume at after W
 
+    // SPARSE: one request per run of used columns, the same runs per group
+    reg  [10:0] sr_i;      // run
+    reg         sr_rdy;    // sr_q is run sr_i
+    wire [17:0] sr_q;      // {start, len - 1}
+    wire [10:0] sr_n;      // runs
+    wire        sr_last = (sr_i == sr_n - 11'd1);
+
     wire       rq_fire = rq_valid && rq_ready;
     wire [4:0] rq_ncols = (rq_g == NG - 10'd1) ? last_nc : GW;
     // W group g may be requested once group g-2 has been fully consumed
@@ -167,12 +197,13 @@ module npu_gemm (
         if (!rst_n) begin
             rqs <= RQ_IDLE; rq_valid <= 1'b0; rq_addr <= 0; rq_len <= 0; rq_tag <= 0;
             rq_cnt <= 0; rq_g <= 0; rq_c <= 0; rq_ptr <= 0; rq_xkeep <= 1'b0;
-            rq_xph <= 1'b0; rq_xsave <= 0;
+            rq_xph <= 1'b0; rq_xsave <= 0; sr_i <= 0; sr_rdy <= 1'b0;
         end else begin
             if (rq_fire) rq_valid <= 1'b0;
+            sr_rdy <= 1'b1;
             case (rqs)
                 RQ_IDLE: if (start) begin
-                    rq_cnt <= 0; rq_g <= 0; rq_c <= 0;
+                    rq_cnt <= 0; rq_g <= 0; rq_c <= 0; sr_i <= 0;
                     rq_ptr <= cfg_x_addr;
                     rq_xkeep <= cfg_flags[2];
                     rq_xph <= 1'b1;
@@ -205,7 +236,7 @@ module npu_gemm (
                     end else if (rq_cnt == {5'd0, M} || rq_xkeep) begin
                         rq_cnt <= 0;
                         rq_ptr <= cfg_w_addr;
-                        rqs <= po ? RQ_DONE : wtrans ? RQ_WT : RQ_W;
+                        rqs <= po ? RQ_DONE : wtrans ? RQ_WT : sp ? RQ_SW : RQ_W;
                     end else begin
                         rq_valid <= 1'b1;
                         rq_addr  <= rq_ptr;
@@ -248,11 +279,37 @@ module npu_gemm (
                         end
                     end
                 end
+                RQ_SW: if (!rq_valid || rq_fire) begin
+                    if (rq_g == NG || sr_n == 11'd0) begin
+                        rqs <= RQ_DONE;
+                    end else if (rq_w_ok && sr_rdy) begin
+                        rq_valid <= 1'b1;
+                        rq_addr  <= rq_ptr + {17'd0, sr_q[17:7], 4'd0};
+                        rq_len   <= {8'd0, {1'b0, sr_q[6:0]} + 8'd1, 4'd0};
+                        rq_tag   <= TAG_WT;
+                        sr_rdy   <= 1'b0;
+                        if (sr_last) begin
+                            sr_i   <= 0;
+                            rq_g   <= rq_g + 10'd1;
+                            rq_ptr <= rq_ptr + cfg_w_stride;
+                        end else begin
+                            sr_i <= sr_i + 11'd1;
+                        end
+                    end
+                end
                 RQ_DONE: if (!rq_valid && !busy) rqs <= RQ_IDLE;
                 default: rqs <= RQ_IDLE;
             endcase
         end
     end
+
+    // SPARSE: the runs requested, for the loader: {last of group, start, len - 1}
+    (* ram_style = "distributed" *) reg [18:0] zf [0:31];
+    reg  [5:0]  zf_wp, zf_rp;
+    wire        zf_push = (rqs == RQ_SW) && (!rq_valid || rq_fire) && (rq_g != NG) &&
+                          (sr_n != 11'd0) && rq_w_ok && sr_rdy;
+    wire [18:0] zf_q = zf[zf_rp[4:0]];
+    always @(posedge clk) if (zf_push) zf[zf_wp[4:0]] <= {sr_last, sr_q};
 
     // ------------------------------------------------------------------
     // loader: reader words -> buffers
@@ -275,6 +332,12 @@ module npu_gemm (
     reg [11:0] lt_k;       // row (k)
     reg [ 9:0] lt_gb;      // group base (g*KW)
     reg        lt_done;
+    // W, SPARSE: 4 words per column, column lz_k of a run of lz_n + 1 more
+    reg        lz_v, lz_l;
+    reg [ 1:0] lz_i;
+    reg [10:0] lz_k;
+    reg [ 6:0] lz_n;
+    reg        lz_end;     // last word of the run taken (combinational)
 
     wire [4:0] lw_ncols = (lw_g == NG - 10'd1) ? last_nc : GW;
     wire [3:0] lw_bank  = pk ? lw_c[3:0] : {lw_c[2:0], 1'b0};
@@ -303,6 +366,8 @@ module npu_gemm (
     reg [ 4:0] dx_bank;
     reg [11:0] dx_wa;
     reg [31:0] dx_wd, dx_wd1;
+    reg [12:0] dx_nz;        // sparse mask position of the word (mq_push_nz)
+    reg        dx_w1;        // second word of the segment
 
     // read bus registered once at the GEMM's input (timing, 105 MHz: the
     // reader's output fans out to the 25 X banks and 16 W banks across the
@@ -321,7 +386,34 @@ module npu_gemm (
         rdq_d   <= rd_data;
     end
 
+    always @(*) lz_end = sp && rdq_v && (rdq_tag == TAG_WT) && (lz_i == 2'd3) && (lz_n == 7'd0);
+    wire zf_pop = (zf_wp != zf_rp) && (!lz_v || lz_end);
+
     integer li;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            zf_wp <= 0; zf_rp <= 0;
+            lz_v <= 1'b0; lz_l <= 1'b0; lz_i <= 0; lz_k <= 0; lz_n <= 0;
+        end else if (start) begin
+            zf_wp <= 0; zf_rp <= 0; lz_v <= 1'b0; lz_i <= 0;
+        end else begin
+            if (zf_push) zf_wp <= zf_wp + 6'd1;
+            if (sp && rdq_v && rdq_tag == TAG_WT) begin
+                lz_i <= lz_i + 2'd1;
+                if (lz_i == 2'd3) begin
+                    lz_k <= lz_k + 11'd1;
+                    lz_n <= lz_n - 7'd1;
+                end
+                if (lz_end) lz_v <= 1'b0;
+            end
+            if (zf_pop) begin
+                zf_rp <= zf_rp + 6'd1;
+                lz_v  <= 1'b1;
+                {lz_l, lz_k, lz_n} <= zf_q;
+            end
+        end
+    end
+
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             lb_n2 <= 0; lb_odd <= 0;
@@ -387,7 +479,15 @@ module npu_gemm (
                             lw_i <= lw_i + 10'd1;
                         end
                     end
-                    TAG_WT: begin
+                    TAG_WT: if (sp) begin
+                        // word lz_i of column lz_k: channels 4 lz_i .. + 3
+                        for (li = 0; li < 4; li = li + 1) begin
+                            wb_we[{lz_i, li[1:0]}] <= 4'b0001 << lz_k[1:0];
+                            wb_wd[{lz_i, li[1:0]}] <= {4{rdq_d[8*li +: 8]}};
+                        end
+                        wb_wa <= {lw_g[0], lz_k[10:2]};
+                        if (lz_end && lz_l) lw_g <= lw_g + 10'd1;
+                    end else begin
                         // word lt_i holds columns 4*lt_i .. 4*lt_i+3 of row lt_k
                         // (plain mode: column c of the group in bank 2c)
                         for (li = 0; li < 4; li = li + 1) begin
@@ -408,7 +508,7 @@ module npu_gemm (
                     default: ;
                 endcase
             end
-            // EWISE writes (chain mode, flags[11]) while the GEMM is idle:
+            // LayerNorm engine writes while the GEMM is idle:
             // never at the same time as an X load
             if (ext_xb_v) begin
                 xb_we[ext_xb_bank] <= 4'hF;
@@ -416,7 +516,7 @@ module npu_gemm (
                 xb_wd <= ext_xb_wd;
             end
             // Y_XBANK: drain words (only with X_KEEP, so never with an X load;
-            // EWISE only writes while the GEMM is idle)
+            // the LayerNorm engine only writes while the GEMM is idle)
             if (dx_v) begin
                 xb_we[dx_bank] <= 4'hF;
                 xb_wa <= dx_wa;
@@ -451,9 +551,27 @@ module npu_gemm (
     // (lx_rows never exceeds M)
     // (P_OUTER with normal W: group sq_g is in, as in normal mode; W stays
     // whole in the banks at g*KW)
-    wire w_ready_g = wtrans ? lt_done : (lw_g > sq_g);
+    // (SPARSE without any used column: no W at all, only the bias must be in)
+    reg  sp_none;
+    always @(posedge clk or negedge rst_n)
+        if (!rst_n) sp_none <= 1'b0;
+        else        sp_none <= sp && busy && (rqs == RQ_DONE) && (sr_n == 11'd0) &&
+                               !rq_valid && rd_idle && !rd_valid && !rdq_v;
+    wire w_ready_g = wtrans ? lt_done : (lw_g > sq_g) || sp_none;
     wire x_ready_p = po ? (x_ready || lx_rows >= sq_xt) : x_ready;
     wire tile_ok   = busy && !sq_run && !sq_fin && x_ready_p && w_ready_g && (credits >= R);
+
+    // SPARSE: the k to issue come from the scanner, with gaps in time. Rows
+    // finish one per cycle, so two tiles must end at least 25 cycles apart.
+    wire        sk_v, sk_first, sk_last;
+    wire [10:0] sk_k;
+    reg  [ 4:0] sq_hold;
+    wire        sq_act = tile_ok || sq_run;
+    wire        sk_ok  = sk_v && !(sk_last && sq_hold != 5'd0);
+    wire        sk_take = sp && sq_act && sk_ok;
+    wire [11:0] sq_ki  = sp ? {1'b0, sk_k} : sq_k;
+    wire        sq_kf  = sp ? sk_first : (sq_k == 12'd0);
+    wire        sq_kl  = sp ? sk_last  : (sq_k == K - 12'd1);
 
     // control word presented to row 0 (registered)
     reg        c_valid, c_first, c_last;
@@ -465,20 +583,25 @@ module npu_gemm (
             sq_run <= 1'b0; sq_fin <= 1'b0; sq_g <= 0; sq_p <= 0; sq_k <= 0;
             sq_xbase <= 0; sq_wbase <= 0; credits <= FD; g_cdone <= 0; sq_xt <= 0;
             c_valid <= 1'b0; c_first <= 1'b0; c_last <= 1'b0;
-            c_xaddr <= 0; c_sel <= 0;
+            c_xaddr <= 0; c_sel <= 0; sq_hold <= 0;
         end else begin
+            if (sk_take && sk_last)   sq_hold <= 5'd24;
+            else if (sq_hold != 5'd0) sq_hold <= sq_hold - 5'd1;
             credits <= credits - (tile_ok ? 7'd25 : 7'd0) + (pop_row ? 7'd1 : 7'd0);
             c_valid <= 1'b0; c_first <= 1'b0; c_last <= 1'b0;
+            if (ext_rd_v) c_xaddr <= ext_rd_ra;    // GEMM idle: no tile
             if (start) begin
                 sq_run <= 1'b0; sq_fin <= 1'b0; sq_g <= 0; sq_p <= 0; sq_k <= 0;
                 sq_xbase <= xb0_in; sq_wbase <= 0; g_cdone <= 0; sq_xt <= 7'd25;
-            end else if (tile_ok || sq_run) begin
+            end else if (sq_act && sp && !sk_ok) begin
+                sq_run <= 1'b1;        // tile open, no k this cycle
+            end else if (sq_act) begin
                 c_valid <= 1'b1;
-                c_first <= (sq_k == 0);
-                c_last  <= (sq_k == K - 12'd1);
-                c_xaddr <= sq_xbase + {2'd0, sq_k[11:2]};
-                c_sel   <= sq_k[1:0];
-                if (sq_k == K - 12'd1) begin
+                c_first <= sq_kf;
+                c_last  <= sq_kl;
+                c_xaddr <= sq_xbase + {2'd0, sq_ki[11:2]};
+                c_sel   <= sq_ki[1:0];
+                if (sq_kl) begin
                     sq_run <= 1'b0;
                     sq_k   <= 0;
                     if (po) begin
@@ -523,7 +646,7 @@ module npu_gemm (
     // Timing (fanout): the banks sit all over the chip, and one register
     // driving all 16 read addresses was the worst path (route only). keep
     // stops synthesis from merging the equal registers again.
-    // The copies load sq_wbase + sq_k[11:2] every cycle, with no enable: in
+    // The copies load sq_wbase + sq_ki[11:2] every cycle, with no enable: in
     // a cycle with c_valid = 1 it is the address of the word being issued
     // (the same value and cycle as before the copies). In other cycles it
     // differs, but then the W word read is never used: the rows use wreg
@@ -532,7 +655,7 @@ module npu_gemm (
     integer iw;
     always @(posedge clk or negedge rst_n)
         if (!rst_n) for (iw = 0; iw < NB; iw = iw + 1) wa_cp[iw] <= 10'd0;
-        else        for (iw = 0; iw < NB; iw = iw + 1) wa_cp[iw] <= sq_wbase + sq_k[11:2];
+        else        for (iw = 0; iw < NB; iw = iw + 1) wa_cp[iw] <= sq_wbase + sq_ki[11:2];
 
     wire [31:0] wb_rd [0:NB-1];
     genvar gc, gr;
@@ -582,6 +705,24 @@ module npu_gemm (
 
     assign ctl[0] = {c_valid, c_first, c_last, c_sel, c_xaddr};
 
+    // X bank reads for the LayerNorm engine: the address goes down the rows
+    // with the control chain (as c_xaddr), the bank number next to it. Row r
+    // puts its bank's word on a second chain if the number is its own, and
+    // the words leave at the last row.
+    wire [ 4:0] xr_b [0:R-1];     // bank asked for, seen by row r (31: none)
+    wire [31:0] xr_q [0:R-1];     // words of rows 0..r
+    reg  [ 4:0] xr_b0;
+    reg  [26:0] xr_v;
+    always @(posedge clk or negedge rst_n)
+        if (!rst_n) begin xr_b0 <= 5'd31; xr_v <= 27'd0; end
+        else begin
+            xr_b0 <= ext_rd_v ? ext_rd_bank : 5'd31;
+            xr_v  <= {xr_v[25:0], ext_rd_v};
+        end
+    assign xr_b[0]  = xr_b0;
+    assign ext_rq_v = xr_v[26];
+    assign ext_rq   = xr_q[R-1];
+
     // Timing (fanout): xo reaches the rows in two levels, one copy per 5
     // rows (xo_g), then each row's own copy (xo_r). xo only changes at a
     // GEMM's start and X is first used many cycles later (after the first W
@@ -626,6 +767,20 @@ module npu_gemm (
             npu_xbank u_xb (
                 .clk(clk), .we(xb_we[gr][0]), .waddr(xb_wa), .wdata(xb_wd),
                 .raddr(cxa), .rdata(xrd));
+
+            // ---- X bank reads for the LayerNorm engine ----
+            reg [31:0] xrq;
+            reg        xrs;
+            always @(posedge clk) xrs <= (xr_b[gr] == gr);
+            if (gr == 0) begin : g_r0
+                always @(posedge clk) xrq <= xrs ? xrd : 32'd0;
+            end else begin : g_rn
+                reg [4:0] xrb_q;
+                always @(posedge clk) xrb_q <= xr_b[gr-1];
+                assign xr_b[gr] = xrb_q;
+                always @(posedge clk) xrq <= (xrs ? xrd : 32'd0) | xr_q[gr-1];
+            end
+            assign xr_q[gr] = xrq;
 
             reg [1:0] sel1;
             reg       v1, f1, l1, v2, f2, l2, v3, f3, l3, v4, f4, l4;
@@ -734,6 +889,8 @@ module npu_gemm (
     reg [ 2:0] rq_j;        // feed step: 2 channels per step, 4 steps per segment
     reg [ 3:0] inflight;    // segments of kept rows popped, not yet pushed
     reg [ 6:0] d_tb;        // P_OUTER: first token of pass dp (25 * dp)
+    reg [ 2:0] hold_p;      // for the sparse mask: pass, first / last row
+    reg        hold_r0, hold_rl;
     reg [ 9:0] hold_bi;     // P_OUTER: pass buffer entry {dp[0], dr, dg[3:0]}
     reg        hold_lg;     // P_OUTER: the row's last group (row complete)
     reg [ 6:0] e_t;         // P_OUTER emitter: next row to read back
@@ -772,6 +929,7 @@ module npu_gemm (
             hold_xb <= 0; hold_xwa <= 0;
             rq_busy <= 1'b0; rq_j <= 0; inflight <= 0;
             d_tb <= 0; hold_bi <= 0; hold_lg <= 1'b0;
+            hold_p <= 0; hold_r0 <= 1'b0; hold_rl <= 1'b0;
             pb_free_r <= 1'b1; tb_chg <= 1'b0;
         end else begin
             pb_free_r <= ({1'b0, e_t} + 8'd25 >= {1'b0, d_tb});
@@ -786,7 +944,7 @@ module npu_gemm (
                 pb_free_r <= 1'b1;               // e_t, d_tb both 0
                 d_lastg <= (ng_in == 10'd1);
                 d_gaddr <= cfg_y_addr; d_rowaddr <= cfg_y_addr;
-                d_xslot <= 0;
+                d_xslot <= yxbb_in ? 12'd3072 : 12'd0;
                 rq_busy <= 1'b0; rq_j <= 0;
             end else begin
                 if (rq_busy) begin
@@ -804,6 +962,9 @@ module npu_gemm (
                     hold_end  <= d_two ? 3'd7 : 3'd3;
                     hold_bi   <= {dp[0], dr, dg[3:0]};
                     hold_lg   <= d_lastg;
+                    hold_p    <= dp;
+                    hold_r0   <= (dr == 5'd0);
+                    hold_rl   <= (dt == M - 7'd1);
                     if (d_keep) begin
                         rq_busy <= 1'b1;
                         rq_j    <= 3'd0;
@@ -832,7 +993,7 @@ module npu_gemm (
                         dr <= 0;
                         if (dp == NP - 3'd1) begin
                             dp <= 0; dt <= 0;
-                            d_xslot <= 0;
+                            d_xslot <= yx0;
                             dg <= dg + 10'd1;
                             d_lastg <= (dg == NG - 10'd2);
                             d_gaddr   <= d_gaddr + {27'd0, GW};
@@ -866,6 +1027,7 @@ module npu_gemm (
     reg [11:0] mq_push_xwa;
     reg [ 9:0] mq_push_bi;
     reg        mq_push_lg;
+    reg [12:0] mq_push_nz;   // sparse mask: {g, p, r0, rl, second segment}
     wire [CW-1:0] fe   = hold[CW*rq_j +: CW];
     wire [  11:0] fe_c = fe[55:44];
     wire [  31:0] fe_lo = {{4{fe_c[11]}}, fe_c, fe[15:0]};                    // c*2^16 + p[15:0]
@@ -887,6 +1049,7 @@ module npu_gemm (
         mq_push_xwa  <= hold_xwa + {10'd0, rq_j[2], 1'b0};   // second segment: +2 words
         mq_push_bi   <= hold_bi;    // P_OUTER (plain: one segment per row)
         mq_push_lg   <= hold_lg;
+        mq_push_nz   <= {hold_g[6:0], hold_p, hold_r0, hold_rl, rq_j[2]};
     end
     // bias of channel n is in bank n%2 at n/2 = 8g + j (packed), 4g + j (plain)
     // (P_OUTER: no bias; the emitter reads the pass buffer, entry e_bi)
@@ -918,6 +1081,7 @@ module npu_gemm (
     reg [11:0] mq_xwa  [0:7];
     reg [ 9:0] mq_bi   [0:7];
     reg        mq_lg   [0:7];
+    reg [12:0] mq_nz   [0:7];
     reg [ 2:0] mq_wp, mq_rp;
     reg [47:0] col;
     assign seg_push = q0_v && (q0_j == 2'd3);
@@ -929,6 +1093,7 @@ module npu_gemm (
             mq_xwa[mq_wp]  <= mq_push_xwa;
             mq_bi[mq_wp]   <= mq_push_bi;
             mq_lg[mq_wp]   <= mq_push_lg;
+            mq_nz[mq_wp]   <= mq_push_nz;
         end
     end
 
@@ -937,24 +1102,52 @@ module npu_gemm (
     // Segments are at least 4 cycles apart, so one word waits at most.
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            dx_v <= 1'b0; dx_p <= 1'b0; dx_bank <= 0; dx_wa <= 0; dx_wd <= 0; dx_wd1 <= 0;
+            dx_v <= 1'b0; dx_p <= 1'b0; dx_bank <= 0; dx_wa <= 0; dx_wd <= 0; dx_wd1 <= 0; dx_nz <= 0; dx_w1 <= 1'b0;
         end else begin
             dx_v <= 1'b0;
-            if (seg_push && yxb) begin
+            if (seg_push && yxc) begin
+                dx_nz   <= mq_nz[mq_rp];
                 dx_v    <= 1'b1;
                 dx_bank <= mq_xb[mq_rp];
                 dx_wa   <= mq_xwa[mq_rp];
                 dx_wd   <= col[31:0];
                 dx_wd1  <= {q1, q0, col[47:32]};
                 dx_p    <= mq_nb[mq_rp] > 4'd4;
+                dx_w1   <= 1'b0;
             end else if (dx_p) begin
                 dx_v  <= 1'b1;
                 dx_wa <= dx_wa + 12'd1;
                 dx_wd <= dx_wd1;
                 dx_p  <= 1'b0;
+                dx_w1 <= 1'b1;
             end
         end
     end
+
+    // sparse mask of Y (npu_sparse.v), one cycle after dx_*
+    reg         nz_v, nz_gl;
+    reg  [ 3:0] nz_b;
+    reg  [12:0] nz_i;
+    reg         nz_w0;
+    wire        sp_bbusy;
+    always @(posedge clk or negedge rst_n)
+        if (!rst_n) nz_v <= 1'b0; else nz_v <= dx_v && yxb;
+    integer nb;
+    always @(posedge clk) begin
+        for (nb = 0; nb < 4; nb = nb + 1) nz_b[nb] <= (dx_wd[8*nb +: 8] != cfg_zp[7:0]);
+        nz_i  <= dx_nz;
+        nz_w0 <= dx_w1;
+        nz_gl <= (dx_nz[12:6] == NG[6:0] - 7'd1);
+    end
+    npu_sparse u_sp (
+        .clk(clk), .rst_n(rst_n),
+        .b_start(start && yxb_in), .nz_v(nz_v), .nz_g(nz_i[12:6]), .nz_w({nz_i[0], nz_w0}),
+        .nz_p(nz_i[5:3]), .nz_r0(nz_i[2]), .nz_rl(nz_i[1]), .nz_gl(nz_gl), .nz_b(nz_b),
+        .cfg_gap(cfg_gap), .b_busy(sp_bbusy),
+        .rl_ra(sr_i[9:0]), .rl_q(sr_q), .rl_n(sr_n),
+        .s_start(start && sp_in), .s_nw(cfg_k[11:4]), .s_np(NP),
+        .k_v(sk_v), .k_k(sk_k), .k_first(sk_first), .k_last(sk_last), .k_take(sk_take)
+    );
 
     // ------------------------------------------------------------------
     // P_OUTER emitter: reads finished rows back from the pass buffer in
@@ -1132,7 +1325,7 @@ module npu_gemm (
             busy <= 1'b0; done <= 1'b0; fin_cnt <= 0;
             has_bias <= 0; wtrans <= 0; pk <= 0; M <= 0; K <= 0; N <= 0; KW <= 0; NG <= 0;
             NWT <= 0; NP <= 0; GW <= 0; last_nc <= 0; ls <= 0; rs <= 0; xo <= 0; wo <= 0;
-            xrb <= 1'b0; yxb <= 1'b0; po <= 1'b0;
+            xrb <= 1'b0; yxb <= 1'b0; po <= 1'b0; sp <= 1'b0; yxc <= 1'b0; yx0 <= 0;
         end else begin
             done <= 1'b0;
             if (start) begin
@@ -1157,12 +1350,15 @@ module npu_gemm (
                 xo <= cfg_x_off[8:0];
                 wo <= cfg_w_off[8:0];
                 xrb <= xrb_in;
-                yxb <= cfg_flags[4] && xrb_in && pk_in;
+                yxb <= yxb_in;
+                yxc <= yxb_in || yxbb_in;
+                yx0 <= yxbb_in ? 12'd3072 : 12'd0;
+                sp  <= sp_in;
                 po  <= po_in;
             end else if (busy) begin
                 // finished: every tile issued, every row drained and written
                 if (sq_fin && !c_valid && credits == FD && df_empty && !rq_busy &&
-                    !f_valid && inflight == 0 && !seg_valid && !dx_v && !dx_p &&
+                    !f_valid && inflight == 0 && !seg_valid && !dx_v && !dx_p && !nz_v && !sp_bbusy &&
                     wr_idle && rd_idle &&
                     (!po || (e_done && !pc_v && !pa_v && !pw_v && !pw_row)) &&
                     (rqs == RQ_DONE) && !rq_valid) begin

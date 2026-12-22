@@ -46,6 +46,10 @@ int FoldAttnSoftmax(Graph& G);
 // FULLY_CONNECTEDs that read the same input (execution order only).
 int GroupSharedInputFcs(Graph& G);
 
+// pass_neurons.cc, pass 11: permutes the hidden neurons of each feed-forward
+// block in the order given by order_file; -1 = error.
+int ReorderNeurons(Graph& G, const char* order_file);
+
 // cleanup.cc
 size_t RemoveUnusedTensors(ModelT& m);
 size_t RemoveUnusedBuffers(ModelT& m);

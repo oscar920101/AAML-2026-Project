@@ -20,10 +20,17 @@
 //   GEMM that read X, which must have had the same M and K (the driver sets
 //   it only when that X is also unchanged in memory, see npu.cc)
 //   X banks: region A (2560 words a bank; X loads, Y_XBANK) and region B
-//   (1024 words a bank; EWISE X_BANK). Region of M x K: ceil(M/25)*ceil(K/4).
+//   (1024 words a bank; the LN engine's Y, Y_XBANK_B). Region of M x K: ceil(M/25)*ceil(K/4).
 //   X_REGB (flag 8, with X_KEEP): X from region B instead of region A.
 //   Y_XBANK (flag 16, with X_REGB, packed: !w_trans and w_off == 0): Y also
 //   goes into region A as the X of a GEMM with M = M, K = N.
+//   Y_XBANK_B (flag 128, without X_REGB, packed): the same into region B, where
+//   the LN engine can read it.
+//   SPARSE (flag 64, with X_KEEP on the region A X that a Y_XBANK GEMM wrote,
+//   x_off == -zp of that GEMM, packed): the columns k whose X is the zero
+//   point in a whole pass (25 rows) are skipped, and W columns no pass uses are
+//   not loaded; Y is the same (each skipped term is 0 * w). W layout:
+//   W(n,k) = w[(n / 16) * ws + 16 * k + n % 16] (npu_pack_weights()).
 //   P_OUTER (flag 32, plain: w_trans or w_off != 0; no bias, no X_KEEP,
 //   N <= 128, ceil(N/8) * ceil(K/4) <= 1024): same Y; W is loaded first and
 //   X pass by pass under the compute, and Y goes out row by row as whole
@@ -56,13 +63,6 @@
 #define NPU_R_ZP 15
 #define NPU_R_ACT_MIN 16
 #define NPU_R_ACT_MAX 17
-#define NPU_R_MULT2 18     // EWISE LN_FUSE: requant of the SQD rows
-#define NPU_R_SHIFT2 19
-#define NPU_R_ZP2 20
-#define NPU_R_ACT_MIN2 21
-#define NPU_R_ACT_MAX2 22
-#define NPU_R_DD_B 23       // EWISE LN_DEDUP: base of the t rows (A base: W_OFF, D: K)
-#define NPU_R_DD_BETA 24    // EWISE LN_DEDUP: beta row address
 #define NPU_NUM_REGS 32
 
 #define NPU_F_BIAS 1u
@@ -70,6 +70,8 @@
 #define NPU_F_XKEEP 4u
 #define NPU_F_XREGB 8u
 #define NPU_F_YXBANK 16u
+#define NPU_F_SPARSE 64u  // skip X columns that are all zero (see above)
+#define NPU_F_YXBANKB 128u  // Y also into X bank region B
 #define NPU_F_POUTER 32u  // pass-outer order + packed write-back (see npu_gemm_launch)
 #define NPU_XB_A_WORDS 2560   // words per bank in X bank region A
 #define NPU_XB_B_WORDS 1024   // ... in region B
@@ -77,48 +79,26 @@
 inline int npu_xb_words(int m, int k) { return ((m + 24) / 25) * ((k + 3) / 4); }
 
 #define NPU_OP_GEMM 1
-#define NPU_OP_EWISE 2
+#define NPU_OP_LN 2
 
-// EWISE (op 2), output [rows][cols] int8:
-//   a = A[r*a_stride + (a_bcast ? 0 : c)], b likewise
-//   ADD: v = LA[a] + LB[b];  MUL: v = LA[a] * LB[b];  SQD: v = (LA[a] + LB[b])^2
-//   Y[r*y_stride + c] = clamp(MBQM(v, mult, shift) + zp, act_min, act_max)
-//   LA = lut[0..255], LB = lut[256..511], indexed by (uint8_t)value.
-//   MUL / SQD need |operand| < 2^17. Limits: rows <= 4095, cols <= 2048.
-//   B_ROWS: row r of B starts at T[r] (T = rows 32-bit addresses at K) instead
-//   of B + r*b_stride, so several rows can share one B row. rows <= 256.
-//   ROW_SUMS: int32 S[r] (S at X_OFF) = sum_c Y[r][c], the int8 outputs.
-//   Together with Y it needs cols >= 5; NO_Y: Y is not written.
-//   LN_FUSE (mode ADD, no B_ROWS / ROW_SUMS / NO_Y, cols >= 5): LayerNorm's
-//   first steps in one op. Per row: x = the ADD above, written to Y;
-//   m = (number of k < 255 with T[k] <= sum_c x[c]) - 128, T = lut[1024..1279]
-//   (int32, non-decreasing, T[255] = INT32_MAX); then
-//   q[c] = clamp(MBQM((LA2[x[c]] + LB2[m])^2, MULT2, SHIFT2) + ZP2, ACT_MIN2,
-//   ACT_MAX2), LA2 = lut[512..767], LB2 = lut[768..1023], |LA2 + LB2| < 2^17;
-//   and S[r] = (m << 24) | (sum_c q[c] & 0xFFFFFF) (S at X_OFF). q is not
-//   written.
+// LN (op 2): a whole int8 LayerNorm with its residual ADD, rows x cols, 4
+// elements per cycle (npu_ln.v; the arithmetic and the parameter block are
+// described there and in ln_params.h):
+//   x = ADD(a, b); m = MEAN(x); r = RSQRT(MEAN(SQD(x, m)) + eps);
+//   Y = ADD(x * (r * gamma), beta - m * (r * gamma))
 // registers: X_ADDR=A, X_STRIDE, W_ADDR=B, W_STRIDE, Y_ADDR, Y_STRIDE,
-//            B_ADDR=lut, FLAGS, M=rows, K=T, N=cols, X_OFF=S, MULT, SHIFT, ZP,
-//            ACT_MIN/MAX
-#define NPU_EW_BCAST_A 1u
-#define NPU_EW_BCAST_B 2u
-#define NPU_EW_MODE_ADD (0u << 2)
-#define NPU_EW_MODE_MUL (1u << 2)
-#define NPU_EW_MODE_SQD (2u << 2)
-#define NPU_EW_KEEP_LUT 16u
-#define NPU_EW_B_ROWS 32u
-#define NPU_EW_ROW_SUMS 64u
-#define NPU_EW_NO_Y 128u
-#define NPU_EW_LN_FUSE 256u
-#define NPU_EW_CHAIN 512u
-#define NPU_EW_C_ONCE 1024u  // chain: row 0's C row for every row, read once
-#define NPU_EW_X_BANK 2048u  // chain: y also into the GEMM X banks (see NpuEwise::x_bank)
-#define NPU_EW_X_BANK_B 4096u  // with X_BANK: into region B (the driver always sets it)
-#define NPU_EW_LN_DEDUP 8192u  // with LN_FUSE: also the row dedup (see NpuEwise::ln_dedup)
-#define NPU_EW_MIN_COLS_SUMS_AND_Y 5
-#define NPU_EW_MAX_ROWS 4095
-#define NPU_EW_MAX_COLS 512   // row buffers: 128 words per slot (round 43)
-#define NPU_EW_MAX_TABLE_ROWS 256
+//            B_ADDR=parameter block, FLAGS, M=rows, K=A row table, N=cols
+#define NPU_LN_A_ONCE 1u    // one row of A for all rows
+#define NPU_LN_B_ONCE 2u
+#define NPU_LN_A_BANK 4u    // A from X bank region B instead of memory
+#define NPU_LN_B_BANK 8u    // B from there (not both)
+#define NPU_LN_A_ROWS 16u   // row r of A at T[r], T = the addresses at K
+#define NPU_LN_COPY 32u     // Y = A (no parameters)
+#define NPU_LN_Y_BANK 64u   // Y also into X bank region B
+#define NPU_LN_NO_Y 128u    // Y not to memory
+#define NPU_LN_MAX_ROWS 125
+#define NPU_LN_MIN_COLS 256  // (COPY: 8)
+#define NPU_LN_MAX_COLS 512
 
 #define NPU_OP_ROWOP 3
 
@@ -162,6 +142,7 @@ struct NpuGemm {
   const int8_t* x; uint32_t x_stride;
   const int8_t* w; uint32_t w_stride; bool w_trans;
   bool w_const;  // W never written by the CPU (model weights): skip clean
+  const int8_t* w_packed = nullptr;  // W in the SPARSE layout too (written back)
   const int32_t* bias;
   int8_t* y; uint32_t y_stride;
   int m, k, n;
@@ -171,79 +152,32 @@ struct NpuGemm {
 
 // true if the shape is supported by the hardware
 bool npu_gemm_supported(int m, int k, int n, bool w_trans);
+// Weight copies in the SPARSE layout, made in Prepare. npu_pack_weights() fills
+// dst (npu_packed_bytes(n, k) bytes) from the [n][k] weights w, writes it back to
+// memory and remembers it; npu_packed_weights(w) finds it (nullptr if none).
+inline size_t npu_packed_bytes(int n, int k) { return (size_t)((n + 15) / 16) * 16 * k; }
+void npu_pack_weights(const int8_t* w, int n, int k, int8_t* dst);
+const int8_t* npu_packed_weights(const int8_t* w);
 // Launch a GEMM and wait for it (handles D-cache maintenance).
 void npu_gemm(const NpuGemm& g);
 
-struct NpuEwise {
-  const int8_t* a; uint32_t a_stride; bool a_bcast; bool a_const;
-  const int8_t* b; uint32_t b_stride; bool b_bcast; bool b_const;
-  int8_t* y; uint32_t y_stride;
-  int rows, cols;
-  uint32_t mode;           // NPU_EW_MODE_*
-  const int32_t* lut;      // 512 entries, already written back to memory
-  int32_t mult, shift, zp, act_min, act_max;
-  // Optional B row table (NPU_EW_B_ROWS): rows entries, b_rows[r] = address
-  // of B's row r. b and b_len then give the memory those rows lie in (for
-  // cache maintenance); b_stride is unused.
-  const uintptr_t* b_rows = nullptr;
-  size_t b_len = 0;
-  // Optional row sums (NPU_EW_ROW_SUMS): row_sums[r] = sum of output row r.
-  // no_y: only the sums are written (y is unused).
-  int32_t* row_sums = nullptr;
-  bool no_y = false;
-  // Optional fused LayerNorm (NPU_EW_LN_FUSE): lut has 1280 entries and
-  // row_sums receives the {m, SQD row sum} words; *2 = the SQD requant.
-  bool ln_fuse = false;
-  int32_t mult2 = 0, shift2 = 0, zp2 = 0, act_min2 = 0, act_max2 = 0;
-  // Optional chain (NPU_EW_CHAIN, needs b_rows, rows <= 256): per row, the op
-  // of mode with the first requant (kept on chip), then ADD of that and the
-  // row's C row with LA2/LB2 (lut has 1024 entries) and the *2 requant, to y.
-  // b_rows has 2 * rows entries: B rows, then C rows; c and c_len give the
-  // memory the C rows lie in.
-  bool chain = false;
-  const int8_t* c = nullptr;
-  size_t c_len = 0;
-  bool c_const = false;
-  // chain with NPU_EW_C_ONCE: b_rows[rows] (row 0's C row) is used for every
-  // row and read once; the other C entries are not used
-  bool c_once = false;
-  // chain: y is also written into the GEMM X banks (region B), in the layout
-  // a GEMM with M = rows, K = cols loads, so a following GEMM on X = y (same
-  // row stride) skips reading X (X_KEEP + X_REGB). Used only when
-  // npu_ewise_x_bank_ok().
-  bool x_bank = false;
-  // fused LayerNorm with NPU_EW_LN_DEDUP (rows <= 256): lut has 1600 entries
-  // (+ 256 r thresholds U and 256 r values Vr), and the NPU also numbers the
-  // distinct r (ri) and (m, r) pairs (pi) of the rows in order of first
-  // appearance and writes the D block (npu_ew_dd_bytes(rows) bytes, 8-byte
-  // aligned) to dd_out: row_rg[i] = dd_a + ri(i) * cols, row_t[i] = dd_b +
-  // pi(i) * cols, pair_rg[p] = dd_a + ri(pair p) * cols (dd_beta from p =
-  // k2 on), ur, um, k1, k2.
-  bool ln_dedup = false;
-  void* dd_out = nullptr;
-  const int8_t* dd_a = nullptr;
-  const int8_t* dd_b = nullptr;
-  const int8_t* dd_beta = nullptr;
+struct NpuLn {
+  const int8_t* a = nullptr; uint32_t a_stride = 0; bool a_once = false, a_const = false;
+  const uintptr_t* a_rows = nullptr;  // A row table (rows entries; A must be constant)
+  const int8_t* b = nullptr; uint32_t b_stride = 0; bool b_once = false, b_const = false;
+  int8_t* y = nullptr; uint32_t y_stride = 0;
+  int rows = 0, cols = 0;
+  const int32_t* params = nullptr;    // ln_build() block, written back; nullptr: COPY
+  bool y_bank = false;                // Y also into the X banks (the next GEMM's X)
 };
-// LN_DEDUP's D block for M rows (npu_ewise.v): Wp address words (uintptr_t,
-// 32-bit on the board) of row and pair tables (row_rg[M], row_t[M],
-// pair_rg[Wp - 2M]), then ur[Mp], um[Mp] bytes and u32 k1, k2.
-constexpr int npu_ew_dd_words(int m) { return (3 * m + 2) & ~1; }
-constexpr int npu_ew_dd_mp(int m) { return (m + 7) & ~7; }
-constexpr size_t npu_ew_dd_ur(int m) { return sizeof(uintptr_t) * (size_t)npu_ew_dd_words(m); }
-constexpr size_t npu_ew_dd_um(int m) { return npu_ew_dd_ur(m) + (size_t)npu_ew_dd_mp(m); }
-constexpr size_t npu_ew_dd_cnt(int m) { return npu_ew_dd_um(m) + (size_t)npu_ew_dd_mp(m); }
-constexpr size_t npu_ew_dd_bytes(int m) { return npu_ew_dd_cnt(m) + 8u; }
-// The conditions for NpuEwise::x_bank (chain, Y written, rows <= the GEMM's
-// M, cols a multiple of 8 within the GEMM's K range).
-inline bool npu_ewise_x_bank_ok(const NpuEwise& e) {
-  return e.x_bank && e.chain && !e.no_y && e.rows >= 1 && e.rows <= NPU_GEMM_MAX_M &&
-         e.cols % 8 == 0 && e.cols >= NPU_GEMM_MIN_K && e.cols <= NPU_GEMM_MAX_K &&
-         npu_xb_words(e.rows, e.cols) <= NPU_XB_B_WORDS;
+// All addresses and strides must be multiples of 4 (Y: 8, for whole bursts).
+inline bool npu_ln_supported(int rows, int cols, bool copy) {
+  return rows >= 1 && rows <= NPU_LN_MAX_ROWS && cols % 8 == 0 &&
+         cols >= (copy ? 8 : NPU_LN_MIN_COLS) && cols <= NPU_LN_MAX_COLS;
 }
-// Launch an elementwise op and wait for it (handles D-cache maintenance,
-// including the B row table).
-void npu_ewise(const NpuEwise& e);
+// Launch the LN engine and wait for it (handles D-cache maintenance). An input
+// that X bank region B holds is read from there.
+void npu_ln(const NpuLn& e);
 
 struct NpuRowop {
   const int8_t* x; uint32_t x_stride; bool x_const;
@@ -304,12 +238,10 @@ void npu_note_cpu_write(const void* p, size_t len);
 // Lower-level pieces for operations made of several NPU calls:
 //   npu_prepare_input(p, len)      clean unless known clean
 //   npu_prepare_output(p, len, contiguous) -> returns 'inval_after'
-//   npu_ewise_launch(e)            run one EWISE op, no cache maintenance
 //   npu_finish_output(p, len, inval_after)
 void npu_prepare_input(const void* p, size_t len);
 bool npu_prepare_output(void* p, size_t len, bool contiguous);
 void npu_finish_output(void* p, size_t len, bool inval_after);
-void npu_ewise_launch(const NpuEwise& e);
 void npu_gemm_launch(const NpuGemm& g);       // one GEMM, no cache maintenance
 // Record that [p, p+len) has no dirty D-cache line (e.g. the NPU wrote all of
 // it through several launches).

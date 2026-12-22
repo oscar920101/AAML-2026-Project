@@ -133,6 +133,8 @@ int main(int argc, char** argv) {
   size_t n = model_io_sample_count();
   if (nsamples >= 0 && (size_t)nsamples < n) n = nsamples;
   for (size_t s = 0; s < n; ++s) {
+    const char* only = getenv("HOST_SAMPLE");  // run just this sample
+    if (only && (size_t)atoi(only) != s) continue;
     printf("\n== Test Case %u ==\n", (unsigned)s);
     model_io_prepare_input(in0, s);
     model_io_prepare_input(in1, s);

@@ -28,7 +28,7 @@ uint32_t g_npu_shadow[32];
 namespace {
 struct TraceEnt {
   const char* node; int code;
-  uint32_t op, flags, a, b, c;     // GEMM: m, k, n; EWISE / ROWOP: rows, 0, cols
+  uint32_t op, flags, a, b, c;     // GEMM: m, k, n; LN / ROWOP: rows, 0, cols
   uint32_t count; uint64_t sum; uint32_t mn, mx;
 };
 constexpr int kTraceEnts = 160;
@@ -204,13 +204,14 @@ void add_clean(const void* p, size_t len) {
 // record of the X it holds:
 //   A: the X of the last GEMM that read X from memory, or the Y of a GEMM
 //      with Y_XBANK (as X of M = m, K = n, stride y_stride; FFN 1 -> FFN 2);
-//   B: the y of an EWISE chain launch with NpuEwise::x_bank (as X of
-//      M = rows, K = cols, stride y_stride; see npu_ewise()).
+//   B: the y of an LN launch with NpuLn::y_bank, or the Y of a GEMM with
+//      Y_XBANK_B (as X of M = rows, K = cols, stride y_stride). npu_ln() also
+//      reads its a or b there.
 // A GEMM may skip reading X when a record has the same X address, row
 // stride, M and K and the memory is unchanged since. Records are dropped by
 // anything that may have written memory in between: a CPU kernel (epoch
-// bump), a declared CPU store, any EWISE / ROWOP launch, a raw GEMM launch,
-// and a GEMM whose output overlaps the recorded X. This is the same
+// bump), a declared CPU store, any ROWOP launch, a raw GEMM launch, and a
+// GEMM or LN whose output overlaps the recorded X. This is the same
 // assumption the known-clean records rest on (a node that leaves
 // g_npu_node_npu_only set made no undeclared CPU stores).
 // ---------------------------------------------------------------------------
@@ -219,15 +220,28 @@ struct GemmX {
   uint32_t stride, epoch;
   int m, k;
   bool valid;
+  // region A, written by a Y_XBANK GEMM: the NPU's column mask (npu_sparse.v)
+  // describes it, "zero" being the value zp
+  bool mask = false;
+  int32_t zp = 0;
 };
 constexpr int kXA = 0, kXB = 1;   // X bank regions
-GemmX g_gemm_x[2] = {{nullptr, 0, 0, 0, 0, false}, {nullptr, 0, 0, 0, 0, false}};
+GemmX g_gemm_x[2] = {};
 
 inline void forget_gemm_x() { g_gemm_x[kXA].valid = g_gemm_x[kXB].valid = false; }
 
 inline bool gemm_x_matches(const GemmX& r, const NpuGemm& g) {
   return r.valid && r.epoch == g_npu_cpu_epoch && r.x == g.x && r.stride == g.x_stride &&
          r.m == g.m && r.k == g.k;
+}
+
+// the NPU wrote [y, y+len): a recorded X there no longer equals its memory
+void drop_overwritten_x(const void* y, size_t len) {
+  const uintptr_t yl = (uintptr_t)y;
+  for (GemmX& r : g_gemm_x) {
+    const uintptr_t rl = (uintptr_t)r.x;
+    if (r.valid && yl < rl + span(r.m, r.stride, r.k) && rl < yl + len) r.valid = false;
+  }
 }
 
 }  // namespace
@@ -378,12 +392,33 @@ void npu_gemm(const NpuGemm& g) {
 #else
       false;
 #endif
+  // Y_XBANK_B: Y into region B, for the LayerNorm that adds it to its residual.
+  // Not when X is there, nor for single rows (region B then usually holds the
+  // residual itself).
+  const bool y_xbank_b =
+#ifndef NPU_DISABLE_LN_XBANK
+      x_keep != kXB && g.m > 1 && !g.w_trans && g.w_off == 0 && g.n >= NPU_LN_MIN_COLS &&
+      g.n <= NPU_LN_MAX_COLS && npu_xb_words(g.m, g.n) <= NPU_XB_B_WORDS;
+#else
+      false;
+#endif
+  // SPARSE: X came from a Y_XBANK GEMM, so the NPU knows its zero columns
+  const bool sparse =
+#ifndef NPU_DISABLE_SPARSE
+      x_keep == kXA && g_gemm_x[kXA].mask && g.x_off == -g_gemm_x[kXA].zp && g.w_packed &&
+      !g.w_trans && g.w_off == 0 && g.k % 16 == 0;
+#else
+      false;
+#endif
+  const int8_t* const w = sparse ? g.w_packed : g.w;
+  const uint32_t w_stride = sparse ? 16u * g.k : g.w_stride;
   const uint32_t flags = (g.bias ? NPU_F_BIAS : 0u) | (g.w_trans ? NPU_F_WTRANS : 0u) |
-                         (x_keep >= 0 ? NPU_F_XKEEP : 0u) |
-                         (x_keep == kXB ? NPU_F_XREGB : 0u) | (y_xbank ? NPU_F_YXBANK : 0u);
+                         (sparse ? NPU_F_SPARSE : 0u) | (x_keep >= 0 ? NPU_F_XKEEP : 0u) |
+                         (x_keep == kXB ? NPU_F_XREGB : 0u) | (y_xbank ? NPU_F_YXBANK : 0u) |
+                         (y_xbank_b ? NPU_F_YXBANKB : 0u);
   npu_sync();
   NPU_REGW(0, g.x, g.x_stride);
-  NPU_REGW(2, g.w, g.w_stride);
+  NPU_REGW(2, w, w_stride);
   NPU_REGW(4, g.y, g.y_stride);
   NPU_REGW(6, g.bias, flags);
   NPU_REGW(8, g.m, g.k);
@@ -397,10 +432,7 @@ void npu_gemm(const NpuGemm& g) {
 
   // Y may have overwritten the memory of a recorded X: drop that record
   const uintptr_t yl = (uintptr_t)g.y;
-  for (GemmX& r : g_gemm_x) {
-    const uintptr_t rl = (uintptr_t)r.x;
-    if (r.valid && yl < rl + span(r.m, r.stride, r.k) && rl < yl + y_len) r.valid = false;
-  }
+  drop_overwritten_x(g.y, y_len);
   // an X read from memory went into region A; it stays valid unless Y
   // overwrote it
   if (x_keep < 0) {
@@ -409,7 +441,11 @@ void npu_gemm(const NpuGemm& g) {
     g_gemm_x[kXA] = {g.x, g.x_stride, g_npu_cpu_epoch, g.m, g.k, !y_over_x};
   }
   // Y_XBANK: region A now holds Y (in memory too) as an M x N X
-  if (y_xbank) g_gemm_x[kXA] = {(const int8_t*)g.y, g.y_stride, g_npu_cpu_epoch, g.m, g.n, true};
+  if (y_xbank)
+    g_gemm_x[kXA] = {(const int8_t*)g.y, g.y_stride, g_npu_cpu_epoch, g.m, g.n, true,
+                     g.n % 16 == 0, g.zp};
+  if (y_xbank_b)
+    g_gemm_x[kXB] = {(const int8_t*)g.y, g.y_stride, g_npu_cpu_epoch, g.m, g.n, true};
   if (inval_after) npu_cache_inval(g.y, y_len);
   else add_clean(g.y, y_len);
   uint64_t t3 = perf_get_mcycle64();
@@ -445,6 +481,37 @@ void npu_gemm_launch(const NpuGemm& g) {
   if (!g_npu_pending) g_npu_busy_cycles += perf_get_mcycle64() - t1;
 }
 
+namespace {
+struct PackedW {
+  const int8_t *w, *packed;
+};
+constexpr int kMaxPacked = 16;
+PackedW g_packed[kMaxPacked];
+int g_num_packed = 0;
+}  // namespace
+
+void npu_pack_weights(const int8_t* w, int n, int k, int8_t* dst) {
+  const int8_t* const out = dst;
+  for (int g = 0; g < n; g += 16) {
+    const int nc = n - g < 16 ? n - g : 16;
+    const int8_t* const row = w + (size_t)g * k;
+    for (int i = 0; i < k; ++i, dst += 16)
+      for (int c = 0; c < 16; ++c) dst[c] = c < nc ? row[(size_t)c * k + i] : 0;
+  }
+  npu_cache_clean(out, npu_packed_bytes(n, k));
+  int i = 0;
+  while (i < g_num_packed && g_packed[i].w != w) ++i;
+  if (i == kMaxPacked) return;  // table full: this one stays unused
+  if (i == g_num_packed) ++g_num_packed;
+  g_packed[i] = {w, out};
+}
+
+const int8_t* npu_packed_weights(const int8_t* w) {
+  for (int i = 0; i < g_num_packed; ++i)
+    if (g_packed[i].w == w) return g_packed[i].packed;
+  return nullptr;
+}
+
 void npu_mark_clean(const void* p, size_t len) { add_clean(p, len); }
 
 void npu_rowop(const NpuRowop& r) {
@@ -475,88 +542,49 @@ void npu_rowop(const NpuRowop& r) {
   g_npu_cache_cycles += (t1 - t0) + (t3 - t2);
 }
 
-namespace {
-void ewise_write_regs(const NpuEwise& e) {
-  const uint32_t flags = (e.a_bcast ? NPU_EW_BCAST_A : 0u) |
-                         (e.b_bcast ? NPU_EW_BCAST_B : 0u) |
-                         (e.b_rows ? NPU_EW_B_ROWS : 0u) |
-                         (e.ln_fuse ? NPU_EW_LN_FUSE : (e.row_sums ? NPU_EW_ROW_SUMS : 0u)) |
-                         (e.no_y ? NPU_EW_NO_Y : 0u) | (e.chain ? NPU_EW_CHAIN : 0u) |
-                         (e.chain && e.c_once ? NPU_EW_C_ONCE : 0u) |
-                         (npu_ewise_x_bank_ok(e) ? NPU_EW_X_BANK | NPU_EW_X_BANK_B : 0u) |
-                         (e.ln_fuse && e.ln_dedup ? NPU_EW_LN_DEDUP : 0u) |
-                         e.mode;
+void npu_ln(const NpuLn& e) {
+  uint64_t t0 = perf_get_mcycle64();
+  const bool copy = e.params == nullptr;
+  const size_t y_len = span(e.rows, e.y_stride, e.cols);
+  // an input that is still in X bank region B is read there
+  const GemmX& rb = g_gemm_x[kXB];
+  auto in_bank = [&](const int8_t* p, uint32_t stride, bool once) {
+    return !once && rb.valid && rb.epoch == g_npu_cpu_epoch && rb.x == p && rb.stride == stride &&
+           rb.m == e.rows && rb.k == e.cols;
+  };
+#ifndef NPU_DISABLE_LN_XBANK
+  const bool b_bank = !copy && in_bank(e.b, e.b_stride, e.b_once);
+  const bool a_bank = !b_bank && !e.a_rows && in_bank(e.a, e.a_stride, e.a_once);
+#else
+  const bool b_bank = false, a_bank = false;
+#endif
+  if (!e.a_const && !a_bank) npu_prepare_input(e.a, span(e.a_once ? 1 : e.rows, e.a_stride, e.cols));
+  if (!copy && !e.b_const && !b_bank)
+    npu_prepare_input(e.b, span(e.b_once ? 1 : e.rows, e.b_stride, e.cols));
+  if (e.a_rows) npu_prepare_input(e.a_rows, sizeof(uintptr_t) * e.rows);
+  const bool inval_after = npu_prepare_output(e.y, y_len, e.y_stride == (uint32_t)e.cols);
+  if (inval_after) g_npu_defer = false;  // see npu_gemm
+  uint64_t t1 = perf_get_mcycle64();
+
+  const uint32_t flags = (e.a_once ? NPU_LN_A_ONCE : 0u) | (e.b_once ? NPU_LN_B_ONCE : 0u) |
+                         (a_bank ? NPU_LN_A_BANK : 0u) | (b_bank ? NPU_LN_B_BANK : 0u) |
+                         (e.a_rows ? NPU_LN_A_ROWS : 0u) | (copy ? NPU_LN_COPY : 0u) |
+                         (e.y_bank ? NPU_LN_Y_BANK : 0u);
   npu_sync();
   NPU_REGW(0, e.a, e.a_stride);
   NPU_REGW(2, e.b, e.b_stride);
   NPU_REGW(4, e.y, e.y_stride);
-  NPU_REGW(6, e.lut, flags);
-  NPU_REGW(8, e.rows, e.b_rows);
-  NPU_REGW(10, e.cols, e.row_sums);
-  NPU_REGW(13, e.mult, e.shift);
-  NPU_REGW(15, e.zp, e.act_min);
-  NPU_REGW(17, e.act_max, 0);
-  forget_gemm_x();
-  if (e.ln_fuse || e.chain) {
-    NPU_REGW(NPU_R_MULT2, e.mult2, e.shift2);
-    NPU_REGW(NPU_R_ZP2, e.zp2, e.act_min2);
-    NPU_REGW(NPU_R_ACT_MAX2, e.act_max2, 0);
-  }
-  if (e.ln_fuse && e.ln_dedup) {  // after the writes above (they clear 23)
-    NPU_REGW(8, e.rows, e.dd_out);
-    NPU_REGW(11, e.row_sums, e.dd_a);
-    NPU_REGW(NPU_R_DD_B, e.dd_b, e.dd_beta);
-  }
+  NPU_REGW(6, e.params, flags);
+  NPU_REGW(8, e.rows, e.a_rows);
+  NPU_REGW(10, e.cols, 0);
   g_npu_node_npu_only = true;
-}
-}  // namespace
-
-void npu_ewise_launch(const NpuEwise& e) {
-  ewise_write_regs(e);
-  uint64_t t1;
-  NPU_GO(NPU_OP_EWISE, t1);
-  if (!g_npu_pending) g_npu_busy_cycles += perf_get_mcycle64() - t1;
-}
-
-void npu_ewise(const NpuEwise& e) {
-  uint64_t t0 = perf_get_mcycle64();
-  const size_t a_len = span(e.rows, e.a_stride, e.a_bcast ? 1 : e.cols);
-  const size_t b_len = e.b_rows ? e.b_len : span(e.rows, e.b_stride, e.b_bcast ? 1 : e.cols);
-  const size_t y_len = e.no_y ? 0 : span(e.rows, e.y_stride, e.cols);
-  const size_t s_len = e.row_sums ? sizeof(int32_t) * e.rows : 0;
-  if (!e.a_const) npu_prepare_input(e.a, a_len);
-  if (!e.b_const) npu_prepare_input(e.b, b_len);
-  if (e.b_rows) npu_prepare_input(e.b_rows, sizeof(uintptr_t) * e.rows * (e.chain ? 2 : 1));
-  if (e.chain && !e.c_const) npu_prepare_input(e.c, e.c_len);
-  const bool inval_after =
-      y_len ? npu_prepare_output(e.y, y_len, e.y_stride == (uint32_t)e.cols) : false;
-  const bool s_inval_after = s_len ? npu_prepare_output(e.row_sums, s_len, true) : false;
-  const size_t d_len = (e.ln_fuse && e.ln_dedup) ? npu_ew_dd_bytes(e.rows) : 0;
-  const bool d_inval_after = d_len ? npu_prepare_output(e.dd_out, d_len, true) : false;
-  if (inval_after || s_inval_after || d_inval_after) g_npu_defer = false;  // see npu_gemm
-  uint64_t t1 = perf_get_mcycle64();
-
-  ewise_write_regs(e);
-  NPU_GO(NPU_OP_EWISE, t1);
+  NPU_GO(NPU_OP_LN, t1);
   uint64_t t2 = perf_get_mcycle64();
 
-  // x_bank: X bank region B now holds y as a GEMM's X (ewise_write_regs
-  // dropped the old records). y is in memory too, unchanged until the record
-  // is dropped by the same rules as a GEMM's.
-  if (npu_ewise_x_bank_ok(e))
-    g_gemm_x[kXB] = {e.y, e.y_stride, g_npu_cpu_epoch, e.rows, e.cols, true};
-  if (y_len) {
-    if (inval_after) npu_cache_inval(e.y, y_len);
-    else add_clean(e.y, y_len);
-  }
-  if (s_len) {
-    if (s_inval_after) npu_cache_inval(e.row_sums, s_len);
-    else add_clean(e.row_sums, s_len);
-  }
-  if (d_len) {
-    if (d_inval_after) npu_cache_inval(e.dd_out, d_len);
-    else add_clean(e.dd_out, d_len);
-  }
+  drop_overwritten_x(e.y, y_len);
+  if (e.y_bank) g_gemm_x[kXB] = {e.y, e.y_stride, g_npu_cpu_epoch, e.rows, e.cols, true};
+  if (inval_after) npu_cache_inval(e.y, y_len);
+  else add_clean(e.y, y_len);
   uint64_t t3 = perf_get_mcycle64();
   if (!g_npu_pending) g_npu_busy_cycles += t2 - t1;
   g_npu_cache_cycles += (t1 - t0) + (t3 - t2);

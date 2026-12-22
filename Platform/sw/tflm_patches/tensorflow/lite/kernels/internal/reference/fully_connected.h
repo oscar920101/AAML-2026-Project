@@ -55,6 +55,7 @@ inline bool FullyConnectedInt8Npu(
   g.w_stride = accum_depth;
   g.w_trans = false;
   g.w_const = npu_is_model_const(filter_data);
+  g.w_packed = npu_packed_weights(filter_data);  // from Prepare, if any
   g.bias = bias_data;
   g.y = output_data;
   g.y_stride = output_depth;

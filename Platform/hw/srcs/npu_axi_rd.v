@@ -6,15 +6,17 @@
 // ceil(len/4) words; word i = bytes [addr+4i .. addr+4i+3] (little endian),
 // bytes beyond len are zero. Any byte alignment is allowed.
 //   * bursts: INCR, 4 bytes/beat, <= 256 beats, never crossing 4 KB
-//   * up to MAX_OUT bursts outstanding (R data returns in order, one ID)
+//   * up to max_out bursts outstanding (R data returns in order, one ID) and
+//     up to MD requests queued, so short bursts can hide the DDR latency
+//   * back-to-back requests stream without a gap on the R side: the next
+//     request's meta waits in n_* and is taken with the last beat
 //   * RREADY is dropped for one cycle when an unaligned request needs a final
 //     "flush" word (its last word lies entirely in the previous beat)
 // =============================================================================
-module npu_axi_rd #(
-    parameter MAX_OUT = 4
-) (
+module npu_axi_rd (
     input             clk,
     input             rst_n,
+    input      [ 4:0] max_out,     // 1..16
     // request
     input             req_valid,
     output            req_ready,
@@ -39,18 +41,16 @@ module npu_axi_rd #(
     // ------------------------------------------------------------------
     // request -> meta FIFO (for the R side) + burst issue (AR side)
     // ------------------------------------------------------------------
-    localparam MD = 4;  // meta FIFO depth
-    reg  [1:0]  m_off   [0:MD-1];
-    reg  [17:0] m_beats [0:MD-1];
-    reg  [17:0] m_words [0:MD-1];
-    reg  [ 2:0] m_tag   [0:MD-1];
-    reg  [1:0]  m_wp, m_rp;
-    reg  [2:0]  m_cnt;
+    localparam MD = 16;  // meta FIFO depth
+    // {off, tail (len mod 4), beats, words, tag}
+    (* ram_style = "distributed" *) reg [42:0] m_mem [0:MD-1];
+    reg  [3:0]  m_wp, m_rp;
+    reg  [4:0]  m_cnt;
 
     reg         ar_busy;          // bursts of the current request still to issue
     reg  [31:0] ar_cur;           // next burst address (4-byte aligned)
     reg  [17:0] ar_left;          // beats still to request
-    reg  [ 3:0] outstanding;      // bursts issued, RLAST not yet seen
+    reg  [ 4:0] outstanding;      // bursts issued, RLAST not yet seen
 
     wire        m_full  = (m_cnt == MD);
     assign req_ready = !ar_busy && !m_full;
@@ -75,20 +75,16 @@ module npu_axi_rd #(
             outstanding <= 0;
             m_wp <= 0;
         end else begin
-            outstanding <= outstanding + (ar_fire ? 4'd1 : 4'd0) - (r_last_fire ? 4'd1 : 4'd0);
+            outstanding <= outstanding + (ar_fire ? 5'd1 : 5'd0) - (r_last_fire ? 5'd1 : 5'd0);
             if (req_fire) begin
                 ar_busy <= 1'b1;
                 ar_cur  <= {req_addr[31:2], 2'b00};
                 ar_left <= req_beats;
-                m_off[m_wp]   <= req_addr[1:0];
-                m_beats[m_wp] <= req_beats;
-                m_words[m_wp] <= req_words;
-                m_tag[m_wp]   <= req_tag;
-                m_wp <= m_wp + 2'd1;
+                m_wp <= m_wp + 4'd1;
             end
             if (M_AXI_ARVALID) begin
                 if (M_AXI_ARREADY) M_AXI_ARVALID <= 1'b0;
-            end else if (ar_busy && (outstanding + (ar_fire ? 4'd1 : 4'd0)) < MAX_OUT) begin
+            end else if (ar_busy && outstanding < max_out) begin
                 M_AXI_ARVALID <= 1'b1;
                 M_AXI_ARADDR  <= ar_cur;
                 M_AXI_ARLEN   <= blen[7:0] - 8'd1;
@@ -99,6 +95,9 @@ module npu_axi_rd #(
         end
     end
 
+    always @(posedge clk)
+        if (req_fire) m_mem[m_wp] <= {req_addr[1:0], req_len[1:0], req_beats, req_words, req_tag};
+
     // ------------------------------------------------------------------
     // R side: pack beats into words
     // ------------------------------------------------------------------
@@ -106,6 +105,7 @@ module npu_axi_rd #(
     reg  [1:0]  r_off;
     reg  [17:0] r_beats_left; // beats still to receive for this request
     reg  [17:0] r_words_left; // words still to emit
+    reg         r_last_b;     // r_beats_left == 1
     reg  [ 2:0] r_tag;
     reg  [31:0] prev;
     reg         have_prev;
@@ -139,33 +139,34 @@ module npu_axi_rd #(
     endfunction
 
     reg  [1:0] r_tail;   // len mod 4 of current request
-    // keep len mod 4: words*4 - len = pad; derive from beats/off is awkward,
-    // so store it alongside the meta
-    reg  [1:0] m_tail [0:MD-1];
-    always @(posedge clk) if (req_fire) m_tail[m_wp] <= req_len[1:0];
-
-    wire        m_empty = (m_cnt == 0);
-    wire        pop_meta = !r_active && !m_empty;
+    // next request's meta, read out of the FIFO ahead of time
+    reg         n_v;
+    reg  [42:0] n_m;
+    wire        m_empty  = (m_cnt == 0);
+    // words left after this beat's word: 0 = no flush word needed
+    wire        beat     = r_active && !flush && M_AXI_RVALID;
+    wire        end_beat = beat && r_last_b &&
+                           (r_off == 2'd0 || r_words_left == (have_prev ? 18'd1 : 18'd0));
+    wire        take_n   = n_v && (!r_active || flush || end_beat);
+    wire        pop_meta = !m_empty && (!n_v || take_n);
     wire [31:0] w_now = (r_off == 2'd0) ? M_AXI_RDATA : pack(prev, M_AXI_RDATA, r_off);
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             m_rp <= 0; m_cnt <= 0;
+            n_v <= 1'b0; n_m <= 0; r_last_b <= 1'b0;
             r_active <= 1'b0; r_off <= 0; r_beats_left <= 0; r_words_left <= 0;
             r_tag <= 0; r_tail <= 0; prev <= 0; have_prev <= 1'b0; flush <= 1'b0;
             out_valid <= 1'b0; out_data <= 0; out_tag <= 0;
         end else begin
             out_valid <= 1'b0;
-            m_cnt <= m_cnt + (req_fire ? 3'd1 : 3'd0) - (pop_meta ? 3'd1 : 3'd0);
+            m_cnt <= m_cnt + (req_fire ? 5'd1 : 5'd0) - (pop_meta ? 5'd1 : 5'd0);
             if (pop_meta) begin
-                r_active     <= 1'b1;
-                r_off        <= m_off[m_rp];
-                r_beats_left <= m_beats[m_rp];
-                r_words_left <= m_words[m_rp];
-                r_tag        <= m_tag[m_rp];
-                r_tail       <= m_tail[m_rp];
-                have_prev    <= 1'b0;
-                m_rp <= m_rp + 2'd1;
+                n_v  <= 1'b1;
+                n_m  <= m_mem[m_rp];
+                m_rp <= m_rp + 4'd1;
+            end else if (take_n) begin
+                n_v <= 1'b0;
             end
             if (flush) begin
                 // last word = remaining bytes of prev (zero padded)
@@ -178,6 +179,7 @@ module npu_axi_rd #(
                 prev      <= M_AXI_RDATA;
                 have_prev <= 1'b1;
                 r_beats_left <= r_beats_left - 18'd1;
+                r_last_b     <= (r_beats_left == 18'd2);
                 if (r_off == 2'd0 || have_prev) begin
                     if (r_words_left != 0) begin
                         out_valid <= 1'b1;
@@ -186,17 +188,19 @@ module npu_axi_rd #(
                         r_words_left <= r_words_left - 18'd1;
                     end
                 end
-                if (r_beats_left == 18'd1) begin
-                    // last beat of this request
-                    if ((r_off != 2'd0) &&
-                        ((r_words_left - ((r_off == 2'd0 || have_prev) ? 18'd1 : 18'd0)) != 0))
-                        flush <= 1'b1;            // one more word to emit
-                    else
-                        r_active <= 1'b0;
-                end
+                // last beat of this request
+                if (end_beat)      r_active <= 1'b0;
+                else if (r_last_b) flush <= 1'b1;            // one more word to emit
+            end
+            // next request (overrides the end of the current one above)
+            if (take_n) begin
+                r_active     <= 1'b1;
+                {r_off, r_tail, r_beats_left, r_words_left, r_tag} <= n_m;
+                r_last_b     <= (n_m[38:21] == 18'd1);
+                have_prev    <= 1'b0;
             end
         end
     end
 
-    assign idle = !ar_busy && !M_AXI_ARVALID && (outstanding == 0) && m_empty && !r_active && !flush;
+    assign idle = !ar_busy && !M_AXI_ARVALID && (outstanding == 0) && m_empty && !n_v && !r_active && !flush;
 endmodule

@@ -9,7 +9,7 @@
 #     BIT       bitstream (default: Platform/build/out.bit, from `make prog`)
 #     UNTIL     UART text that ends the run (default "Total for"; a
 #               MODEL_SAMPLE_LIMIT build does not print it: use e.g.
-#               "npu_ewise calls" with OP_PROFILE)
+#               "npu_ln calls" with OP_PROFILE)
 #     LOG_DIR   where logs go (default: $FINAL/logs/runs)
 #     RISCV_BIN RISC-V gcc bin directory (default: the course toolchain in $HOME)
 #     VIVADO_SETTINGS  Vivado settings64.sh (default: ~/Xilinx/Vivado/2024.1/...)

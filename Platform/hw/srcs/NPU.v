@@ -5,7 +5,7 @@
 // Command set (funct3):
 //   0 REGW   reg[funct7] = rs1, reg[funct7+1] = rs2; returns rs1 + rs2 + funct7
 //            (the course stub's scalar compute, checked by lab menu test `a`)
-//   1 START  launch operation funct7 (1 GEMM, 2 EWISE, 3 ROWOP); returns immediately
+//   1 START  launch operation funct7 (1 GEMM, 2 LN, 3 ROWOP); returns immediately
 //   2 WAIT   stall until the running op has finished; returns its cycle count
 //   3 STATUS returns {31'b0, busy}
 // Register map and op semantics: Platform/sw/project/npu.h
@@ -110,14 +110,14 @@ module NPU (
     integer i;
 
     localparam OP_GEMM  = 7'd1;
-    localparam OP_EWISE = 7'd2;
+    localparam OP_LN = 7'd2;
     localparam OP_ROWOP = 7'd3;
 
     reg        op_busy;
     reg        wait_pend;
     reg [31:0] op_cycles;
-    reg        gemm_start, ewise_start, rowop_start;
-    wire       gemm_done, ewise_done, rowop_done;
+    reg        gemm_start, ln_start, rowop_start;
+    wire       gemm_done, ln_done, rowop_done;
 
     // Timing (105 MHz): the command from the CPU is registered once here
     // before it writes regs / starts an engine (the CPU-to-NPU route left no
@@ -147,14 +147,14 @@ module NPU (
             for (i = 0; i < 32; i = i + 1) regs[i] <= 32'd0;
             NPU_out <= 32'd0; NPU_done <= 1'b0;
             op_busy <= 1'b0; wait_pend <= 1'b0; op_cycles <= 32'd0;
-            gemm_start <= 1'b0; ewise_start <= 1'b0; rowop_start <= 1'b0;
+            gemm_start <= 1'b0; ln_start <= 1'b0; rowop_start <= 1'b0;
         end else begin
             NPU_done    <= 1'b0;
             gemm_start  <= 1'b0;
-            ewise_start <= 1'b0;
+            ln_start <= 1'b0;
             rowop_start <= 1'b0;
             if (op_busy) op_cycles <= op_cycles + 32'd1;
-            if (gemm_done || ewise_done || rowop_done) op_busy <= 1'b0;
+            if (gemm_done || ln_done || rowop_done) op_busy <= 1'b0;
 
             if (fast_done) begin
                 NPU_out  <= 32'd0;
@@ -169,10 +169,10 @@ module NPU (
                         if (c_f7[4:0] != 5'd31) regs[c_f7[4:0] + 5'd1] <= c_rs2;
                     end
                     3'd1: begin
-                        if (!op_busy && (c_f7 == OP_GEMM || c_f7 == OP_EWISE ||
+                        if (!op_busy && (c_f7 == OP_GEMM || c_f7 == OP_LN ||
                                          c_f7 == OP_ROWOP)) begin
                             gemm_start  <= (c_f7 == OP_GEMM);
-                            ewise_start <= (c_f7 == OP_EWISE);
+                            ln_start <= (c_f7 == OP_LN);
                             rowop_start <= (c_f7 == OP_ROWOP);
                             op_busy     <= 1'b1;
                             op_cycles   <= 32'd0;
@@ -187,7 +187,7 @@ module NPU (
                     end
                 endcase
             end
-            if (wait_pend && !op_busy && !gemm_start && !ewise_start && !rowop_start) begin
+            if (wait_pend && !op_busy && !gemm_start && !ln_start && !rowop_start) begin
                 wait_pend <= 1'b0;
                 NPU_out   <= op_cycles;
                 NPU_done  <= 1'b1;
@@ -224,11 +224,15 @@ module NPU (
     wire [ 3:0] seg_nbytes = e_seg_valid ? e_seg_nbytes : r_seg_valid ? r_seg_nbytes : g_seg_nbytes;
     wire [63:0] seg_data   = e_seg_valid ? e_seg_data   : r_seg_valid ? r_seg_data   : g_seg_data;
 
-    // EWISE -> GEMM X banks (LayerNorm output, chain mode flags[11])
+    // LN engine <-> GEMM X banks (region B): y written, a or b read
     wire        e_xb_v;
     wire [ 4:0] e_xb_bank;
     wire [11:0] e_xb_wa;
     wire [31:0] e_xb_wd;
+    wire        e_xr_v, e_xr_qv;
+    wire [ 4:0] e_xr_bank;
+    wire [11:0] e_xr_ra;
+    wire [31:0] e_xr_q;
 
     npu_rowop u_rowop (
         .clk(clk), .rst_n(npu_rst_n), .start(rowop_start), .done(rowop_done),
@@ -242,26 +246,20 @@ module NPU (
         .seg_space(seg_space), .wr_idle(wr_idle)
     );
 
-    npu_ewise u_ewise (
-        .clk(clk), .rst_n(npu_rst_n), .start(ewise_start), .done(ewise_done),
+    npu_ln u_ln (
+        .clk(clk), .rst_n(npu_rst_n), .start(ln_start), .done(ln_done),
         .cfg_a_addr(regs[0]), .cfg_a_stride(regs[1]),
         .cfg_b_addr(regs[2]), .cfg_b_stride(regs[3]),
         .cfg_y_addr(regs[4]), .cfg_y_stride(regs[5]),
-        .cfg_lut_addr(regs[6]), .cfg_flags(regs[7]),
-        .cfg_btab_addr(regs[9]),       // K register: unused by EWISE otherwise
-        .cfg_sum_addr(regs[11]),       // X_OFF register: unused by EWISE otherwise
+        .cfg_p_addr(regs[6]), .cfg_flags(regs[7]),
+        .cfg_t_addr(regs[9]),
         .cfg_m(regs[8]), .cfg_n(regs[10]),
-        .cfg_mult(regs[13]), .cfg_shift(regs[14]), .cfg_zp(regs[15]),
-        .cfg_act_min(regs[16]), .cfg_act_max(regs[17]),
-        .cfg_mult2(regs[18]), .cfg_shift2(regs[19]), .cfg_zp2(regs[20]),
-        .cfg_act_min2(regs[21]), .cfg_act_max2(regs[22]),
-        .cfg_dd_a(regs[12]),           // W_OFF register: unused by EWISE otherwise
-        .cfg_dd_b(regs[23]), .cfg_dd_beta(regs[24]),
         .rq_valid(e_rq_valid), .rq_ready(rq_ready), .rq_addr(e_rq_addr), .rq_len(e_rq_len), .rq_tag(e_rq_tag),
         .rd_valid(rd_valid), .rd_data(rd_data), .rd_tag(rd_tag), .rd_idle(rd_idle),
         .seg_valid(e_seg_valid), .seg_addr(e_seg_addr), .seg_nbytes(e_seg_nbytes), .seg_data(e_seg_data),
         .seg_space(seg_space), .wr_idle(wr_idle),
-        .xbo_v(e_xb_v), .xbo_bank(e_xb_bank), .xbo_wa(e_xb_wa), .xbo_wd(e_xb_wd)
+        .xbo_v(e_xb_v), .xbo_bank(e_xb_bank), .xbo_wa(e_xb_wa), .xbo_wd(e_xb_wd),
+        .xbr_v(e_xr_v), .xbr_bank(e_xr_bank), .xbr_ra(e_xr_ra), .xbr_q_v(e_xr_qv), .xbr_q(e_xr_q)
     );
 
     npu_gemm u_gemm (
@@ -274,15 +272,18 @@ module NPU (
         .cfg_x_off(regs[11]), .cfg_w_off(regs[12]),
         .cfg_mult(regs[13]), .cfg_shift(regs[14]), .cfg_zp(regs[15]),
         .cfg_act_min(regs[16]), .cfg_act_max(regs[17]),
+        .cfg_gap(regs[31][11:8]),
         .rq_valid(g_rq_valid), .rq_ready(rq_ready), .rq_addr(g_rq_addr), .rq_len(g_rq_len), .rq_tag(g_rq_tag),
         .rd_valid(rd_valid), .rd_data(rd_data), .rd_tag(rd_tag), .rd_idle(rd_idle),
         .seg_valid(g_seg_valid), .seg_addr(g_seg_addr), .seg_nbytes(g_seg_nbytes), .seg_data(g_seg_data),
         .seg_space(seg_space), .wr_idle(wr_idle),
-        .ext_xb_v(e_xb_v), .ext_xb_bank(e_xb_bank), .ext_xb_wa(e_xb_wa), .ext_xb_wd(e_xb_wd)
+        .ext_xb_v(e_xb_v), .ext_xb_bank(e_xb_bank), .ext_xb_wa(e_xb_wa), .ext_xb_wd(e_xb_wd),
+        .ext_rd_v(e_xr_v), .ext_rd_bank(e_xr_bank), .ext_rd_ra(e_xr_ra), .ext_rq_v(e_xr_qv), .ext_rq(e_xr_q)
     );
 
-    npu_axi_rd #(.MAX_OUT(4)) u_rd (
+    npu_axi_rd u_rd (
         .clk(clk), .rst_n(npu_rst_n),
+        .max_out(regs[31][4:0] == 5'd0 ? 5'd16 : regs[31][4:0]),
         .req_valid(rq_valid), .req_ready(rq_ready), .req_addr(rq_addr), .req_len(rq_len), .req_tag(rq_tag),
         .out_valid(rd_valid), .out_data(rd_data), .out_tag(rd_tag), .idle(rd_idle),
         .M_AXI_ARADDR(M_AXI_ARADDR), .M_AXI_ARLEN(M_AXI_ARLEN), .M_AXI_ARVALID(M_AXI_ARVALID),

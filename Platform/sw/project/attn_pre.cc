@@ -243,25 +243,6 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
     return kTfLiteOk;
   }
 
-  if (uniform && T <= NPU_EW_MAX_COLS && rows <= NPU_EW_MAX_ROWS) {
-    const int m0 = (uint8_t)mask[0];
-    if (d.lut_mask != m0) {
-      npu_sync();
-      BuildTable(&d, (int8_t)m0);
-      d.lut_mask = m0;
-    }
-    NpuEwise e;
-    e.a = S; e.a_stride = (uint32_t)T; e.a_bcast = false; e.a_const = false;
-    e.b = S; e.b_stride = 0; e.b_bcast = true; e.b_const = true;  // LB is all zero
-    e.y = C; e.y_stride = (uint32_t)T;
-    e.rows = rows; e.cols = T;
-    e.mode = NPU_EW_MODE_ADD;
-    e.lut = d.lut;
-    e.mult = 1 << 30; e.shift = 1; e.zp = 0; e.act_min = -128; e.act_max = 127;
-    npu_defer_next();  // the node's only launch (npu.h)
-    npu_ewise(e);
-    return kTfLiteOk;
-  }
   npu_sync();
   for (int r = 0; r < rows; ++r)
     for (int j = 0; j < T; ++j) C[r * T + j] = Chain(d, S[r * T + j], mask[j]);
