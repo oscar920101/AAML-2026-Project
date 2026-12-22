@@ -5,10 +5,10 @@
 | | |
 |---|---|
 | Result | 5 / 5 public tests PASS (outputs identical to the golden values) |
-| Latency, 5 samples | **437 ms** (45,946,169 cycles at 105 MHz); baseline about 4,049 s |
-| Clock / timing | 105 MHz, WNS +0.075 ns, WHS +0.005 ns (fresh clone, unmodified `build_SoC.tcl`) |
+| Latency, 5 samples | **272 ms** (28,621,398 cycles at 105 MHz); baseline about 4,049 s |
+| Clock / timing | 105 MHz, WNS +0.136 ns, WHS +0.005 ns (fresh clone, unmodified `build_SoC.tcl`) |
 | How to run | the course flow, unchanged: `make prog`, then `make run`, menu `t` |
-| Resources | 56.4 K / 63.4 K LUT, 131.5 / 135 BRAM, 240 / 240 DSP (NPU: 27.9 K LUT, 236 DSP) |
+| Resources | 51.7 K / 63.4 K LUT, 133 / 135 BRAM, 240 / 240 DSP (NPU: 27.2 K LUT, 236 DSP) |
 
 - **NPU** (`Platform/hw/srcs/NPU.v`, `npu_*.v`), driven by the patched
   `batch_matmul.h` and `fully_connected.h` (`Platform/sw/tflm_patches/`):
@@ -132,7 +132,10 @@ Please specify any additional comment you want the TAs to know when grading your
     the GEMM's input buffers, so the FULLY_CONNECTED after it does not read X
     from memory (`X_KEEP`); the first FFN layer does the same for the second,
     and the second FFN layer and the attention output for the next LayerNorm.
-    Every tensor is still written to memory as usual.
+    A GEMM output that only the NPU reads this way (its one reader is the
+    next op, which takes it from inside the NPU) is not written to memory.
+    Prepare decides this from the graph alone, not from the data; every other
+    tensor is still written as usual.
   - **Sparse FFN (pass 11).** The first FFN layer's activation sets most
     outputs to the zero point. The NPU notes the columns that are at the zero
     point in all 25 rows of a pass; the second layer skips them, and does not
@@ -209,6 +212,13 @@ Please specify any additional comment you want the TAs to know when grading your
     forwarding path).
   - `CPU.v` / `NPU.v`: the local reset registers have `max_fanout = 100`
     (was 300).
+  - `dcache_pro.v` / `tag_block18b.v` / `way_32Bx512.v`: the next-state logic
+    is written as one-hot equations in which the tag compare enters last, and
+    each half of the tag RAM has its own comparator. Checked against the
+    previous D-cache in lock step on 100 million random cycles
+    (`tools/hw_sim/dcache_eq`): same outputs in every cycle.
+  - `MEM.v`: the sign bit of a byte / half-word load joins in the last LUT of
+    the load path (same result, checked on 20 million random inputs).
 - **NPU changes for 105 MHz:**
   - `NPU.v`: a CPU command is registered once inside the NPU before it
     writes the NPU registers or starts an engine. `NPU_done` of a launch
@@ -440,9 +450,8 @@ Please specify any additional comment you want the TAs to know when grading your
   - The int8 RSQRT and TANH kernels (`tflm_patches/.../elementwise.cc`,
     `tanh.cc`) build a 256-entry output table by running the stock
     computation on every possible input byte. Eval then looks results up.
-  - ADD, SUB, MUL, SQUARED_DIFFERENCE, SOFTMAX and MEAN build the NPU's
-    input-rescaling, exp and row-sum tables for their quantization
-    parameters.
+  - `AAML_LAYER_NORM` builds the LayerNorm engine's constants and tables, and
+    SOFTMAX the NPU's exp tables, for their quantization parameters.
   - The int8 MEAN over the last axis (`tflm_patches/.../reduce_common.cc`,
     `project/fast_reduce.cc`) tabulates its float tail
     `round(sum/inner*scale+bias)+zp`. The output is a non-decreasing step

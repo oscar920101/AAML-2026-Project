@@ -49,23 +49,29 @@ bit-exact with the golden outputs.
 | + ROWOP two rows overlapped (front FSM sums row r + 1 while the back FSM does RECIP and OUT of row r) | 9.5 M | about 111 instead of 145 cycles per 125-wide softmax row; ATTN_PRE 296 K → 228 K cycles (round 48, 504 ms) |
 | + HEAD_BMM: W first and X under the compute, Y written back as whole lines (GEMM `P_OUTER`) | 9.5 M | HEAD_BMM 445 K → 358 K cycles per inference (round 49, 499 ms) |
 | + CPU/NPU timing to 105 MHz, CPU/NPU overlap (deferred NPU wait), ROWOP RECIP under OUT, early D-cache invalidation | 9.2 M | rounds 50–63 on branch exp/105mhz, merged 2026-12-19 (437 ms) |
+| + streaming LayerNorm engine, sparse FFN 2, `AAML_SELF_ATTN`, reference rows, 128-byte write bursts | 6.0 M | `npu_ln.v` replaces the EWISE engine; columns and heads that add nothing are skipped (round 64, 285 ms) |
+| + GEMM outputs that only the NPU reads stay out of memory (`NO_Y`), write bursts up to 512 bytes | 5.7 M | fewer writes between the weight reads (round 66, 272 ms) |
 
-Full board run of the submission (8,000,000-byte arena, unmodified
-`build_SoC.tcl`, **105 MHz**, WNS +0.075 ns / WHS +0.005 ns, built from a
-fresh clone with `make prog`; round 63). The round 49 version ran at 95 MHz
+Full board run of this version (17,000,000-byte arena, unmodified
+`build_SoC.tcl`, **105 MHz**, WNS +0.136 ns / WHS +0.005 ns, built from a
+fresh clone with `tools/hw_build_only.sh`; round 66). Round 63 took 45.9 M
+cycles (437 ms, 105 MHz, WNS +0.075 ns). The round 49 version ran at 95 MHz
 (47.4 M cycles, 0.499 s, WNS +0.119 ns), kept for timing margin until the
 CPU timing fixes of rounds 50–57.
 
 | Samples | Result | Cycles |
 |---|---|---|
-| 0–4 | all PASS | 9.15 M, 9.12 M, 9.17 M, 9.22 M, 9.29 M |
-| Total | 5 / 5 PASS | **45.9 M** (0.437 s at 105 MHz) |
+| 0–4 | all PASS | 5.58 M, 5.35 M, 5.64 M, 5.84 M, 6.21 M |
+| Total | 5 / 5 PASS | **28.6 M** (0.272 s at 105 MHz) |
+
+The time now depends on the input (skipped columns and heads), so samples
+differ by up to 16%.
 
 Per-round history, including failed attempts, is in [`NOTES.md`](../NOTES.md).
 The rules for which files may change are in [`CLAUDE.md`](../CLAUDE.md).
 
 The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
-(about 4,049 s), so this is about 9,300x faster in wall-clock time.
+(about 4,049 s), so this is about 14,900x faster in wall-clock time.
 
 ## 1. Overview
 
@@ -108,7 +114,7 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
 | `npu_rowop.v` | Per-row SOFTMAX (max, exp-sum, reciprocal, scale) and ROWSUM, optional 256-byte input remap |
 | `npu_requant.v` | Bit-exact TFLM `MultiplyByQuantizedMultiplier` + zero point + clamp (9 stages) |
 | `npu_axi_rd.v` | Read requests {addr, len, tag} → AXI bursts (≤256 beats, no 4 KB crossing); unaligned starts are re-packed |
-| `npu_axi_wr.v` | Byte segments {addr, ≤8 bytes} → AXI writes with strobes. Consecutive segments of one 32-byte line are merged into one entry (flushed when the line is full, the next segment does not continue it, or after 15 idle cycles); whole lines that follow each other go out as one burst of up to 4 lines, ending at a 128-byte boundary. Asks the D-cache to invalidate each line before writing it |
+| `npu_axi_wr.v` | Byte segments {addr, ≤8 bytes} → AXI writes with strobes. Consecutive segments of one 32-byte line are merged into one entry (flushed when the line is full, the next segment does not continue it, or after 15 idle cycles); whole lines that follow each other go out as one burst of up to 16 lines, ending at a 512-byte boundary (`reg[31][6:5]`: 0 = 512, 1 = 128, 2 = 256 bytes). The FIFO holds 32 lines; `seg_space` tells the engines about at most 8 free ones. Asks the D-cache to invalidate each line before writing it |
 | `npu_ram.v` | BRAM wrappers, X bank (region A 2048+512 words, region B 1024 words), GEMM DSP cell (`npu_mac2`, a DSP48E1 instance) |
 
 ### GEMM (op 1)
@@ -210,6 +216,14 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
   `YS[n] = clamp8(MBQM((sum_t Y[t,n] << s) + add, mult, shift) + zp)`: the
   context row of a uniform attention, computed while V is written (it was a
   GEMM of its own that read V back).
+* **NO_Y** (flag 16384, packed mode): Y goes to the X bank only (Y_XBANK,
+  Y_XBANK_B) or only into the Y_SUM row, not to memory; the Y_SUM row is
+  still written. The 8 to 16-byte writes of Y between the weight reads slowed
+  the reads down. The driver sets it when the graph says Y has one reader, the
+  next node, and that node's Prepare claimed it (`npu_claim()` in `npu.h`):
+  FFN 2's sparse X, the LN engine's A, or a uniform attention's sum. Any other
+  launch writes Y. `-DNPU_DISABLE_NOY` turns it off. host_sim fills such a Y's
+  memory with 0x55, so a reader that was missed fails there.
 * **ACC_BIAS / BIAS_KEEP** (flags 2048 / 4096): an M = 1 launch that adds its
   products to the bias banks instead of writing Y, and a launch that uses what
   is there. `AAML_SELF_ATTN` sums the columns of the uniform heads this way
@@ -289,7 +303,18 @@ TFLM ops.
   −5.5 tiles (111.5 → 106), no cycle changes. Larger shapes go to the CPU. Packed GEMM added about 8 K
   LUTs (wrap counters, wider row capture and drain FIFO) and 8 RAMB36
   (16 W banks).
-* Branch `exp/105mhz` runs at 105 MHz: WNS +0.075 ns (WHS +0.005 ns)
+* Round 66 runs at 105 MHz: WNS +0.136 ns (WHS +0.005 ns) from a fresh clone
+  with the unmodified `build_SoC.tcl`; 51.7 K LUT, 133 BRAM tiles, 240 DSPs
+  (NPU 27.2 K LUT). The tightest NPU paths are long routes without logic (LN
+  parameter tables, `dfifo` write address), not deep logic. 110 MHz: the
+  same design failed by 0.48 ns on 15 CPU / AXI reader endpoints; those paths
+  are rewritten here, but no complete 110 MHz build exists yet.
+* **RAM inference trap (Vivado 2024.1).** A true dual-port RAM with one port
+  shared by writes and reads through an address mux was synthesized without
+  the mux: every write went to the read address. RTL simulation passes; the
+  netlist and the board are wrong. Give such tables one write port and one
+  separate read port (see the Rxs table in `npu_ln.v`).
+* Branch `exp/105mhz` (round 63) ran at 105 MHz: WNS +0.075 ns (WHS +0.005 ns)
   from a fresh clone with the unmodified `build_SoC.tcl` (round 63; rounds
   57–62 had +0.022 ns, the same in two fresh-clone builds); 56.4 K LUT,
   131.5 BRAM tiles, 240 DSPs (NPU 27.9 K LUT). The worst path is the
@@ -658,10 +683,10 @@ stale known-clean records survive and a later NPU op can read stale DDR.
 
 Arena size: stock TFLM needs ≥ 961,312 bytes for this model. The Makefile
 default (262,144) is too small. Development used 2 MB; the course's sample
-log uses 8,000,000. Set it in `Platform/sw/project.mk`:
+log uses 8,000,000; this version needs about 9.4 MB. Set it in `Platform/sw/project.mk`:
 
 ```
-TENSOR_ARENA_SIZE := 8000000
+TENSOR_ARENA_SIZE := 17000000      # Prepare keeps reordered FFN 2 weights
 APP_DEFINES += -DOP_PROFILE -DMODEL_SAMPLE_LIMIT=1   # optional
 ```
 

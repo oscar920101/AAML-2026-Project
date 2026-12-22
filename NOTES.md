@@ -76,8 +76,37 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
 | 61 | 2026-12-18 | exp/105mhz (RTL + software, not kept) | EWISE LUT preload: new NPU op OP_EWPRE (funct3 1, funct7 4) loads the LayerNorm fused-launch LUT (1600 words) while the preceding FC runs; the fused launch carries KEEP_LUT and waits only if the preload is unfinished. GEMM / ROWOP rq_ready gated by ~e_rq_valid. Host model and 5 hw_sim cases added. | 45,941,413 (437 ms) | 105 MHz | −0.065 ns (fresh clone; D-cache idx_fast_w0 → idx_cpu_w0, and a GEMM SRL route −0.014) | 5/5 PASS on the board (measurement only, negative-slack bitstream), compare_models 100 IDENTICAL. Net −174 cycles vs round 60: the LN fused launch dropped 24 K (590,684 → 566,661) but the preload takes read bandwidth from read-bound FCs (M=1 512×512 +8 K, M=125 flags 1 +3.2 K, 2048×512 +1.6 K). No gain and negative slack: dropped, branch reset to round 60. Patch kept outside the repo. hw_sim not finished (stopped when dropped). |
 | 62 | 2026-12-18 | exp/105mhz (final check, round 60 code) | Final check before handing over: rules (`CLAUDE.md`, `docs/TA_QA.md`) against the branch; fresh clone of c26c790 built with `tools/hw_build_only.sh`, board run from that clone (`run_eval.sh`). README, HANDOFF and NPU_DESIGN updated for the branch. | 45,940,678 (437 ms) | 105 MHz | +0.022 ns, WHS +0.010 ns (fresh clone; same as round 57, bitstream differs only in the header timestamp) | 5/5 PASS; compare_models 100 IDENTICAL; 56.7 K LUT, 131.5 BRAM, 240 DSP. No forbidden file changed (`build_SoC.tcl`, `.xdc`, `tflite-micro/`, AXI, memory map, `mcycle`); `tflm_runner.cc` changes only behind `#ifdef`; clock a multiple of 5 MHz. |
 | 63 | 2026-12-19 | exp/regw-stub (on exp/105mhz) | Lab menu test `a` (course `platform_test.cc`, "NPU Scalar Compute") failed on main and this branch: it sends funct3 0, funct7 5, rs1 100, rs2 200 and expects the course stub's `rs1 + rs2 + funct7` = 305; our REGW returned 0. `NPU.v`: REGW now answers in the registered-command cycle (like STATUS, +1 cycle per REGW) with `c_rs1 + c_rs2 + c_f7`, so the adder is fed by NPU registers, not the CPU-to-NPU route; START still answers at once. The driver ignores the value. C model returns the same; hw_sim checks every REGW's return value. | 45,946,169 (437 ms) | 105 MHz | +0.075 ns, WHS +0.005 ns (fresh clone; worst path D-cache `idx_fast_w0` → FSM) | 5/5 PASS (+5.5 K cycles for 5 samples, 0.01%: one cycle per REGW, about 1.1 K a sample); lab menu `a`: ALL PASS (32 checks); RERUN_OK (4 × 437 ms); compare_models 100 IDENTICAL; hw_sim 167/167 STALL 0 and 1 (every REGW return checked). Kept. Merged into main (fast-forward) on 2026-12-19 at the user's request, at 105 MHz; the 95 MHz round 49 version is main commit 1b1f2c4. |
+| 64 | 2026-12-22 | exp/ln-ram-fix 53c76d8 | Do less work instead of the same work faster. Sparse FFN 2 (`npu_sparse.v`; neurons reordered, model pass 11), streaming LayerNorm engine `npu_ln.v` in place of EWISE, `AAML_SELF_ATTN` with uniform heads skipped dynamically and the V column sum from the GEMM drain (`Y_SUM`, `ACC_BIAS`; passes 12-13), reference rows (`REF`, pass 14), 128-byte write bursts, radix-2 divider (−4 K LUT). | 29,977,635 (285 ms) | 105 MHz | +0.063 ns, WHS +0.008 ns (fresh clone) | 5/5 PASS, −34.8% (round 63). STRESS_MATCH; Verilator 241/241 with 4 bus settings. First board run (ref1) gave wrong outputs, see Notes "RAM inference". |
+| 64b | 2026-12-22 | exp/110mhz, exp/110mhz2 | Round 64 at 110 MHz, first as is (c110), then with the D-cache next-state logic as one-hot equations, split tag compare, late load sign bit and a shorter AXI read address path (m110). | — | 110 MHz | c110: −0.476 ns, 15 endpoints (D-cache FSM, load path, `u_rd`). m110: not finished, killed for lack of memory in routing (estimate −0.83 ns then) | Not kept at 110 MHz. The timing edits stay (D-cache lock step 100 M cycles identical, Verilator same cycles). |
+| 65 | 2026-12-22 | exp/dram-banks (software + model, round 64 bitstream) | Place the arena and alternate LN outputs in other DRAM banks than the weights (MIG map BANK_ROW_COLUMN, 32 MB per bank), to avoid row reopening. | 29,971,514 (285 ms) | 105 MHz | (round 64 bitstream) | 5/5 PASS, no gain (−0.02%). Dropped: the bank conflict was not the cause. |
+| 66 | 2026-12-22 | exp/r65 08a6742 | `NO_Y`: a GEMM output whose only reader is the next node, inside the NPU, is not written to memory (23 launches per sample). Write bursts up to 512 bytes, write FIFO 8 -> 32 lines. Includes the timing edits of 64b. Reason: round 64 profile (sample 1, TOTAL 5.70 M: FC 3.54 M, LN 0.95 M) against the RTL simulation: FFN 1 with REF took 367 K on the board vs 266 K, one LN 29.3 K vs 19.9 K, both with writes between reads. | 28,621,398 (272 ms) | 105 MHz | +0.136 ns, WHS +0.005 ns (fresh clone) | 5/5 PASS, −4.5% (round 64), −37.7% (round 63). Same sample after: TOTAL 5.25 M, FC 3.37 M, LN 0.78 M. compare_models 100 IDENTICAL; RERUN_OK (4 x 272 ms); STRESS_MATCH (15 values); lab menu `a` ALL PASS (32 checks); Verilator 271/271 with 4 bus settings. xsim (run.sh 0 / 1, 271 cases): still running when this was written (about 7 h each). |
 
 ## Notes
+
+- RAM inference (Vivado 2024.1, round 64). The LN engine's `rx` table was one
+  true dual-port RAM for two lanes, with write and read address muxed onto one
+  port. Synthesis dropped the mux: every write went to the read address, so all
+  outputs were wrong on the board while RTL simulation passed. Found by running
+  the synthesized netlist of `npu_ln` next to the RTL in lock step. Use simple
+  dual-port RAMs (one write port, one read port). When the board differs from
+  the simulation, compare node by node with `-DNODE_HASH` on board and host_sim.
+- Where the time goes after round 66 (RTL simulation, sample 0, 5.30 M cycles).
+  FFN 1 without REF is limited by the DSPs (5 launches, 332 K each, weights
+  read in 264 K); FFN 2, FFN 1 with REF and the M = 1 FCs by the 4 B/cycle AXI
+  read (about 1.9 M together). Pure NPU writes reach 3.8 B/cycle on the board,
+  so LN is slowed by mixing reads and writes, not by the write path.
+- Tried or analysed in rounds 64-66 and not used:
+  - AXI reads in flight 2 instead of 16: sample 0 6.00 M -> 7.30 M.
+  - REF for the other FFN 1 layers: nearly every column differs within each
+    group of 25 rows (510-512 of 512), nothing to skip.
+  - Weight compression: about 7.3 bits of entropy per weight.
+  - More MACs from LUTs: about 8-11 K LUT for 25% more, not routable.
+  - Reading through the CPU's AXI master: needs a data port between CPU and
+    NPU, which the rules allow only for coherence.
+- Open: `exp/110c` 482cf75 (110 MHz: one more register for the LN tables,
+  `dfifo` in four parts, softmax S table in block RAM) passes Verilator
+  271/271 but has never been built. A software-only idea, not measured: the CPU
+  loads weights and sends them to the NPU with custom instructions.
 
 - NPU launch tracer (2026-12-17, exp/105mhz; `-DOP_PROFILE -DNPU_TRACE`,
   `tools/board/npu_trace.py <log>`). Every NPU launch is recorded by node,

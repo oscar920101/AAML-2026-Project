@@ -88,6 +88,31 @@ slack 會飄 ±0.3 ns，負 slack 會讓 BASIC 直接變 0，所以交 95 MHz。
 
 LAT_rank（最多 20 分）看各組 latency 排名；再優化就是為了這部分。
 
+### 本機分支 `exp/r65`：105 MHz、272 ms（2026-12-22，尚未 merge、尚未 push）
+
+這個分支接在 main ca07dda 之後（round 64–66，細節見 `NOTES.md`）。上面的表仍是 main 的數字。
+
+| 項目 | 數值 |
+|---|---|
+| 正確性 | 5 / 5 golden PASS |
+| Latency（5 筆總和） | **272 ms**（28,621,398 cycles），比 main 快 37.7% |
+| Clock | 105 MHz |
+| WNS / WHS | +0.136 ns / +0.005 ns（乾淨 clone、未修改的 `build_SoC.tcl`） |
+| 資源 | LUT 51.7 K（81%）、BRAM 133/135、DSP 240/240 |
+| 其他驗證 | `compare_models.sh 100` IDENTICAL、RERUN_OK（4 × 272 ms）、STRESS_MATCH、Lab 選單 `a` ALL PASS、Verilator 271/271（4 種匯流排設定）；xsim `run.sh 0`／`1` 還在跑（每輪約 7 小時） |
+
+| 做了什麼 | 說明 |
+|---|---|
+| FFN 第二層跳過用不到的欄 | 第一層輸出多半是 zero point；NPU 記下哪些欄整個 pass（25 列）都沒用到，不算也不載入權重 |
+| 新的 LayerNorm 引擎 `npu_ln.v` | 取代 EWISE；殘差 ADD 加整個 LayerNorm 一次 launch 做完 |
+| `AAML_SELF_ATTN` | softmax 結果固定的 head 動態跳過（任何輸入都 bit-exact） |
+| 參考列（REF） | 最後幾層有很多欄在所有 token 都相同，只算一次 |
+| 輸出不寫回（NO_Y）、寫入 burst 最長 512 bytes | 只有 NPU 自己會讀的輸出不進記憶體，減少 DDR 讀寫換向 |
+| D-cache、load 路徑時序 | 只改寫邏輯的寫法，行為不變 |
+
+**改 RTL 要注意：** Vivado 2024.1 會把「寫入和讀取位址用 mux 共用一個 port」的 true dual-port RAM
+合成錯，RTL 模擬照樣 PASS、上板全錯。表格請用一寫一讀的 RAM（見 `NOTES.md` 的 RAM inference）。
+
 ### 分支 `exp/105mhz`：105 MHz、437 ms（2026-12-19 已 merge 進 main）
 
 round 49 之後的優化在這個分支完成（各輪細節見 `NOTES.md` 的 round 50–63），2026-12-19 fast-forward 進 main。
@@ -287,7 +312,7 @@ make prog      # 建 bitstream 並燒錄，約 13–25 分鐘（看電腦），�
 make run       # 編軟體、開 UART、上傳程式（約 4 分鐘），出現選單後按 t
 ```
 
-`Platform/sw/project.mk` 已經 commit（arena 8,000,000 bytes、改寫後的模型），不用另外設定。
+`Platform/sw/project.mk` 已經 commit（arena 17,000,000 bytes、改寫後的模型），不用另外設定。
 
 **正常的輸出長這樣（每筆都要 PASS，最後的總時間約 437 ms）：**
 
