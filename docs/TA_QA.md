@@ -16,18 +16,23 @@
 | 12/02 | Prepare 預先處理（重排 weight、requant 查表） | 可以 | 所有查表都在 Prepare 建；README 要註明 |
 | 12/03 | 跳過只供給常數 MUL 的上游 Q/K、P·V 只算一列 | 以 12/03 的開放／禁止規則回答：數學等價的動態跳過可以 | `AAML_UNIFORM_ATTN` 拿掉 Q/K 投影、Q·Kᵀ，P·V 只算一列 |
 | 12/03 | 為了 timing 改 CPU RTL | 可以改微架構（pipeline、cache、官方擴充指令） | README 逐檔列出的 CPU 時序修正 |
-| 12/03 | 時脈 | 在 `platform_config` 以 5 MHz 為單位調整（spec 原本誤寫 5 Hz） | 95 MHz |
+| 12/03 | 時脈 | 在 `platform_config` 以 5 MHz 為單位調整（spec 原本誤寫 5 Hz） | 105 MHz |
 | 12/03 | 最後一層 attention 之後只算 [CLS] 列 | 可以 | 模型改寫 pass 4 |
 | 12/06 | baseline 的 latency | 不提供 | 用課程的 baseline log（263.17 G cycles @ 65 MHz）比較 |
-| 12/06 | `project.mk` 評分用哪份 | 自訂設定就 `git add -f` 加進 repo，評分用我們的；沒加就用預設 | 已 commit（arena 8,000,000、改寫後的模型） |
+| 12/06 | `project.mk` 評分用哪份 | 自訂設定就 `git add -f` 加進 repo，評分用我們的；沒加就用預設 | 已 commit（arena 17,000,000、改寫後的模型） |
 | 12/06 | NPU 的 AXI 寬度 32 → 128 bit | 不行（AXI 相關設定都不能改） | AXI 不動 |
 | 12/06 | block design 加 CPU–NPU 間非 AXI 的 req/ack | 可以（spec 允許為 hardware coherence 加 port） | round 3 的硬體 coherence |
 | 12/06 | 最後一層 attention 本身也只算 query 第 0 列 | 對任意輸入數學等價、跑得起來就可以 | 不需要另外做：最後一層是 uniform 層（`AAML_UNIFORM_ATTN`），Q/K 投影已省掉，context 本來就只算一列（模型改寫工具的輸出可確認） |
 | 12/07 | cycle 計數範圍、Prepare 跑幾次 | 「可以在 runner 和 profile 中自行確認」 | 已確認：課程原始 `tflm_runner.cc` 只在 `interpreter.Invoke()` 前後讀 `mcycle`；`AllocateTensors()`（Prepare）在迴圈前只跑一次，不計時 |
-| 12/07 | 離線圖轉換（合併 Q/K/V FC、預先轉置 weight、刪除不會被讀的 op）；評分用哪個模型 | 做得到就可以；評分用我們的模型 | 模型改寫 358 → 71 個 op。**合併 Q/K/V 也允許**（尚未做） |
-| 12/07 | 一個 kernel 一路算完後面幾個 op（例：FFN 中間結果不寫回 DRAM） | 做得到就可以 | **FFN 融合在規格上允許**（尚未做，需大改 GEMM） |
+| 12/07 | 離線圖轉換（合併 Q/K/V FC、預先轉置 weight、刪除不會被讀的 op）；評分用哪個模型 | 做得到就可以；評分用我們的模型 | 模型改寫 358 → 65 個 op。Q/K/V 沒有合併成一個 FC，而是排在一起、共用已載入的 X（`X_KEEP`） |
+| 12/07 | 一個 kernel 一路算完後面幾個 op（例：FFN 中間結果不寫回 DRAM） | 做得到就可以 | FFN 第一層的輸出留在 NPU 的 X bank 給第二層用，不寫回記憶體（`Y_XBANK`、`NO_Y`）；殘差 ADD 併入 LayerNorm；attention 併成 `AAML_SELF_ATTN` |
 | 12/07 | hidden test 的長度固定 125？mask 是前段 1、後段 0？ | 是 | uniform attention 等判斷可依此設計 |
 | 12/07 | 交件 | E3，每組只交一份 | |
+| 12/16 | 自訂模型只 commit `.tflite`，`.h` / `.c` 由 Makefile 在 build 時產生（超過 GitHub 100 MB 上限） | OK | 照這樣做，README 有說明 |
+| 12/16 | FC / BMM 的加速呼叫可以不寫在 `reference/*.h`，改寫在 `tflm_patches` 的 kernel 裡 | OK | FC 的呼叫在 `fully_connected.h`；attention 的 BMM 在自訂 op 裡 |
+| 12/16 | 交件連結的格式 | GitHub 連結放進文字檔 `team_<組別>.txt` | 交件時要做 |
+| 12/17 | 要不要另外實作 SIMD MAC baseline 來比較 | 不用 | 用課程的 baseline log 比較 |
+| 12/17 | 排名用 cycles 還是時間 | 5 次推論的累積 cycles ÷ CPU 頻率 | 就是 `Time (... Hz): N ms` 的總和，目前 272 ms |
 
 ## 原文
 

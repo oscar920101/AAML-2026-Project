@@ -67,23 +67,25 @@ Please specify any additional comment you want the TAs to know when grading your
   - The 16 attention BATCH_MATMULs and their `[0, 2, 1, 3]` TRANSPOSEs become
     `AAML_HEAD_BMM` (`head_bmm.cc`). It computes the same per-head matmul with
     TFLM's BATCH_MATMUL requantization, reading and writing each head's
-    column block in place instead of transposing.
+    column block in place instead of transposing. (The later passes replace
+    all of them: see `AAML_UNIFORM_ATTN` and `AAML_SELF_ATTN` below.)
   - **`AAML_UNIFORM_ATTN` (`uniform_attn.cc`), 6 of 8 layers.** In these
     layers the score chain's `MUL(scores, 0.125)` gives the same int8 value
     for all 256 possible scores, so the softmax input depends only on the
     mask. Every softmax row, and every row of the context P·V, is then the
     same.
     - The block (Q/K projections, Q·Kᵀ, score chain, softmax, P·V) becomes
-      one op. It computes one softmax row and one context row (an NPU GEMM
-      with one row).
+      one op with one softmax row and one context row. The NPU sums that
+      context row while it writes V (the FULLY_CONNECTED in front), and the
+      op copies it; if that is not possible it is an NPU GEMM with one row.
     - The output projection runs on that row, and the residual ADD
       broadcasts it.
     - Prepare checks the MUL property again with TFLM's arithmetic.
     - When the mask input is a constant tensor (pass 7 below makes it one),
       the softmax row is computed once in Prepare with the stock
-      `reference_ops::Softmax` and the same ADD parameters; Eval only runs
-      the context GEMM.
-  - **`AAML_ATTN_PRE` (`attn_pre.cc`), the other 2 layers.** In front of each
+      `reference_ops::Softmax` and the same ADD parameters.
+  - **`AAML_ATTN_PRE` (`attn_pre.cc`), the other 2 layers** (an intermediate
+    step; pass 12 puts it into `AAML_SELF_ATTN`). In front of each
     softmax, the `MUL(scores, 0.125) → ADD(mask) → ADD(c2)` chain becomes one
     custom op.
     - When the mask tensor is uniform, the chain is a single 256-entry table

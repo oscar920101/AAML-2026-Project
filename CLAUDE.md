@@ -27,8 +27,8 @@ Experiment log: `NOTES.md`.
 - **The basic score comes first.** Any failed basic item (a wrong output,
   negative slack, a clock that is not a 5 MHz step, a forbidden change) makes
   the whole project score 0. `main` is the submission (105 MHz, 272 ms,
-  WNS +0.136 ns from a fresh clone, verified on the board; the full xsim run
-  is not finished, see `docs/HANDOFF.md`. Older versions: round 63, 437 ms,
+  WNS +0.136 ns from a fresh clone, verified on the board and with all 271
+  xsim cases in both STALL settings. Older versions: round 63, 437 ms,
   105 MHz, WNS +0.075 ns, commit ca07dda; round 49, 499 ms, 95 MHz,
   WNS +0.119 ns, commit 1b1f2c4). Never leave `main` worse or
   unverified; a faster but risky version stays on its branch.
@@ -87,8 +87,9 @@ The output must be bit-exact for **any** input, not just the 5 samples.
 
 Extra checks, depending on what changed:
 
-- RTL: `tools/hw_sim/run.sh 0` and `tools/hw_sim/run.sh 1` (without / with
-  random AXI stalls) all PASS; add a
+- RTL: `tools/hw_sim/vl/run.sh` (Verilator, about a minute) while working, then
+  `tools/hw_sim/run_parallel.sh` (xsim without / with random AXI stalls, about
+  3–4 h; the same as `run.sh 0` and `run.sh 1`) prints PARALLEL_PASS; add a
   case to `tools/hw_sim/gen_tests.cc` for new behavior.
 - Op semantics, kernels or the model rewrite: `tools/host_sim/compare_models.sh 100`
   prints IDENTICAL; update the C model `tools/host_sim/npu_model.cc` with
@@ -123,8 +124,8 @@ Extra checks, depending on what changed:
 
 - Keep the D-cache `INIT` walk in `dcache_pro.v`. Without it a second
   `make run` without `make prog` crashes (round 28).
-- Do not raise the clock above 95 MHz without several fresh-clone builds that
-  all have clear margin. 100 MHz met timing once with only +0.031 ns.
+- Do not raise the clock above 105 MHz without several fresh-clone builds that
+  all have clear margin. 110 MHz failed by 0.48 ns (round 64b).
 - The CPU timing paths have little margin: a larger NPU can break CPU timing
   (load path D-cache → WB, EX redirect). When WNS drops, look at which
   paths fail in the timing report before changing the NPU further.

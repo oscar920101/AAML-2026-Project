@@ -2,7 +2,7 @@
 
 How the accelerator works, how to build and test it, and where the remaining
 time goes. New to the project? Start with [`HANDOFF.md`](HANDOFF.md). Cycle counts are for one inference (`public_test_0`) on the Arty
-A7-100T (65 MHz, then 70, 75, 80, 85, 90, 95 and 100 MHz in the last rows). All results are
+A7-100T (65 MHz at first; the clock changes are rows of the table, now 105 MHz). All results are
 bit-exact with the golden outputs.
 
 | Version | Cycles / inference | What changed |
@@ -182,8 +182,7 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
   stride, M and K and nothing that may have written memory ran since (a CPU
   kernel, a declared CPU store, an LN / ROWOP launch, a raw GEMM launch,
   or a GEMM whose output overlaps its X). Used by the Q / K / V projections
-  of the two non-uniform layers (model rewrite pass 10) and the second
-  column block of the uniform-attention context GEMM. Saves the X load
+  of the two non-uniform layers (model rewrite pass 10). Saves the X load
   (about 18 K cycles for 125×512).
 * Board (100 MHz, cycles): 125×512×512 181.9 K → 101.1 K, 125×2048×512
   724 K → 401 K, 125×512×2048 675 K → 348 K. M = 1 is bound by the W
@@ -289,10 +288,24 @@ TFLM ops.
   `AAML_ATTN_PRE` version 2 puts its chain table G_m there, so the softmax
   input C is never written (model rewrite pass 9).
 
-### Resources and timing (post-route, 95 MHz submission)
-* The NPU uses 28.5 K LUT, 24.3 K FF, 97 RAMB36, 31 RAMB18 and 236 DSPs
+### Resources and timing (post-route)
+Current version (round 66, 105 MHz):
+
+| | LUT | FF | RAMB36 / RAMB18 | DSP |
+|---|---|---|---|---|
+| Whole design | 51,658 (81.5%) | 54,108 | 97 / 72 (133 of 135 tiles) | 240 (100%) |
+| NPU | 27,210 | 26,390 | 95 / 38 | 236 |
+| `npu_gemm` (with `npu_sparse`, 504 LUT) | 18,086 | 18,520 | 93 / 27 | 208 |
+| `npu_ln` | 4,361 | 4,291 | 2 / 9 | 20 |
+| `npu_rowop` | 3,363 | 1,918 | 0 / 2 | 8 |
+| `npu_axi_rd` / `npu_axi_wr` | 310 / 658 | 265 / 603 | 0 | 0 |
+
+The rest of this section is the history, newest version first where it says so;
+figures that name EWISE are from before round 64.
+
+* Round 49 (95 MHz): the NPU used 28.5 K LUT, 24.3 K FF, 97 RAMB36, 31 RAMB18 and 236 DSPs
   (GEMM 16.0 K LUT / 208 DSP, EWISE 7.3 K / 20, ROWOP 3.3 K / 8); with the
-  CPU's 4 that is all 240 DSPs of the device (131.5 of 135 BRAM tiles;
+  CPU's 4 that was all 240 DSPs of the device (131.5 of 135 BRAM tiles;
   57.3 K of 63.4 K LUTs in the whole design). Round 49 added the GEMM
   P_OUTER emitter and packer (about 0.6 K LUT; the pass buffer reuses the
   bias banks, no BRAM), round 48 the ROWOP
@@ -320,7 +333,7 @@ TFLM ops.
   131.5 BRAM tiles, 240 DSPs (NPU 27.9 K LUT). The worst path is the
   D-cache load-hit check (`idx_fast_w0` → the D-cache FSM). The changes that got it there are
   listed in README ("for 105 MHz", "for 100 MHz, second set").
-* The submission runs at 95 MHz: WNS +0.119 ns (WHS +0.009 ns) with the
+* Round 49 ran at 95 MHz: WNS +0.119 ns (WHS +0.009 ns) with the
   course's unmodified `build_SoC.tcl` (which must not be changed), built
   from a fresh clone (twice, same result). Since round 49 (GEMM `P_OUTER`,
   LUT 90%) the worst path is the CPU's NPU command register
@@ -477,9 +490,9 @@ TFLM ops.
 | TFLM op | Path |
 |---|---|
 | FULLY_CONNECTED, BATCH_MATMUL | `npu_gemm()` from the patched reference headers `fully_connected.h`, `batch_matmul.h` |
-| AAML_HEAD_BMM (custom, from the model rewrite) | `head_bmm.cc`: one `npu_gemm_launch()` per head on column blocks of the FC outputs (row stride 512) |
-| AAML_ATTN_PRE (custom, model rewrite) | `attn_pre.cc`: version 2 (pass 9, the softmax folded in): one ROWOP SOFTMAX with the chain table as input remap; version 1: CPU table lookup; CPU chain + `fast_softmax_int8()` fallback for a non-uniform mask |
-| AAML_UNIFORM_ATTN (custom, model rewrite) | `uniform_attn.cc`: one softmax row (`fast_softmax_int8`), then p·V as an m = 1 GEMM per 256 output columns (CPU fallback) |
+| AAML_HEAD_BMM (custom, from the model rewrite) | `head_bmm.cc`: one `npu_gemm_launch()` per head on column blocks of the FC outputs (row stride 512). Not in the current model: pass 12 folds it into `AAML_SELF_ATTN` |
+| AAML_ATTN_PRE (custom, model rewrite) | `attn_pre.cc`: version 2 (pass 9, the softmax folded in): one ROWOP SOFTMAX with the chain table as input remap; version 1: CPU table lookup; CPU chain + `fast_softmax_int8()` fallback for a non-uniform mask. Not in the current model either (pass 12) |
+| AAML_UNIFORM_ATTN (custom, model rewrite) | `uniform_attn.cc`: the softmax row is computed in Prepare (constant mask); the context row is summed by the FULLY_CONNECTED that computes V (`Y_SUM`) and copied by one LN COPY launch. Otherwise p·V as an m = 1 GEMM per 256 output columns, or the CPU |
 | AAML_SELF_ATTN (custom, model rewrite) | `self_attn.cc`: Q·Kᵀ per head, uniform heads found from the GEMM's min / max, softmax and P·V for the others, then the output projection (`ACC_BIAS` for the uniform heads' columns) |
 | AAML_LAYER_NORM (custom, model rewrite) | `layer_norm.cc`: one LN launch; parameters built and checked in Prepare (`ln_params.h`); reference code on the CPU as fallback |
 | RESHAPE | `npu_copy_bytes()` for ≥ 8 KB; `memcpy` otherwise (one tiny one left) |
@@ -697,7 +710,7 @@ started with garbage.
 **Code and data layout matter (about 2%).** The CPU has a 16 KB 2-way
 I-cache, and the per-node code was spread over about 70 KB. An unrelated
 code change could therefore move the 5-sample total by ±1%. Code placement
-even changed the NPU time of memory-bound EWISE ops. `linker.ld` now handles
+even changed the NPU time of memory-bound NPU ops. `linker.ld` now handles
 this:
 - It puts the hot code (NPU driver, interpreter loop, the kernels this model
   uses) first in `.text`.
@@ -708,13 +721,14 @@ To compare two versions, look at the steady-state samples (1–4). A board
 re-run of the same binary varies by only about 0.1 M.
 
 Every table (LN parameter blocks, softmax exp tables, row-sum table) is built in the
-kernels' Prepare (`npu_binary_prewarm`, `fast_softmax_prewarm`,
+kernels' Prepare (`ln_build`, `fast_softmax_prewarm`,
 `fast_row_sums_prewarm`). The host simulation prints how many tables were
 built during Invoke, and that number should be 0.
 
 | Flow | Command | Time |
 |---|---|---|
-| RTL testbench (90 cases, without / with random AXI stalls) | `tools/hw_sim/run.sh 0`, `tools/hw_sim/run.sh 1` (the argument is the STALL value, default 1) — needs Vivado on PATH and a prior `make sw_build` (for gemmlowp headers) | ~5 min each |
+| Fast RTL check (Verilator, 271 cases) | `tools/hw_sim/vl/run.sh` (env `STALL`, `LAT`, `MAXOUT`, `SEED` set the bus) — needs a prior `make sw_build` (for gemmlowp headers) | ~1 min |
+| RTL testbench (xsim, the same 271 cases, without / with random AXI stalls) | `tools/hw_sim/run_parallel.sh` → `PARALLEL_PASS` (several xsim processes), or `tools/hw_sim/run.sh 0` and `run.sh 1` in one process each (the argument is the STALL value, default 1) — needs Vivado on PATH and a prior `make sw_build` | about 3–4 h with 9 processes |
 | Host simulation (C model of the NPU, 5 samples) | `cd tools/host_sim && make -j16 && ./build/host_sim 5` | ~10 s |
 | Rewritten model vs stock model on random inputs (+ 5 golden) | `tools/host_sim/compare_models.sh [N]` → prints IDENTICAL / DIFFERENT | ~2 min |
 | Regenerate the rewritten model | `tools/model_rewrite/run.sh` (see `tools/model_rewrite/README.md`) | ~10 s |
@@ -729,28 +743,31 @@ When you change the RTL, add a case to `tools/hw_sim/gen_tests.cc`. When you
 change an op's semantics, update the C model in
 `tools/host_sim/npu_model.cc` and `npu.h` too.
 
-## 6. Where the time goes (submission, round 49)
+## 6. Where the time goes (round 66)
 
-`OP_PROFILE` on the board, 95 MHz, sample 1: 9.43 M cycles
-(`logs/runs/final_prof_r49.log`; apart from HEAD_BMM every op is within
-0.1% of the 504 ms version, round 48). Earlier profiles are in NOTES.md
-(one per round).
+`OP_PROFILE` with `NPU_TRACE` on the board, 105 MHz, sample 1: 5.25 M cycles.
+The NPU's own op cycles add up to 5.23 M (99.6%), so it is almost never idle.
+Earlier profiles are in NOTES.md (one per round).
 
-| Op | Cycles | Share | Notes |
-|---|---|---|---|
-| FULLY_CONNECTED (38) | 7.04 M | 75% | NPU 6.92 M. The m = 125 layers run at 96–99% of 400 MACs/cycle (FFN 1 and FFN 2 332 K / 337 K cycles each against 328 K); the m = 1 layers (1.0 M) are bound by the W stream (about 3.9 B/cycle). More speed needs a higher clock. |
-| AAML_LAYER_NORM (17, with the residual ADD) | 1.57 M | 17% | NPU 1.38 M, cache 0.05 M, CPU about 0.14 M (MEAN tail, driver; the row dedup runs on the NPU since round 47, which took the op from 1.81 M). Left: the small `r·γ` pass and the CPU part. |
-| AAML_HEAD_BMM (4) | 0.36 M | 3.8% | NPU 0.34 M. `P_OUTER` since round 49 (was 0.45 M): X loads under the compute, Y goes out as whole lines; Q·Kᵀ is now bound by the requant (2 values/cycle). |
-| AAML_ATTN_PRE (2, softmax folded in) | 0.23 M | 2.4% | NPU 0.22 M: one ROWOP softmax with the input remap; two rows overlapped since round 48 (was 0.30 M) |
-| AAML_UNIFORM_ATTN (6) | 0.17 M | 1.8% | NPU 0.15 M: twelve 1×125×256 GEMMs (W transposed), about 13.5 K each: reading V's 32 KB about 8.2 K, the compute after it about 4 K, driver and cache about 1 K (NOTES, findings 2026-12-14). The softmax row is computed in Prepare (constant mask). |
-| GATHER, STRIDED_SLICE, TANH, DEQUANTIZE | 0.07 M | 0.7% | |
+The CPU and the NPU overlap, so an op's `[PROF]` cycles include waiting for
+the launch of the op before it. The NPU column (the cycles WAIT returns, by
+node, from `tools/board/npu_trace.py`) shows where the work is.
 
-The NPU is busy for 9.04 M cycles (96%); cache maintenance takes 0.09 M
-and the CPU alone about 0.30 M.
+| Op | NPU | Share | `[PROF]` | Notes |
+|---|---|---|---|---|
+| FULLY_CONNECTED (36) | 4.34 M | 83.0% | 3.37 M | FFN 1 without REF 332 K each (5), with REF 266 K (2); FFN 2 34–112 K (7, sparse; 328 K without skipping); Q / K / V 69–85 K (12); m = 1 layers 0.75 M, bound by the W stream (4 B/cycle). Where nothing is skipped it runs at 96–99% of the DSP or W-stream bound. |
+| AAML_LAYER_NORM (17, with the residual ADD) | 0.44 M | 8.5% | 0.78 M | about 29 K per 125-row launch against 16 K of compute: DDR reads and writes interleave |
+| AAML_SELF_ATTN (2) | 0.42 M | 8.0% | 0.55 M | Q·Kᵀ 10.2 K per head (16; requant-bound, 2 values/cycle); 4 heads needed the softmax (11.2 K each) and P·V (8.4 K each) in this sample; the rest is the output projection |
+| GATHER (1) | 0.03 M | 0.5% | 0.04 M | LN COPY |
+| AAML_UNIFORM_ATTN (6) | 0.003 M | 0.1% | 0.39 M | copies one row; the `[PROF]` time is almost all waiting for V's FC |
+| STRIDED_SLICE, TANH, DEQUANTIZE | – | – | 0.12 M | on the CPU |
+
+The number of skipped columns and heads depends on the input: the 5 samples
+take 5.35–6.21 M cycles.
 
 * **Clock:** allowed in 5 MHz steps via `PLATFORM_CLOCK_HZ` in
-  `Platform/sw/app/platform_config.h`. Slack must stay ≥ 0. The submission
-  runs at 95 MHz (+0.119 ns from a fresh clone); an earlier version met
-  100 MHz (+0.031 ns) but with little margin, and builds vary by about ±0.3 ns
+  `Platform/sw/app/platform_config.h`. Slack must stay ≥ 0. The current
+  version runs at 105 MHz (+0.136 ns from a fresh clone); 110 MHz failed by
+  0.48 ns (round 64b), and builds vary by about ±0.3 ns
   (section 2). Any negative slack zeroes the basic score, so check a fresh
   clone (`tools/hw_build_only.sh`) before raising the clock.
