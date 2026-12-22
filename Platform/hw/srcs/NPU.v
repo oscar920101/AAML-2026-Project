@@ -307,10 +307,10 @@ module NPU (
     wire wr_coh_req;
     assign coh_req_o = wr_coh_req;
 
-    npu_axi_wr #(.DEPTH_LOG2(3)) u_wr (
+    npu_axi_wr u_wr (
         .clk(clk), .rst_n(npu_rst_n),
         .seg_valid(seg_valid), .seg_addr(seg_addr), .seg_nbytes(seg_nbytes), .seg_data(seg_data),
-        .seg_space(seg_space), .idle(wr_idle),
+        .burst_sel(regs[31][6:5]), .seg_space(seg_space), .idle(wr_idle),
         .coh_req(wr_coh_req), .coh_line(coh_line_o), .coh_ack(coh_ack_i),
         .M_AXI_AWADDR(M_AXI_AWADDR), .M_AXI_AWLEN(M_AXI_AWLEN), .M_AXI_AWVALID(M_AXI_AWVALID),
         .M_AXI_AWREADY(M_AXI_AWREADY), .M_AXI_WDATA(M_AXI_WDATA), .M_AXI_WSTRB(M_AXI_WSTRB),

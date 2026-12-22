@@ -17,9 +17,9 @@
 // unchanged: a segment never adds more than one FIFO entry.
 //
 // Multi-line bursts: whole lines that follow each other go out as one burst of
-// up to 4 lines (32 beats), which ends at a 128-byte boundary (so it never
-// crosses a 4 KB page). Alternating 32-byte writes with a read stream costs the
-// DDR controller a bus turnaround each. A run of lines is closed by a full
+// up to 16 lines (128 beats; burst_sel: 8 or 4), which ends at a 512-byte
+// (256, 128) boundary, so it never crosses a 4 KB page. Every switch between a
+// read stream and a write costs the DDR controller a bus turnaround. A run of lines is closed by a full
 // group, by an entry that does not continue it, or after RUN_IDLE cycles
 // without a further line.
 //
@@ -35,9 +35,9 @@
 // remembered line is forgotten whenever the writer goes idle.
 // =============================================================================
 module npu_axi_wr #(
-    parameter DEPTH_LOG2 = 3,
+    parameter DEPTH_LOG2 = 5,        // >= 5: a run of 16 lines and the one going out
     parameter FLUSH_IDLE = 4'd15,
-    parameter RUN_IDLE = 5'd20
+    parameter RUN_IDLE = 5'd31
 ) (
     input             clk,
     input             rst_n,
@@ -45,7 +45,8 @@ module npu_axi_wr #(
     input      [31:0] seg_addr,
     input      [ 3:0] seg_nbytes,
     input      [63:0] seg_data,
-    output     [DEPTH_LOG2:0] seg_space,   // free entries (FIFO + merge buffer)
+    input      [ 1:0] burst_sel,   // lines per burst: 0: 16, 1: 4, 2: 8
+    output     [ 3:0] seg_space,   // free entries (FIFO + merge buffer), at most 8
     output            idle,
     // D-cache line invalidation (line = byte address >> 5)
     output reg        coh_req,
@@ -161,8 +162,15 @@ module npu_axi_wr #(
     reg [DEPTH_LOG2:0] wp, awp, rp;   // write, AW-read, W-read pointers
     reg [DEPTH_LOG2:0] ivp;           // entries before ivp have their lines invalidated
 
-    wire [DEPTH_LOG2:0] cnt = wp - rp;
-    assign seg_space = D[DEPTH_LOG2:0] - cnt - {{DEPTH_LOG2{1'b0}}, cb_v};
+    // free entries: a segment that is not appended takes one, the last W beat
+    // of an entry returns it
+    reg  [DEPTH_LOG2:0] free;
+    wire                many = |free[DEPTH_LOG2:3];
+    wire                rpop;
+    assign seg_space = {many, free[2:0] & {3{!many}}};
+    always @(posedge clk or negedge rst_n)
+        if (!rst_n) free <= D[DEPTH_LOG2:0];
+        else        free <= free + {{DEPTH_LOG2{1'b0}}, rpop} - {{DEPTH_LOG2{1'b0}}, seg_valid && !append};
 
     always @(posedge clk) begin
         if (push) begin
@@ -179,14 +187,15 @@ module npu_axi_wr #(
     // ---- AW side ----
     reg        aw_second;     // next AW is the second burst of entry awp
     reg [7:0]  aw_ahead;      // entry parts of accepted AW bursts - parts started by W
-    reg [2:0]  aw_parts;      // entry parts of the AW burst on the bus (1..4)
-    reg [2:0]  rn;            // lines in the open run (entries before awp), 0: none
+    reg [4:0]  aw_parts;      // entry parts of the AW burst on the bus (1..16)
+    reg [4:0]  rn;            // lines in the open run (entries before awp), 0: none
     reg [29:0] rn_wa;         // its first word address
     reg [26:0] rn_next;       // the line that continues it
-    reg        rn_full;       // its last line ends a group of 4
+    reg        rn_full;       // its last line ends a group
     reg [4:0]  rn_age;        // cycles without a further line
     reg [D-1:0] f_more;       // this entry's last beat is not the end of its burst
     reg [7:0]  b_pend;        // AW bursts accepted - B responses
+    wire [3:0] gmask = (burst_sel == 2'd1) ? 4'b1100 : (burst_sel == 2'd2) ? 4'b1000 : 4'b0000;
     wire       aw_fire = M_AXI_AWVALID && M_AXI_AWREADY;
     wire       aw_has  = (awp != ivp);   // only entries whose lines are invalidated
     wire [DEPTH_LOG2-1:0] ai = awp[DEPTH_LOG2-1:0];
@@ -215,6 +224,11 @@ module npu_axi_wr #(
     // start a new W burst (its AW has already been accepted)
     wire       w_start = (!M_AXI_WVALID || M_AXI_WREADY) && !w_active &&
                          (aw_ahead != 0) && (rp != wp);
+    // the beat that ends entry ri
+    wire [2:0] w_last  = w_active ? w_end
+                                  : ((w_beat == 3'd0) ? f_n1[ri][2:0] - 3'd1 : f_nb[ri][2:0] - 3'd1);
+    assign     rpop    = (!M_AXI_WVALID || M_AXI_WREADY) && (w_active || w_start) &&
+                         (w_beat == w_last) && (w_last == f_nb[ri][2:0] - 3'd1);
     wire [2:0] w_word  = w_beat + f_w0[ri];
 
     function [3:0] strb_of; input [11:0] s; input [2:0] b;
@@ -227,7 +241,7 @@ module npu_axi_wr #(
             inv_valid <= 1'b0; inv_line <= 27'd0; iv_half <= 1'b0;
             coh_req <= 1'b0; coh_line <= 27'd0;
             aw_second <= 1'b0; aw_ahead <= 0; b_pend <= 0;
-            aw_parts <= 3'd0; rn <= 3'd0; rn_wa <= 0; rn_next <= 0; rn_full <= 1'b0; rn_age <= 0;
+            aw_parts <= 5'd0; rn <= 5'd0; rn_wa <= 0; rn_next <= 0; rn_full <= 1'b0; rn_age <= 0;
             f_more <= 0;
             M_AXI_AWVALID <= 1'b0; M_AXI_AWADDR <= 0; M_AXI_AWLEN <= 0;
             M_AXI_WVALID <= 1'b0; M_AXI_WDATA <= 0; M_AXI_WSTRB <= 0; M_AXI_WLAST <= 1'b0;
@@ -267,15 +281,15 @@ module npu_axi_wr #(
 
             // counters
             b_pend <= b_pend + (aw_fire ? 8'd1 : 8'd0) - (M_AXI_BVALID ? 8'd1 : 8'd0);
-            aw_ahead <= aw_ahead + (aw_fire ? {5'd0, aw_parts} : 8'd0) - (w_start ? 8'd1 : 8'd0);
+            aw_ahead <= aw_ahead + (aw_fire ? {3'd0, aw_parts} : 8'd0) - (w_start ? 8'd1 : 8'd0);
 
             // the run of whole lines
             if (rn == 0 || a_cont) rn_age <= 5'd0;
             else if (rn_age != RUN_IDLE) rn_age <= rn_age + 5'd1;
             if (a_cont && rn != 0) begin
-                rn      <= rn + 3'd1;
+                rn      <= rn + 5'd1;
                 rn_next <= rn_next + 27'd1;
-                rn_full <= (rn_next[1:0] == 2'd3);
+                rn_full <= &(rn_next[3:0] | gmask);
                 f_more[ai_m1] <= 1'b1;
                 f_more[ai]    <= 1'b0;
                 awp     <= awp + 1'b1;
@@ -287,17 +301,17 @@ module npu_axi_wr #(
             end else if (rn_close) begin
                 M_AXI_AWVALID <= 1'b1;
                 M_AXI_AWADDR  <= {rn_wa, 2'b00};
-                M_AXI_AWLEN   <= {2'd0, rn, 3'd0} - 8'd1;
+                M_AXI_AWLEN   <= {rn, 3'd0} - 8'd1;
                 aw_parts      <= rn;
-                rn            <= 3'd0;
+                rn            <= 5'd0;
             end else if (aw_has && rn == 0) begin
                 f_more[ai] <= 1'b0;
-                aw_parts   <= 3'd1;
+                aw_parts   <= 5'd1;
                 if (a_full) begin
-                    rn      <= 3'd1;
+                    rn      <= 5'd1;
                     rn_wa   <= f_wa[ai];
                     rn_next <= f_wa[ai][29:3] + 27'd1;
-                    rn_full <= (f_wa[ai][4:3] == 2'd3);
+                    rn_full <= &(f_wa[ai][6:3] | gmask);
                     awp     <= awp + 1'b1;
                 end else if (!aw_second) begin
                     M_AXI_AWVALID <= 1'b1;
@@ -316,19 +330,15 @@ module npu_axi_wr #(
 
             // W: load the output register whenever it is free or being taken
             if (!M_AXI_WVALID || M_AXI_WREADY) begin
-                if (w_active || w_start) begin : nb
-                    reg [2:0] e;
-                    // a new burst ends at n1-1 (first) or nb-1 (second)
-                    e = w_active ? w_end
-                                 : ((w_beat == 3'd0) ? f_n1[ri][2:0] - 3'd1 : f_nb[ri][2:0] - 3'd1);
+                if (w_active || w_start) begin
                     M_AXI_WVALID <= 1'b1;
                     M_AXI_WDATA  <= f_d[ri][{w_word, 5'd0} +: 32];
                     M_AXI_WSTRB  <= f_lt[ri] ? 4'hF : strb_of(f_s[ri], w_beat);
-                    M_AXI_WLAST  <= (w_beat == e) && !f_more[ri];
-                    w_end        <= e;
-                    if (w_beat == e) begin
+                    M_AXI_WLAST  <= (w_beat == w_last) && !f_more[ri];
+                    w_end        <= w_last;
+                    if (w_beat == w_last) begin
                         w_active <= 1'b0;
-                        if (e == f_nb[ri][2:0] - 3'd1) begin
+                        if (rpop) begin
                             w_beat <= 3'd0;
                             rp     <= rp + 1'b1;
                         end else begin
