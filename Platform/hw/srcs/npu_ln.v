@@ -395,20 +395,26 @@ module npu_ln (
         end
 
     // ------------------------------------------------------------------
-    // threshold searches (one table RAM, a port each) and per-row values
+    // threshold searches (a table RAM each) and per-row values
     // ------------------------------------------------------------------
     wire        m_v, r_v;
     wire [31:0] m_w0, m_w1, m_w2, m_w3, r_w3;
     wire [ 9:0] tm_a, tr_a;
     reg  [31:0] tm_q, tr_q;
-    (* ram_style = "block" *) reg [31:0] tram [0:1023];
+    // simple dual-port RAMs with separate write and read addresses (see the
+    // Rxs table below for why). The r search only uses words 256..511 (U) and
+    // 768..1023 (Rrg), so its copy holds just those; its w0 and w2 are not used.
+    (* ram_style = "block" *) reg [31:0] tram  [0:1023];
+    (* ram_style = "block" *) reg [31:0] trram [0:511];
     wire        tw = pw_v && !pw_a[10];
-    wire [ 9:0] tpa = tw ? pw_a[9:0] : tm_a;
     always @(posedge clk) begin
-        if (tw) tram[tpa] <= pw_d;
-        tm_q <= tram[tpa];
+        if (tw) tram[pw_a[9:0]] <= pw_d;
+        tm_q <= tram[tm_a];
     end
-    always @(posedge clk) tr_q <= tram[tr_a];
+    always @(posedge clk) begin
+        if (tw && pw_a[8]) trram[{pw_a[9], pw_a[7:0]}] <= pw_d;
+        tr_q <= trram[{tr_a[9], tr_a[7:0]}];
+    end
     wire signed [16:0] sq;
     wire               sq_e2;
     npu_ln_search #(.TB(2'd0)) u_sm (.clk(clk), .rst_n(rst_n), .go(sx_e2), .s(sx),
@@ -529,16 +535,22 @@ module npu_ln (
     wire        rx_we = pw_v && (pw_a[10:8] == 3'd4);          // 1024..1279
     wire [31:0] y_w;
     generate for (gl = 0; gl < 2; gl = gl + 1) begin : g_s3
-        // Rxs table shared by two lanes (a port each)
+        // Rxs table, one simple dual-port copy per lane (a RAMB18 each). Do
+        // not share one true dual-port RAM with a muxed read/write address:
+        // Vivado 2024.1 dropped that mux and wrote every entry to the read
+        // address (RTL simulation passes, the netlist and the board do not).
         wire [7:0] rx_a0, rx_a1;
         reg  [24:0] rx_q0, rx_q1;
-        (* ram_style = "block" *) reg [24:0] rx [0:255];
-        wire [7:0] rx_p = rx_we ? pw_a[7:0] : rx_a0;
+        (* ram_style = "block" *) reg [24:0] rx0 [0:255];
+        (* ram_style = "block" *) reg [24:0] rx1 [0:255];
         always @(posedge clk) begin
-            if (rx_we) rx[rx_p] <= pw_d[24:0];
-            rx_q0 <= rx[rx_p];
+            if (rx_we) rx0[pw_a[7:0]] <= pw_d[24:0];
+            rx_q0 <= rx0[rx_a0];
         end
-        always @(posedge clk) rx_q1 <= rx[rx_a1];
+        always @(posedge clk) begin
+            if (rx_we) rx1[pw_a[7:0]] <= pw_d[24:0];
+            rx_q1 <= rx1[rx_a1];
+        end
         npu_ln_tail u_t0 (.clk(clk), .we(pw_s[11:4]), .wa(pw_a[3:0]), .wd(pw_d[26:0]),
             .og(c_og), .org(c_org), .ox(c_ox), .crgp(c_rgp), .crgn(c_rgn), .cmsp(c_msp), .cmsn(c_msn),
             .cxsp(c_xsp), .cxsn(c_xsn), .rrg(rrg1), .rms(rms1),
