@@ -313,10 +313,8 @@ wire       mf_sen  = mem_fast_sign & (mem_fast_lh | mem_fast_lb);
 
 wire [7:0] mf_byte0 = dcache_resp_data_i[{mf_b0, 3'b000} +: 8];
 wire [7:0] mf_byte1 = dcache_resp_data_i[{mf_b1, 3'b000} +: 8];
-wire       mf_fill  = mf_sen & dcache_resp_data_i[{mf_sidx, 3'b111}];
-wire [31:0] mem_fast_value_r = {mf_w4 ? dcache_resp_data_i[31:16] : {16{mf_fill}},
-                                mf_w1 ? {8{mf_fill}} : mf_byte1,
-                                mf_byte0};
+// The raw sign bit; gated and selected only in the last LUT (timing, 110 MHz)
+(* keep = "true" *) wire mf_sbit = dcache_resp_data_i[{mf_sidx, 3'b111}];
 
 // ---- merged completion: single source of truth for Backend_top.v ----
 assign mem_writeback_valid_o = mem_fast_active ? dcache_resp_valid_i :
@@ -329,6 +327,20 @@ assign mem_writeback_valid_o = mem_fast_active ? dcache_resp_valid_i :
 // matters then. mem_fast_active implies mem_busy_p. A fence.i (no rd write)
 // takes the LSU value; it is never written.
 (* keep = "true" *) wire [31:0] mem_slow_or_idle = mem_busy_p ? lsu_writeback_value : idle_value_i;
-assign mem_writeback_value_o = mem_fast_active ? mem_fast_value_r : mem_slow_or_idle;
+// Last LUT for bits 15:8 and 31:16, from registered state only:
+//   0: not the fast path  1: loaded byte(s)  2: sign fill  3: zero fill
+(* keep = "true" *) wire [1:0] mf_sel1 = !mem_fast_active ? 2'd0 : !mf_w1 ? 2'd1 : mf_sen ? 2'd2 : 2'd3;
+(* keep = "true" *) wire [1:0] mf_sel2 = !mem_fast_active ? 2'd0 :  mf_w4 ? 2'd1 : mf_sen ? 2'd2 : 2'd3;
+genvar gwb;
+generate for (gwb = 0; gwb < 32; gwb = gwb + 1) begin : g_wbv
+    if (gwb < 8)
+        assign mem_writeback_value_o[gwb] = mem_fast_active ? mf_byte0[gwb] : mem_slow_or_idle[gwb];
+    else begin
+        wire [1:0] sl = (gwb < 16) ? mf_sel1 : mf_sel2;
+        wire       db = (gwb < 16) ? mf_byte1[gwb & 7] : dcache_resp_data_i[gwb];
+        assign mem_writeback_value_o[gwb] = (sl == 2'd0) ? mem_slow_or_idle[gwb] :
+                                            (sl == 2'd1) ? db : (sl == 2'd2) & mf_sbit;
+    end
+end endgenerate
 
 endmodule
