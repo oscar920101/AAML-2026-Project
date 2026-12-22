@@ -7,7 +7,8 @@
 //                    compute, lab menu test `a`; the driver ignores it)
 //   funct3 1  START  launch operation funct7 (non-blocking)
 //   funct3 2  WAIT   block until idle; returns busy cycles of last op
-//   funct3 3  REGR   return status word (bit0 = busy)
+//   funct3 3  REGR   return status word: bit0 = busy; [31:24] / [23:16] = the
+//                    largest / smallest int8 of the last GEMM's Y
 //
 // GEMM (op 1), int8 x int8 -> int8 with TFLM-exact requantization:
 //   for t < M, n < N:
@@ -31,6 +32,11 @@
 //   point in a whole pass (25 rows) are skipped, and W columns no pass uses are
 //   not loaded; Y is the same (each skipped term is 0 * w). W layout:
 //   W(n,k) = w[(n / 16) * ws + 16 * k + n % 16] (npu_pack_weights()).
+//   Y_SUM (flag 256, packed): one more output row, the product of Y (as int8)
+//   with a constant row, e.g. a uniform attention's context:
+//     YS[n] = clamp8(MBQM((sum_t Y[t,n] << s) + add, mult, shift) + zp)
+//   s = flags[10:9], the rest in registers 18..22.
+//   STATUS after a GEMM has the smallest / largest Y it wrote.
 //   P_OUTER (flag 32, plain: w_trans or w_off != 0; no bias, no X_KEEP,
 //   N <= 128, ceil(N/8) * ceil(K/4) <= 1024): same Y; W is loaded first and
 //   X pass by pass under the compute, and Y goes out row by row as whole
@@ -63,6 +69,11 @@
 #define NPU_R_ZP 15
 #define NPU_R_ACT_MIN 16
 #define NPU_R_ACT_MAX 17
+#define NPU_R_YS_ADDR 18  // Y_SUM
+#define NPU_R_YS_ADD 19
+#define NPU_R_YS_MULT 20
+#define NPU_R_YS_SHIFT 21
+#define NPU_R_YS_ZP 22
 #define NPU_NUM_REGS 32
 
 #define NPU_F_BIAS 1u
@@ -72,6 +83,8 @@
 #define NPU_F_YXBANK 16u
 #define NPU_F_SPARSE 64u  // skip X columns that are all zero (see above)
 #define NPU_F_YXBANKB 128u  // Y also into X bank region B
+#define NPU_F_YSUM 256u     // the sum row (Y_SUM); s in bits 10:9
+#define NPU_F_YSUM_SHIFT(s) ((uint32_t)(s) << 9)
 #define NPU_F_POUTER 32u  // pass-outer order + packed write-back (see npu_gemm_launch)
 #define NPU_XB_A_WORDS 2560   // words per bank in X bank region A
 #define NPU_XB_B_WORDS 1024   // ... in region B
@@ -161,6 +174,26 @@ const int8_t* npu_packed_weights(const int8_t* w);
 // Launch a GEMM and wait for it (handles D-cache maintenance).
 void npu_gemm(const NpuGemm& g);
 
+// Y_SUM requests. An attention kernel whose context is c0 * sum_t (V[t,n] +
+// v_off), requantized (a constant softmax row, c0 = 1 << s) asks in Prepare
+// for that row to be made by the FULLY_CONNECTED that computes V:
+//   npu_fc_note(tensor, w)     FC Prepare: this tensor is the output of the FC
+//                              with weights w (Prepare runs in node order)
+//   npu_ysum_request(...)      a slot, or -1 if V is not such an output
+//   npu_ysum_take(slot, V)     Eval: the row (n bytes, written by the NPU, not
+//                              yet read by anyone), or nullptr
+// The row goes to a buffer of its own: the FC runs before the consumer, when
+// the consumer's output memory may still belong to other tensors.
+struct NpuYsum {
+  int m, n;                          // V is m x n
+  int8_t* y;                         // the row, 32-byte lines of its own, clean
+  int s;
+  int32_t add, mult, shift, zp;      // add includes the shift: (m * v_off) << s
+};
+void npu_fc_note(int tensor, const int8_t* w);
+int npu_ysum_request(int tensor, const NpuYsum& r);
+const int8_t* npu_ysum_take(int slot, const int8_t* v);
+
 struct NpuLn {
   const int8_t* a = nullptr; uint32_t a_stride = 0; bool a_once = false, a_const = false;
   const uintptr_t* a_rows = nullptr;  // A row table (rows entries; A must be constant)
@@ -243,6 +276,10 @@ void npu_prepare_input(const void* p, size_t len);
 bool npu_prepare_output(void* p, size_t len, bool contiguous);
 void npu_finish_output(void* p, size_t len, bool inval_after);
 void npu_gemm_launch(const NpuGemm& g);       // one GEMM, no cache maintenance
+// Y[r] = x for r < rows (cols a multiple of 8, addresses too), no cache maintenance
+void npu_broadcast_launch(const int8_t* x, int8_t* y, uint32_t y_stride, int rows, int cols);
+// waits for the pending op; the smallest / largest value the last GEMM wrote
+void npu_gemm_minmax(int* mn, int* mx);
 // Record that [p, p+len) has no dirty D-cache line (e.g. the NPU wrote all of
 // it through several launches).
 void npu_mark_clean(const void* p, size_t len);

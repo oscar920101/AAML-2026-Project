@@ -126,7 +126,7 @@ void npu_node_begin(int builtin_code, const char* custom_name) {
   if (builtin_code == 9) return;  // BuiltinOperator_FULLY_CONNECTED
   if (builtin_code == 32 && custom_name &&  // BuiltinOperator_CUSTOM
       (!strcmp(custom_name, "AAML_HEAD_BMM") || !strcmp(custom_name, "AAML_UNIFORM_ATTN") ||
-       !strcmp(custom_name, "AAML_LAYER_NORM") || !strcmp(custom_name, "AAML_ATTN_PRE")))
+       !strcmp(custom_name, "AAML_LAYER_NORM") || !strcmp(custom_name, "AAML_SELF_ATTN") || !strcmp(custom_name, "AAML_ATTN_PRE")))
     return;
   npu_sync();
 }
@@ -244,7 +244,60 @@ void drop_overwritten_x(const void* y, size_t len) {
   }
 }
 
+// Y_SUM requests (npu.h) and the FULLY_CONNECTED outputs they can refer to
+struct YsumSlot {
+  const int8_t* w;   // the FC's weights
+  NpuYsum r;
+  const int8_t* v;   // Y of the last launch that made the row; nullptr: taken
+};
+constexpr int kMaxYsum = 16, kMaxFcs = 128;
+YsumSlot g_ysum[kMaxYsum];
+int g_num_ysum = 0;
+struct FcOut {
+  int tensor;
+  const int8_t* w;
+};
+FcOut g_fcs[kMaxFcs];
+int g_num_fcs = 0;
+
+YsumSlot* ysum_of(const NpuGemm& g) {
+  for (int i = 0; i < g_num_ysum; ++i)
+    if (g_ysum[i].w == g.w && g_ysum[i].r.m == g.m && g_ysum[i].r.n == g.n) return &g_ysum[i];
+  return nullptr;
+}
+
 }  // namespace
+
+void npu_fc_note(int tensor, const int8_t* w) {
+  int i = 0;
+  while (i < g_num_fcs && g_fcs[i].tensor != tensor) ++i;
+  if (i == kMaxFcs) return;
+  if (i == g_num_fcs) ++g_num_fcs;
+  g_fcs[i] = {tensor, w};
+}
+
+int npu_ysum_request(int tensor, const NpuYsum& r) {
+#ifndef NPU_DISABLE_YSUM
+  for (int f = 0; f < g_num_fcs; ++f) {
+    if (g_fcs[f].tensor != tensor) continue;
+    int i = 0;
+    while (i < g_num_ysum && g_ysum[i].w != g_fcs[f].w) ++i;
+    if (i == kMaxYsum) return -1;
+    if (i == g_num_ysum) ++g_num_ysum;
+    npu_cache_clean(r.y, r.n);   // no CPU store touches it from here on
+    g_ysum[i] = {g_fcs[f].w, r, nullptr};
+    return i;
+  }
+#endif
+  (void)tensor; (void)r;
+  return -1;
+}
+
+const int8_t* npu_ysum_take(int slot, const int8_t* v) {
+  if (slot < 0 || v == nullptr || g_ysum[slot].v != v) return nullptr;
+  g_ysum[slot].v = nullptr;
+  return g_ysum[slot].r.y;
+}
 
 // clean an NPU input unless it is known to have no dirty lines
 void npu_prepare_input(const void* p, size_t len) {
@@ -416,11 +469,20 @@ void npu_gemm(const NpuGemm& g) {
                          (sparse ? NPU_F_SPARSE : 0u) | (x_keep >= 0 ? NPU_F_XKEEP : 0u) |
                          (x_keep == kXB ? NPU_F_XREGB : 0u) | (y_xbank ? NPU_F_YXBANK : 0u) |
                          (y_xbank_b ? NPU_F_YXBANKB : 0u);
+  // Y_SUM: the row an attention kernel asked for (npu_ysum_request)
+  YsumSlot* const ys = !g.w_trans && g.w_off == 0 ? ysum_of(g) : nullptr;
+  const uint32_t ys_flags = ys ? NPU_F_YSUM | NPU_F_YSUM_SHIFT(ys->r.s) : 0u;
   npu_sync();
+  if (ys) {
+    NPU_REGW(18, ys->r.y, ys->r.add);
+    NPU_REGW(20, ys->r.mult, ys->r.shift);
+    NPU_REGW(22, ys->r.zp, 0);
+    ys->v = g.y;
+  }
   NPU_REGW(0, g.x, g.x_stride);
   NPU_REGW(2, w, w_stride);
   NPU_REGW(4, g.y, g.y_stride);
-  NPU_REGW(6, g.bias, flags);
+  NPU_REGW(6, g.bias, flags | ys_flags);
   NPU_REGW(8, g.m, g.k);
   NPU_REGW(10, g.n, g.x_off);
   NPU_REGW(12, g.w_off, g.mult);
@@ -479,6 +541,13 @@ void npu_gemm_launch(const NpuGemm& g) {
   uint64_t t1;
   NPU_GO(NPU_OP_GEMM, t1);
   if (!g_npu_pending) g_npu_busy_cycles += perf_get_mcycle64() - t1;
+}
+
+void npu_gemm_minmax(int* mn, int* mx) {
+  npu_sync();
+  const uint32_t s = (uint32_t)NPU_STATUS();
+  *mx = (int8_t)(s >> 24);
+  *mn = (int8_t)(s >> 16);
 }
 
 namespace {
@@ -588,4 +657,18 @@ void npu_ln(const NpuLn& e) {
   uint64_t t3 = perf_get_mcycle64();
   if (!g_npu_pending) g_npu_busy_cycles += t2 - t1;
   g_npu_cache_cycles += (t1 - t0) + (t3 - t2);
+}
+
+void npu_broadcast_launch(const int8_t* x, int8_t* y, uint32_t y_stride, int rows, int cols) {
+  npu_sync();
+  NPU_REGW(0, x, 0);
+  NPU_REGW(4, y, y_stride);
+  NPU_REGW(6, 0, NPU_LN_A_ONCE | NPU_LN_COPY);
+  NPU_REGW(8, rows, 0);
+  NPU_REGW(10, cols, 0);
+  forget_gemm_x();
+  g_npu_node_npu_only = true;
+  uint64_t t1;
+  NPU_GO(NPU_OP_LN, t1);
+  if (!g_npu_pending) g_npu_busy_cycles += perf_get_mcycle64() - t1;
 }

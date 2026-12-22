@@ -7,7 +7,8 @@
 //            (the course stub's scalar compute, checked by lab menu test `a`)
 //   1 START  launch operation funct7 (1 GEMM, 2 LN, 3 ROWOP); returns immediately
 //   2 WAIT   stall until the running op has finished; returns its cycle count
-//   3 STATUS returns {31'b0, busy}
+//   3 STATUS returns {y_max, y_min, 15'b0, busy}: the largest / smallest int8 the
+//            last GEMM wrote (valid once it is done)
 // Register map and op semantics: Platform/sw/project/npu.h
 // =============================================================================
 module NPU (
@@ -118,6 +119,7 @@ module NPU (
     reg [31:0] op_cycles;
     reg        gemm_start, ln_start, rowop_start;
     wire       gemm_done, ln_done, rowop_done;
+    wire [7:0] g_ymin, g_ymax;
 
     // Timing (105 MHz): the command from the CPU is registered once here
     // before it writes regs / starts an engine (the CPU-to-NPU route left no
@@ -182,7 +184,7 @@ module NPU (
                         wait_pend <= 1'b1;
                     end
                     default: begin
-                        NPU_out  <= {31'd0, op_busy};
+                        NPU_out  <= {g_ymax, g_ymin, 15'd0, op_busy};
                         NPU_done <= 1'b1;
                     end
                 endcase
@@ -273,6 +275,8 @@ module NPU (
         .cfg_mult(regs[13]), .cfg_shift(regs[14]), .cfg_zp(regs[15]),
         .cfg_act_min(regs[16]), .cfg_act_max(regs[17]),
         .cfg_gap(regs[31][11:8]),
+        .cfg_ys_addr(regs[18]), .cfg_ys_add(regs[19]), .cfg_ys_mult(regs[20]),
+        .cfg_ys_shift(regs[21]), .cfg_ys_zp(regs[22]), .y_min(g_ymin), .y_max(g_ymax),
         .rq_valid(g_rq_valid), .rq_ready(rq_ready), .rq_addr(g_rq_addr), .rq_len(g_rq_len), .rq_tag(g_rq_tag),
         .rd_valid(rd_valid), .rd_data(rd_data), .rd_tag(rd_tag), .rd_idle(rd_idle),
         .seg_valid(g_seg_valid), .seg_addr(g_seg_addr), .seg_nbytes(g_seg_nbytes), .seg_data(g_seg_data),

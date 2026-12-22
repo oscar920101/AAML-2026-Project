@@ -21,16 +21,17 @@ CfuWord regs[NPU_NUM_REGS + 1];
 uint64_t g_ops = 0;
 // launch counts, printed at exit when NPU_MODEL_STATS is set
 uint64_t g_gemms = 0, g_gemm_keeps = 0, g_gemm_keeps_b = 0, g_gemm_yxbank = 0, g_gemm_yxbankb = 0,
-         g_gemm_sparse = 0, g_lns = 0, g_ln_abank = 0, g_ln_bbank = 0;
+         g_gemm_sparse = 0, g_lns = 0, g_ln_abank = 0, g_ln_bbank = 0, g_gemm_ysum = 0;
 struct StatsAtExit {
   ~StatsAtExit() {
     if (getenv("NPU_MODEL_STATS"))
       fprintf(stderr,
               "NPU model: %llu GEMMs (%llu X_KEEP, %llu of them from region B; Y_XBANK %llu, "
-              "Y_XBANK_B %llu, SPARSE %llu), %llu LNs (A bank %llu, B bank %llu)\n",
+              "Y_XBANK_B %llu, SPARSE %llu, Y_SUM %llu), %llu LNs (A bank %llu, B bank %llu)\n",
               (unsigned long long)g_gemms, (unsigned long long)g_gemm_keeps,
               (unsigned long long)g_gemm_keeps_b, (unsigned long long)g_gemm_yxbank,
               (unsigned long long)g_gemm_yxbankb, (unsigned long long)g_gemm_sparse,
+              (unsigned long long)g_gemm_ysum,
               (unsigned long long)g_lns, (unsigned long long)g_ln_abank,
               (unsigned long long)g_ln_bbank);
   }
@@ -49,6 +50,7 @@ struct XRegion {
 XRegion g_xr[2];
 bool g_xmask = false;     // region A came from Y_XBANK, zero value g_xmask_zp
 int32_t g_xmask_zp = 0;
+int g_ymin = 127, g_ymax = -128;   // of the last GEMM's Y (STATUS)
 constexpr int kRegionWords[2] = {NPU_XB_A_WORDS, NPU_XB_B_WORDS};
 
 void xregion_put(int r, const int8_t* src, uint32_t stride, int m, int k) {
@@ -107,6 +109,9 @@ void run_gemm() {
       abort();
     }
   }
+  const bool ysum = (flags & NPU_F_YSUM) && !wt && (wo & 0x1FF) == 0;
+  std::vector<int32_t> col(ysum ? N : 0);
+  g_ymin = 127; g_ymax = -128;
   const std::vector<int8_t> xcur = g_xr[reg].x;  // region A may be overwritten by Y
   for (int t = 0; t < M; ++t) {
     const int8_t* xr = &xcur[(size_t)t * K];
@@ -121,6 +126,18 @@ void run_gemm() {
       int32_t v = npu_mbqm(acc, mult, shift) + zp;
       v = v < lo ? lo : (v > hi ? hi : v);
       y[(size_t)t * ys + n] = (int8_t)v;
+      g_ymin = v < g_ymin ? v : g_ymin;
+      g_ymax = v > g_ymax ? v : g_ymax;
+      if (ysum) col[n] += v;
+    }
+  }
+  if (ysum) {
+    ++g_gemm_ysum;
+    int8_t* const o = (int8_t*)regs[NPU_R_YS_ADDR];
+    for (int n = 0; n < N; ++n) {
+      const int32_t v = npu_mbqm((col[n] << ((flags >> 9) & 3)) + R32(NPU_R_YS_ADD), R32(NPU_R_YS_MULT),
+                                 R32(NPU_R_YS_SHIFT)) + R32(NPU_R_YS_ZP);
+      o[n] = (int8_t)(v < -128 ? -128 : (v > 127 ? 127 : v));
     }
   }
   if (yxb) {
@@ -226,7 +243,7 @@ void run_rowop() {
 
 #ifdef NPU_COSIM
 void rtl_begin(int op, const uintptr_t* regs);
-void rtl_end();
+void rtl_end(uint32_t status);
 #endif
 
 uint32_t software_cfu_raw(uint32_t funct3, uint32_t funct7, CfuWord rs1,
@@ -244,12 +261,12 @@ uint32_t software_cfu_raw(uint32_t funct3, uint32_t funct7, CfuWord rs1,
       if (funct7 == NPU_OP_LN) run_ln();
       if (funct7 == NPU_OP_ROWOP) run_rowop();
 #ifdef NPU_COSIM
-      rtl_end();
+      rtl_end((uint32_t)(uint8_t)g_ymax << 24 | (uint32_t)(uint8_t)g_ymin << 16);
 #endif
       return 0;
     case 2:
       return 0;
     default:
-      return 0;
+      return (uint32_t)(uint8_t)g_ymax << 24 | (uint32_t)(uint8_t)g_ymin << 16;
   }
 }

@@ -27,6 +27,7 @@ SECTIONS
         *project/npu.o(.text .text.*)
         *project/npu_tflm.o(.text .text.*)
         *project/fast_*.o(.text .text.*)
+        *project/self_attn.o(.text .text.*)
         *project/head_bmm.o(.text .text.*)
         *project/attn_pre.o(.text .text.*)
         *project/uniform_attn.o(.text .text.*)

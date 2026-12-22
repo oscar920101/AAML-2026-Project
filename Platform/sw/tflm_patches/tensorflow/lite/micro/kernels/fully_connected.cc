@@ -87,6 +87,11 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
     }
   }
 
+  // [AAML final project] an attention kernel may ask this FC for the column
+  // sums of its output (Y_SUM, npu.h)
+  if (filter->type == kTfLiteInt8 && GetTensorData<int8_t>(filter) != nullptr)
+    npu_fc_note(node->outputs->data[kFullyConnectedOutputTensor], GetTensorData<int8_t>(filter));
+
   micro_context->DeallocateTempTfLiteTensor(input);
   micro_context->DeallocateTempTfLiteTensor(filter);
   if (bias != nullptr) {

@@ -160,7 +160,7 @@ module tb_npu;
     endtask
 
     integer c, i, eoff, yoff, ylen, bad, r;
-    reg [31:0] res;
+    reg [31:0] res, st;
     initial begin
         $readmemh("mem.hex", mem);
         $readmemh("cfg.hex", cfg);
@@ -184,6 +184,13 @@ module tb_npu;
             cmd(2, 0, 0, 0, res);
             yoff = cfg[c*35 + 32]; ylen = cfg[c*35 + 33];
             bad = 0;
+            // STATUS: idle, and the GEMM's largest / smallest Y (gen_tests puts
+            // the expected ones into the unused register 30)
+            cmd(3, 0, 0, 0, st);
+            if (st[0] || (cfg[c*35 + 34] == 1 && cfg[c*35 + 30][0] && st[31:16] !== cfg[c*35 + 30][31:16])) begin
+                $display("  case %0d STATUS %h exp %h", c, st, cfg[c*35 + 30]);
+                bad = bad + 1;
+            end
             for (i = 0; i < ylen; i = i + 1)
                 if (mem[yoff + i] !== expv[eoff + i]) begin
                     if (bad < 8) $display("  case %0d mismatch @%0d: got %h exp %h", c, i, mem[yoff + i], expv[eoff + i]);
@@ -203,10 +210,6 @@ module tb_npu;
     initial begin
         #200000000;
         $display("TIMEOUT");
-        // EWISE state, for a hang inside an elementwise case
-        $display("ewise: busy=%b rqs=%0d rq_valid=%b rq_row=%0d cs_row=%0d cs_e=%0d cs_fin=%b",
-                 dut.u_ewise.busy, dut.u_ewise.rqs, dut.u_ewise.rq_valid, dut.u_ewise.rq_row,
-                 dut.u_ewise.cs_row, dut.u_ewise.cs_e, dut.u_ewise.cs_fin);
         $display("gemm: busy=%b rqs=%0d sq_g=%0d sq_fin=%b credits=%0d inflight=%0d rq_busy=%b rd_idle=%b wr_idle=%b",
                  dut.u_gemm.busy, dut.u_gemm.rqs, dut.u_gemm.sq_g, dut.u_gemm.sq_fin,
                  dut.u_gemm.credits, dut.u_gemm.inflight, dut.u_gemm.rq_busy,

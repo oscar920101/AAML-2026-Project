@@ -27,6 +27,7 @@ std::vector<Wr> writes;
 int LAT, MO, GAP, WLAT;
 uint32_t tab32[4096];
 uint64_t total = 0;
+uint32_t g_status = 0;
 void tick() {
   d->eval();
   const bool arf = d->M_AXI_ARVALID && d->M_AXI_ARREADY, rf = d->M_AXI_RVALID && d->M_AXI_RREADY;
@@ -81,11 +82,12 @@ void rtl_begin(int op, const uintptr_t* regs) {
   cmd(1, op, 0, 0);
   const uint32_t cy = cmd(2, 0, 0, 0);
   total += cy;
+  g_status = cmd(3, 0, 0, 0);
   printf("COSIM op=%d M=%u K=%u N=%u flags=%x cycles=%u beats=%lu reqs=%lu wb=%lu\n", op, r[8], op == 1 ? r[9] : 0, r[10], r[7], cy,
          (unsigned long)beats, (unsigned long)reqs, (unsigned long)wbursts);
 }
-void rtl_end() {
-  int bad = 0;
+void rtl_end(uint32_t status) {
+  int bad = g_status != status;
   for (const Wr& w : writes) {
     for (int i = 0; i < 4; ++i)
       if ((w.s >> i & 1) && *(const uint8_t*)(uintptr_t)(w.a + i) != (uint8_t)(w.d >> (8 * i))) ++bad;

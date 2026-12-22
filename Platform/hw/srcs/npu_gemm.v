@@ -45,6 +45,13 @@
 //   emitter reads each finished row back in order (t, g) and re-cuts the
 //   bytes into aligned 8-byte segments (packer), which the writer merges into
 //   whole 32-byte lines. Y bytes and values are the same as without it.
+// Y_SUM (flags[8], packed mode only): one more output row per op,
+//     YS[n] = clamp8(MBQM((sum_t Y[t,n]) << flags[10:9] + ys_add, ys_mult, ys_shift) + ys_zp),
+//   the product of Y with a constant row (a uniform attention's context). The
+//   drain adds each group's requantized rows up (two 8-entry accumulators);
+//   after the group's last row they go through the same requant lanes with the
+//   second parameter set, to ys_addr + n. ys_add already holds the shift.
+// y_min / y_max: the smallest and largest Y the op wrote (all modes; STATUS).
 // One "tile" = 25 rows x GW channels, K cycles (one k per cycle).
 // Order: for group g (GW channels) { for pass p (25 rows) { tile } }.
 //
@@ -88,6 +95,13 @@ module npu_gemm (
     input      [31:0] cfg_act_min,
     input      [31:0] cfg_act_max,
     input      [ 3:0] cfg_gap,       // SPARSE run list: longest hole loaded
+    input      [31:0] cfg_ys_addr,   // Y_SUM
+    input      [31:0] cfg_ys_add,
+    input      [31:0] cfg_ys_mult,
+    input      [31:0] cfg_ys_shift,
+    input      [31:0] cfg_ys_zp,
+    output reg signed [7:0] y_min,   // of the op's Y, valid once it is done
+    output reg signed [7:0] y_max,
     // read engine
     output reg        rq_valid,
     input             rq_ready,
@@ -148,6 +162,9 @@ module npu_gemm (
     reg        yxc;        // Y_XBANK or Y_XBANK_B: Y also into the X banks
     reg [11:0] yx0;        // ... from this word on
     reg        sp;         // SPARSE
+    reg        ys;         // Y_SUM
+    reg [ 1:0] ys_ps;      // ... shift of the sums
+    reg [ 5:0] ys_ls, ys_rs;
     reg        po;         // P_OUTER: pass-outer order, pass buffer, packer
 
     wire [12:0] n_in = cfg_n[12:0];
@@ -894,6 +911,9 @@ module npu_gemm (
     reg [ 9:0] hold_bi;     // P_OUTER: pass buffer entry {dp[0], dr, dg[3:0]}
     reg        hold_lg;     // P_OUTER: the row's last group (row complete)
     reg [ 6:0] e_t;         // P_OUTER emitter: next row to read back
+    reg        hold_ys;     // Y_SUM: the row being fed is the group's sum row
+    reg        ys_wait;     // ... the group's last row was popped, sum row to come
+    reg [ 4:0] ys_cnt;      // ... cycles until the sums are complete
 
     // d_lastg == (dg == NG - 1), kept in a register (timing: the compare
     // was in front of do_pop). dg only changes at start (to 0, NG becomes
@@ -914,7 +934,15 @@ module npu_gemm (
     // d_tb grows (a new pass) it is forced false.
     reg  pb_free_r, tb_chg;
     wire pb_free  = pb_free_r && !tb_chg;
-    wire do_pop   = busy && !df_empty && can_take &&
+    // Y_SUM: the sum row needs the values of the row popped last: 8 feed steps,
+    // the feed register, 9 requant stages and 2 accumulator stages. No row is
+    // popped until it is on its way (the next group's rows load the
+    // accumulators again when they leave the requant lanes, long after the
+    // feed has read them).
+    wire [4:0] h_nseg  = hold_end[2] ? 5'd2 : 5'd1;
+    wire ys_feed  = ys_wait && (ys_cnt == 5'd0) && !rq_busy &&
+                    ({1'b0, inflight} + h_nseg <= {1'b0, seg_space});
+    wire do_pop   = busy && !df_empty && can_take && !ys_wait &&
                     (po ? pb_free : ({1'b0, inflight} + d_nseg <= {1'b0, seg_space}));
     wire seg_push;
 
@@ -931,13 +959,15 @@ module npu_gemm (
             d_tb <= 0; hold_bi <= 0; hold_lg <= 1'b0;
             hold_p <= 0; hold_r0 <= 1'b0; hold_rl <= 1'b0;
             pb_free_r <= 1'b1; tb_chg <= 1'b0;
+            hold_ys <= 1'b0; ys_wait <= 1'b0; ys_cnt <= 0;
         end else begin
             pb_free_r <= ({1'b0, e_t} + 8'd25 >= {1'b0, d_tb});
             tb_chg    <= 1'b0;
             if (cap2_v) df_wp <= df_wp + 7'd1;
             // (P_OUTER: the drain does not write to the writer, the packer does)
             if (!po)
-                inflight <= inflight + ((do_pop && d_keep) ? d_nseg[3:0] : 4'd0) - (seg_valid ? 4'd1 : 4'd0);
+                inflight <= inflight + ((do_pop && d_keep) ? d_nseg[3:0] : ys_feed ? h_nseg[3:0] : 4'd0)
+                                     - (seg_valid ? 4'd1 : 4'd0);
             if (start) begin
                 df_wp <= 0; df_rp <= 0;
                 dg <= 0; dp <= 0; dr <= 0; dt <= 0; d_tb <= 0;
@@ -946,12 +976,26 @@ module npu_gemm (
                 d_gaddr <= cfg_y_addr; d_rowaddr <= cfg_y_addr;
                 d_xslot <= yxbb_in ? 12'd3072 : 12'd0;
                 rq_busy <= 1'b0; rq_j <= 0;
+                hold_ys <= 1'b0; ys_wait <= 1'b0;
             end else begin
+                if (ys_cnt != 5'd0) ys_cnt <= ys_cnt - 5'd1;
+                if (do_pop && ys && (dt == M - 7'd1)) begin
+                    ys_wait <= 1'b1;
+                    ys_cnt  <= 5'd24;
+                end
                 if (rq_busy) begin
                     rq_j <= rq_j + 3'd1;
                     if (rq_j == hold_end) rq_busy <= 1'b0;
                 end
+                if (ys_feed) begin           // (never with do_pop)
+                    ys_wait   <= 1'b0;
+                    hold_ys   <= 1'b1;
+                    hold_addr <= cfg_ys_addr + {18'd0, hold_g, 4'd0};
+                    rq_busy   <= 1'b1;
+                    rq_j      <= 3'd0;
+                end
                 if (do_pop) begin
+                    hold_ys <= 1'b0;
                     df_rp <= df_rp + 7'd1;
                     hold      <= df_head;
                     hold_addr <= d_rowaddr;
@@ -1027,6 +1071,8 @@ module npu_gemm (
     reg [11:0] mq_push_xwa;
     reg [ 9:0] mq_push_bi;
     reg        mq_push_lg;
+    reg        mq_push_ys;
+    reg        f_ys;
     reg [12:0] mq_push_nz;   // sparse mask: {g, p, r0, rl, second segment}
     wire [CW-1:0] fe   = hold[CW*rq_j +: CW];
     wire [  11:0] fe_c = fe[55:44];
@@ -1037,11 +1083,19 @@ module npu_gemm (
     wire [   4:0] nb_hi = hold_nb - 5'd8;
     wire [   3:0] seg_nb = !pk ? hold_nb[3:0] :
                            rq_j[2] ? nb_hi[3:0] : (hold_nb[4:3] != 2'd0 ? 4'd8 : hold_nb[3:0]);
+    // Y_SUM: per channel of the group, entry {segment, step} (lane 0 / lane 1)
+    (* ram_style = "distributed" *) reg [15:0] ysa0 [0:7];
+    (* ram_style = "distributed" *) reg [15:0] ysa1 [0:7];
+    wire [15:0] ys_r0 = ysa0[rq_j], ys_r1 = ysa1[rq_j];
+    wire [31:0] ys_s0 = {{16{ys_r0[15]}}, ys_r0} << ys_ps;
+    wire [31:0] ys_s1 = {{16{ys_r1[15]}}, ys_r1} << ys_ps;
     always @(posedge clk) begin
         f_valid <= rq_busy;
         f_j     <= rq_j[1:0];
-        f_acc0  <= pk ? fe_lo : pl0;
-        f_acc1  <= pk ? fe_hi : pl1;
+        f_acc0  <= hold_ys ? ys_s0 : pk ? fe_lo : pl0;
+        f_acc1  <= hold_ys ? ys_s1 : pk ? fe_hi : pl1;
+        f_ys    <= hold_ys;
+        mq_push_ys   <= hold_ys;
         mq_push      <= rq_busy && (rq_j[1:0] == 2'd3);
         mq_push_addr <= hold_addr + {28'd0, rq_j[2], 3'd0};
         mq_push_nb   <= seg_nb;
@@ -1057,21 +1111,25 @@ module npu_gemm (
     always @(*) bb_ra = po ? {1'b0, e_bi} :
                         pk ? {hold_g[7:0], rq_j} : {hold_g[8:0], rq_j[1:0]};
 
-    wire [31:0] bias0 = has_bias ? bb_rd0 : 32'd0;
-    wire [31:0] bias1 = has_bias ? bb_rd1 : 32'd0;
+    wire [31:0] bias0 = f_ys ? cfg_ys_add : has_bias ? bb_rd0 : 32'd0;
+    wire [31:0] bias1 = f_ys ? cfg_ys_add : has_bias ? bb_rd1 : 32'd0;
 
     wire       q0_v, q1_v;
     wire [7:0] q0, q1;
     wire [1:0] q0_j, q1_j;
     npu_requant #(.TAGW(2)) u_rq0 (
-        .clk(clk), .in_valid(f_valid), .in_acc(f_acc0), .in_bias(bias0), .in_tag(f_j),
+        .clk(clk), .in_valid(f_valid), .in_sel(f_ys), .in_acc(f_acc0), .in_bias(bias0), .in_tag(f_j),
         .mult(cfg_mult), .lshift(ls), .rshift(rs), .zp(cfg_zp),
         .act_min(cfg_act_min), .act_max(cfg_act_max),
+        .mult2(cfg_ys_mult), .lshift2(ys_ls), .rshift2(ys_rs), .zp2(cfg_ys_zp),
+        .act_min2(-32'sd128), .act_max2(32'sd127),
         .out_valid(q0_v), .out_q(q0), .out_tag(q0_j));
     npu_requant #(.TAGW(2)) u_rq1 (
-        .clk(clk), .in_valid(f_valid), .in_acc(f_acc1), .in_bias(bias1), .in_tag(f_j),
+        .clk(clk), .in_valid(f_valid), .in_sel(f_ys), .in_acc(f_acc1), .in_bias(bias1), .in_tag(f_j),
         .mult(cfg_mult), .lshift(ls), .rshift(rs), .zp(cfg_zp),
         .act_min(cfg_act_min), .act_max(cfg_act_max),
+        .mult2(cfg_ys_mult), .lshift2(ys_ls), .rshift2(ys_rs), .zp2(cfg_ys_zp),
+        .act_min2(-32'sd128), .act_max2(32'sd127),
         .out_valid(q1_v), .out_q(q1), .out_tag(q1_j));
 
     // segment metadata queue (rows inside the requant pipeline)
@@ -1081,6 +1139,7 @@ module npu_gemm (
     reg [11:0] mq_xwa  [0:7];
     reg [ 9:0] mq_bi   [0:7];
     reg        mq_lg   [0:7];
+    reg        mq_ys   [0:7];
     reg [12:0] mq_nz   [0:7];
     reg [ 2:0] mq_wp, mq_rp;
     reg [47:0] col;
@@ -1093,7 +1152,49 @@ module npu_gemm (
             mq_xwa[mq_wp]  <= mq_push_xwa;
             mq_bi[mq_wp]   <= mq_push_bi;
             mq_lg[mq_wp]   <= mq_push_lg;
+            mq_ys[mq_wp]   <= mq_push_ys;
             mq_nz[mq_wp]   <= mq_push_nz;
+        end
+    end
+
+    // the head of the queue describes the values in q0 / q1 (it was pushed at
+    // least 5 cycles before the segment's first value comes out)
+    wire       h_ys = mq_ys[mq_rp];
+    wire [3:0] h_nb = mq_nb[mq_rp];
+
+    // Y_SUM accumulators (a row's first step comes 4 cycles or more after the
+    // same entry's last update) and the smallest / largest Y
+    reg        a_v, a_ys, a_first, a_l0, a_l1;
+    reg [ 2:0] a_i;
+    reg signed [7:0] a_q0, a_q1;
+    always @(posedge clk or negedge rst_n)
+        if (!rst_n) a_v <= 1'b0;
+        else        a_v <= q0_v && !h_ys;
+    always @(posedge clk) begin
+        a_q0    <= q0;
+        a_q1    <= q1;
+        a_i     <= {mq_nz[mq_rp][0], q0_j};
+        a_first <= (mq_nz[mq_rp][5:3] == 3'd0) && mq_nz[mq_rp][2];   // token 0
+        a_l0    <= ({1'b0, q0_j, 1'b0} < h_nb);
+        a_l1    <= ({1'b0, q0_j, 1'b1} < h_nb);
+        if (a_v) begin
+            ysa0[a_i] <= (a_first ? 16'd0 : ysa0[a_i]) + {{8{a_q0[7]}}, a_q0};
+            ysa1[a_i] <= (a_first ? 16'd0 : ysa1[a_i]) + {{8{a_q1[7]}}, a_q1};
+        end
+    end
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            y_min <= 8'sd127; y_max <= -8'sd128;
+        end else if (start) begin
+            y_min <= 8'sd127; y_max <= -8'sd128;
+        end else if (a_v) begin
+            if (a_l1 && a_q1 < a_q0) begin
+                if (a_q1 < y_min) y_min <= a_q1;
+                if (a_q0 > y_max) y_max <= a_q0;
+            end else begin
+                if (a_l0 && a_q0 < y_min) y_min <= a_q0;
+                if (a_l1 ? (a_q1 > y_max) : (a_l0 && a_q0 > y_max)) y_max <= a_l1 ? a_q1 : a_q0;
+            end
         end
     end
 
@@ -1105,7 +1206,7 @@ module npu_gemm (
             dx_v <= 1'b0; dx_p <= 1'b0; dx_bank <= 0; dx_wa <= 0; dx_wd <= 0; dx_wd1 <= 0; dx_nz <= 0; dx_w1 <= 1'b0;
         end else begin
             dx_v <= 1'b0;
-            if (seg_push && yxc) begin
+            if (seg_push && yxc && !h_ys) begin
                 dx_nz   <= mq_nz[mq_rp];
                 dx_v    <= 1'b1;
                 dx_bank <= mq_xb[mq_rp];
@@ -1326,6 +1427,7 @@ module npu_gemm (
             has_bias <= 0; wtrans <= 0; pk <= 0; M <= 0; K <= 0; N <= 0; KW <= 0; NG <= 0;
             NWT <= 0; NP <= 0; GW <= 0; last_nc <= 0; ls <= 0; rs <= 0; xo <= 0; wo <= 0;
             xrb <= 1'b0; yxb <= 1'b0; po <= 1'b0; sp <= 1'b0; yxc <= 1'b0; yx0 <= 0;
+            ys <= 1'b0; ys_ps <= 0; ys_ls <= 0; ys_rs <= 0;
         end else begin
             done <= 1'b0;
             if (start) begin
@@ -1355,10 +1457,14 @@ module npu_gemm (
                 yx0 <= yxbb_in ? 12'd3072 : 12'd0;
                 sp  <= sp_in;
                 po  <= po_in;
+                ys    <= cfg_flags[8] && pk_in;
+                ys_ps <= cfg_flags[10:9];
+                ys_ls <= $signed(cfg_ys_shift) > 0 ? cfg_ys_shift[5:0] : 6'd0;
+                ys_rs <= $signed(cfg_ys_shift) > 0 ? 6'd0 : (6'd0 - cfg_ys_shift[5:0]);
             end else if (busy) begin
                 // finished: every tile issued, every row drained and written
                 if (sq_fin && !c_valid && credits == FD && df_empty && !rq_busy &&
-                    !f_valid && inflight == 0 && !seg_valid && !dx_v && !dx_p && !nz_v && !sp_bbusy &&
+                    !f_valid && inflight == 0 && !seg_valid && !dx_v && !dx_p && !nz_v && !sp_bbusy && !ys_wait &&
                     wr_idle && rd_idle &&
                     (!po || (e_done && !pc_v && !pa_v && !pw_v && !pw_row)) &&
                     (rqs == RQ_DONE) && !rq_valid) begin

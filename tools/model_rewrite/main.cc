@@ -4,7 +4,7 @@
 //
 // usage: rewrite_model [--no-bmm] [--no-uniform] [--no-pre] [--no-cls] [--no-ln]
 //                      [--no-addln] [--no-const] [--no-slice]
-//                      [--no-attnsm] [--no-fcorder] [--order FILE] in.tflite out.tflite
+//                      [--no-attnsm] [--no-fcorder] [--no-selfattn] [--order FILE] in.tflite out.tflite
 // --order: neuron order of the feed-forward blocks (pass 11; without it the
 // neurons stay as they are).
 // Every pass is on by default; each flag turns one off.
@@ -19,7 +19,7 @@ using namespace rewrite;
 
 int main(int argc, char** argv) {
   bool bmm = true, uniform = true, cls = true, pre = true, ln = true, addln = true,
-       cfold = true, slice = true, attnsm = true, fcorder = true;
+       cfold = true, slice = true, attnsm = true, fcorder = true, selfattn = true;
   std::vector<const char*> files;
   const char* order = nullptr;
   for (int i = 1; i < argc; ++i) {
@@ -33,13 +33,14 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--no-slice")) slice = false;
     else if (!strcmp(argv[i], "--no-attnsm")) attnsm = false;
     else if (!strcmp(argv[i], "--no-fcorder")) fcorder = false;
+    else if (!strcmp(argv[i], "--no-selfattn")) selfattn = false;
     else if (!strcmp(argv[i], "--order") && i + 1 < argc) order = argv[++i];
     else files.push_back(argv[i]);
   }
   if (files.size() != 2) {
     fprintf(stderr,
             "usage: %s [--no-bmm] [--no-uniform] [--no-pre] [--no-cls] [--no-ln] "
-            "[--no-addln] [--no-const] [--no-slice] [--no-attnsm] [--no-fcorder] [--order FILE] "
+            "[--no-addln] [--no-const] [--no-slice] [--no-attnsm] [--no-fcorder] [--no-selfattn] [--order FILE] "
             "in.tflite out.tflite\n",
             argv[0]);
     return 1;
@@ -66,6 +67,8 @@ int main(int argc, char** argv) {
   const int fcmoves = fcorder ? GroupSharedInputFcs(G) : 0;
   const int ffns = order ? ReorderNeurons(G, order) : 0;
   if (ffns < 0) return 1;
+  // after pass 10, which moved V's FC in front of the scores
+  const int selfattns = attnsms && selfattn ? FoldSelfAttention(G) : 0;
   const size_t removed = RemoveUnusedTensors(*m);
   const size_t removed_bufs = RemoveUnusedBuffers(*m);
 
@@ -79,9 +82,9 @@ int main(int argc, char** argv) {
   o.write(reinterpret_cast<const char*>(fbb.GetBufferPointer()), fbb.GetSize());
   printf("folded %d RESHAPEs, %d BATCH_MATMULs -> AAML_HEAD_BMM, %d attention blocks -> "
          "AAML_UNIFORM_ATTN, %d -> AAML_ATTN_PRE, %d ops on the [CLS] row only, "
-         "%d LayerNorms -> AAML_LAYER_NORM (%d with their residual ADD), %d constant MULs, %d identity slices, %d ATTN_PRE + SOFTMAX, %d FCs moved next to their input's other FCs, %d FFNs with reordered neurons; "
+         "%d LayerNorms -> AAML_LAYER_NORM (%d with their residual ADD), %d constant MULs, %d identity slices, %d ATTN_PRE + SOFTMAX, %d FCs moved next to their input's other FCs, %d FFNs with reordered neurons, %d self-attention blocks -> AAML_SELF_ATTN; "
          "removed %zu tensors, %zu buffers; %zu ops, %zu bytes\n",
-         reshapes, bmms, attn.uniform, attn.pre, cls_ops, lns, addlns, consts, slices, attnsms, fcmoves, ffns, removed, removed_bufs,
+         reshapes, bmms, attn.uniform, attn.pre, cls_ops, lns, addlns, consts, slices, attnsms, fcmoves, ffns, selfattns, removed, removed_bufs,
          m->subgraphs[0]->operators.size(), (size_t)fbb.GetSize());
   return 0;
 }

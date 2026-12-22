@@ -72,6 +72,9 @@ int main(int argc, char** argv) {
       for (int r = 0; r < 32; r += 2) if (cmd(0, r, q[r], q[r + 1]) != q[r] + q[r + 1] + r) { printf("REGW ret\n"); errs++; }
       std::fill(inv.begin(), inv.end(), 0); uint64_t r0 = nrd, a0 = nar;
       cmd(1, q[34], 0, 0); uint32_t cy = cmd(2, 0, 0, 0); tot += cy; int bad = 0;
+      const uint32_t st = cmd(3, 0, 0, 0);
+      if (st & 1) { printf("  case %d busy after WAIT\n", c); ++bad; }
+      if (q[34] == 1 && (q[30] & 1) && (st >> 16) != (q[30] >> 16)) { printf("  case %d min/max %08x exp %08x\n", c, st, q[30]); ++bad; }
       for (uint32_t i = 0; i < q[33]; ++i) if (mem[q[32] + i] != (uint8_t)ex[eo + i]) {
         if (bad++ < 4) printf("  case %d @%u got %02x exp %02x\n", c, i, mem[q[32] + i], ex[eo + i]); }
       if (bad || c1 - c0 < 40) printf("case %d op=%u M=%u K=%u N=%u flags=%x cycles=%u beats=%lu reqs=%lu bad=%d\n",

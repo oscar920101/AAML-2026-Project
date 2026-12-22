@@ -409,6 +409,10 @@ struct SpOpt {
   bool sparse; int32_t zp_in; int gap;
 };
 
+// Y_SUM (flags[8]) for the next emit_gemm: the shift s (0..3), or -1 = off.
+// The sum row lies behind Y in the checked region, with guard bytes around it.
+static int g_ysum = -1;
+
 // one GEMM case. keep: X_KEEP, the result uses the previous X (px, pxs), or
 // xext (m x k, packed) when given: X that EWISE wrote into the X banks.
 // force_plain: -1 = w_off != 0 by the case index (as before), 0 / 1 = forced.
@@ -428,7 +432,9 @@ static void emit_gemm(const Case& c, size_t ci, FILE* fc, FILE* fe,
                                : alloc((c.n - 1) * ws + c.k, c.w_mis);
     const uint32_t y_len = (c.m - 1) * ys + c.n;
     // pad the y region with guard bytes on both sides
-    const uint32_t yg = alloc(y_len + 16, c.y_mis);
+    const bool ysum = g_ysum >= 0;
+    const uint32_t yso = y_len + 16 + 32, r_len = ysum ? yso + c.n + 16 : y_len + 16;
+    const uint32_t yg = alloc(r_len, c.y_mis);
     const uint32_t y = yg + 8;
     const uint32_t b = alloc(4 * c.n, 0);
     // ext data: 1 -> always -128, 2 -> -128 or 127
@@ -443,7 +449,7 @@ static void emit_gemm(const Case& c, size_t ci, FILE* fc, FILE* fe,
     px = xr; pxs = xrs;
     const uint32_t wl = spw ? ((c.n + 15) / 16) * ws : c.trans ? (c.k - 1) * ws + c.n : (c.n - 1) * ws + c.k;
     for (uint32_t i = 0; i < wl; ++i) mem[w + i] = val();
-    for (uint32_t i = 0; i < y_len + 16; ++i) mem[yg + i] = 0xA5;
+    for (uint32_t i = 0; i < r_len; ++i) mem[yg + i] = 0xA5;
     std::uniform_int_distribution<int32_t> bd(-40000, 40000);
     for (int n = 0; n < c.n; ++n) {
       int32_t v = bd(rng);
@@ -469,7 +475,9 @@ static void emit_gemm(const Case& c, size_t ci, FILE* fc, FILE* fe,
     if (sp && sp->relu) *sp->zp_out = zp;
 
     // reference result into a copy of the y region
-    std::vector<uint8_t> yr(mem.begin() + yg, mem.begin() + yg + y_len + 16);
+    std::vector<uint8_t> yr(mem.begin() + yg, mem.begin() + yg + r_len);
+    std::vector<int32_t> col(c.n, 0);
+    int ymin = 127, ymax = -128;
     for (int t = 0; t < c.m; ++t)
       for (int n = 0; n < c.n; ++n) {
         int32_t acc = 0;
@@ -486,6 +494,7 @@ static void emit_gemm(const Case& c, size_t ci, FILE* fc, FILE* fe,
         int32_t v = npu_mbqm(acc, mult, shift) + zp;
         v = v < lo ? lo : (v > hi ? hi : v);
         yr[8 + t * ys + n] = (uint8_t)v;
+        col[n] += v; ymin = std::min(ymin, v); ymax = std::max(ymax, v);
       }
     uint32_t regs[32] = {MEM_BASE + x, xs, MEM_BASE + w, ws, MEM_BASE + y, ys,
                          MEM_BASE + b,
@@ -494,8 +503,24 @@ static void emit_gemm(const Case& c, size_t ci, FILE* fc, FILE* fe,
                          (uint32_t)xo, (uint32_t)wo, (uint32_t)mult, (uint32_t)shift,
                          (uint32_t)zp, (uint32_t)lo, (uint32_t)hi};
     if (sp) regs[31] = (uint32_t)sp->gap << 8;
+    // for the testbench: {max, min, 1} of Y, compared with STATUS (the NPU
+    // has no register 30)
+    regs[30] = (uint32_t)(uint8_t)ymax << 24 | (uint32_t)(uint8_t)ymin << 16 | 1u;
+    if (ysum) {
+      const int32_t voff = std::uniform_int_distribution<int>(-127, 128)(rng);
+      const int32_t add = (c.m * voff) * (1 << g_ysum), szp = std::uniform_int_distribution<int>(-128, 127)(rng);
+      const int32_t sm = std::uniform_int_distribution<int32_t>(1 << 30, 0x7FFFFFFF)(rng);
+      const int32_t ssh = std::uniform_int_distribution<int>(c.m > 50 ? -9 : -4, c.m > 50 ? -4 : 1)(rng);
+      const uint32_t sr[5] = {MEM_BASE + yg + yso, (uint32_t)add, (uint32_t)sm, (uint32_t)ssh, (uint32_t)szp};
+      for (int i = 0; i < 5; ++i) regs[18 + i] = sr[i];
+      regs[7] |= 256u | (uint32_t)g_ysum << 9;
+      for (int n = 0; n < c.n; ++n) {
+        const int32_t v = npu_mbqm(col[n] * (1 << g_ysum) + add, sm, ssh) + szp;
+        yr[yso + n] = (uint8_t)(v < -128 ? -128 : v > 127 ? 127 : v);
+      }
+    }
     for (int i = 0; i < 32; ++i) fprintf(fc, "%08x\n", regs[i]);
-    fprintf(fc, "%08x\n%08x\n%08x\n", yg, y_len + 16, 1u);
+    fprintf(fc, "%08x\n%08x\n%08x\n", yg, r_len, 1u);
     for (uint8_t v : yr) fprintf(fe, "%02x\n", v);
     if (yout) {
       yout->assign((size_t)c.m * c.n, 0);
@@ -664,6 +689,35 @@ static int gen_ffn(FILE* fc, FILE* fe, std::uniform_int_distribution<int>& b8, i
   return n;
 }
 
+// ---------------------------------------------------------------------------
+// Y_SUM (flags[8]): the extra row next to Y; also with Y_XBANK_B / Y_XBANK
+// (the banks must not get the row: the GEMM after it uses them).
+// ---------------------------------------------------------------------------
+static int gen_ysum(FILE* fc, FILE* fe, std::uniform_int_distribution<int>& b8, int base) {
+  int n = 0;
+  uint32_t px = 0, pxs = 0;
+  std::vector<uint8_t> y, y1;
+  auto gemm = [&](const Case& c, int s, const std::vector<uint8_t>* xe, uint32_t xf,
+                  std::vector<uint8_t>* out) {
+    g_ysum = s;
+    emit_gemm(c, base + n, fc, fe, b8, px, pxs, xe, 0, xf, out); ++n;
+    g_ysum = -1;
+  };
+  //       m    k    n   trans  bias  xmis wmis ymis xpad wpad ypad ext keep
+  gemm({125, 512,  64, false, true,  0, 0, 0, 0, 0, 0}, 1, nullptr, 0, nullptr);
+  gemm({125,  25,  96, false, true,  0, 0, 0, 0, 0, 0}, 0, nullptr, 0, nullptr);   // drain-bound
+  gemm({125,  64,  41, false, false, 0, 0, 3, 0, 0, 5}, 2, nullptr, 0, nullptr);
+  gemm({ 37,  50,  13, false, true,  1, 3, 2, 3, 1, 5}, 3, nullptr, 0, nullptr);
+  gemm({ 26,  40, 129, false, true,  0, 0, 5, 0, 0, 0}, 1, nullptr, 0, nullptr);
+  gemm({  1, 100,  48, false, true,  0, 0, 0, 0, 0, 0}, 1, nullptr, 0, nullptr);
+  gemm({ 50,  25,   8, false, true,  0, 0, 1, 0, 0, 0}, 0, nullptr, 0, nullptr);
+  // Y into region B, then a GEMM on region B whose Y goes into region A
+  gemm({ 60, 128, 256, false, true,  0, 0, 0, 0, 0, 0}, 1, nullptr, 128, &y);
+  gemm({ 60, 256, 128, false, true,  0, 0, 0, 0, 0, 0, 0, 1}, 1, &y, 8 | 16, &y1);
+  gemm({ 60, 128,  40, false, true,  0, 0, 0, 0, 0, 0, 0, 1}, -1, &y1, 0, nullptr);
+  return n;
+}
+
 int main() {
   std::vector<Case> cases = {
       // m    k     n   trans  bias  xmis wmis ymis xpad wpad ypad
@@ -717,6 +771,7 @@ int main() {
   nc += gen_pouter(fc, fe, b8, 300);
   nc += gen_sparse(fc, fe, b8, 400);
   nc += gen_ffn(fc, fe, b8, 500);
+  nc += gen_ysum(fc, fe, b8, 600);
   fclose(fc);
   fclose(fe);
   FILE* fm = fopen("mem.hex", "w");

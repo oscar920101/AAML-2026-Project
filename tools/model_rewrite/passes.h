@@ -50,6 +50,10 @@ int GroupSharedInputFcs(Graph& G);
 // block in the order given by order_file; -1 = error.
 int ReorderNeurons(Graph& G, const char* order_file);
 
+// pass_selfattn.cc, pass 12: scores, softmax and context of a block ->
+// AAML_SELF_ATTN.
+int FoldSelfAttention(Graph& G);
+
 // cleanup.cc
 size_t RemoveUnusedTensors(ModelT& m);
 size_t RemoveUnusedBuffers(ModelT& m);

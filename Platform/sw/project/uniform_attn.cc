@@ -66,6 +66,8 @@ struct OpData {
   int8_t* x;                      // softmax input row (T bytes, scratch)
   int8_t* p;                      // softmax output row (T bytes, scratch)
   bool p_fixed;                   // constant mask: p computed in Prepare
+  int8_t* ctx;                    // the output row, made by V's FC (Y_SUM, npu.h)
+  int ysum;                       // ... its slot, or -1
 };
 
 void* Init(TfLiteContext* context, const char* buffer, size_t length) {
@@ -175,6 +177,23 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
     d->p_fixed = true;
   }
 
+  // p is one value (constant one-valued mask): the row is a multiple of V's
+  // column sums, which the FULLY_CONNECTED that computes V can deliver
+  d->ysum = -1;
+  bool flat = d->p_fixed;
+  for (int j = 1; j < d->T; ++j) flat = flat && d->p[j] == d->p[0];
+  for (int s = 0; flat && s < 4; ++s) {
+    if (d->p[0] + d->p_off != 1 << s || !npu_ln_supported(1, d->N, true)) continue;
+    auto* raw = static_cast<uint8_t*>(mc->AllocatePersistentBuffer(d->N + 64));
+    TF_LITE_ENSURE(context, raw != nullptr);
+    d->ctx = reinterpret_cast<int8_t*>((reinterpret_cast<uintptr_t>(raw) + 31) & ~(uintptr_t)31);
+    NpuYsum y;
+    y.m = d->T; y.n = d->N; y.y = d->ctx; y.s = s;
+    y.add = (d->T * d->v_off) * (1 << s);
+    y.mult = d->mult; y.shift = d->shift; y.zp = d->out_zp;
+    d->ysum = npu_ysum_request(node->inputs->data[0], y);
+  }
+
   mc->DeallocateTempTfLiteTensor(v);
   mc->DeallocateTempTfLiteTensor(mask);
   mc->DeallocateTempTfLiteTensor(c1);
@@ -216,6 +235,15 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
   const int8_t* mask = tflite::micro::GetTensorData<int8_t>(tflite::micro::GetEvalInput(context, node, 1));
   int8_t* O = tflite::micro::GetTensorData<int8_t>(tflite::micro::GetEvalOutput(context, node, 0));
   const int T = d.T, N = d.N;
+
+  // the row is there already: copy it to the output tensor
+  if (npu_ysum_take(d.ysum, V) != nullptr) {
+    const bool inval = npu_prepare_output(O, N, true);
+    if (!inval) npu_defer_next();
+    npu_broadcast_launch(d.ctx, O, (uint32_t)N, 1, N);
+    npu_finish_output(O, N, inval);
+    return kTfLiteOk;
+  }
 
   if (!d.p_fixed) {
     npu_sync();  // CPU stores below (npu_node_begin does not sync for this node)
