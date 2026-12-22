@@ -16,6 +16,13 @@
 // of space, so seg_space counts it as used and the producers' flow control is
 // unchanged: a segment never adds more than one FIFO entry.
 //
+// Multi-line bursts: whole lines that follow each other go out as one burst of
+// up to 4 lines (32 beats), which ends at a 128-byte boundary (so it never
+// crosses a 4 KB page). Alternating 32-byte writes with a read stream costs the
+// DDR controller a bus turnaround each. A run of lines is closed by a full
+// group, by an entry that does not continue it, or after RUN_IDLE cycles
+// without a further line.
+//
 // AW and W run decoupled (W never gets ahead of AW); B responses are counted
 // and 'idle' is only high once every burst has been acknowledged.
 //
@@ -29,7 +36,8 @@
 // =============================================================================
 module npu_axi_wr #(
     parameter DEPTH_LOG2 = 3,
-    parameter FLUSH_IDLE = 4'd15
+    parameter FLUSH_IDLE = 4'd15,
+    parameter RUN_IDLE = 5'd20
 ) (
     input             clk,
     input             rst_n,
@@ -170,11 +178,23 @@ module npu_axi_wr #(
 
     // ---- AW side ----
     reg        aw_second;     // next AW is the second burst of entry awp
-    reg [7:0]  aw_ahead;      // AW bursts accepted - W bursts started
+    reg [7:0]  aw_ahead;      // entry parts of accepted AW bursts - parts started by W
+    reg [2:0]  aw_parts;      // entry parts of the AW burst on the bus (1..4)
+    reg [2:0]  rn;            // lines in the open run (entries before awp), 0: none
+    reg [29:0] rn_wa;         // its first word address
+    reg [26:0] rn_next;       // the line that continues it
+    reg        rn_full;       // its last line ends a group of 4
+    reg [4:0]  rn_age;        // cycles without a further line
+    reg [D-1:0] f_more;       // this entry's last beat is not the end of its burst
     reg [7:0]  b_pend;        // AW bursts accepted - B responses
     wire       aw_fire = M_AXI_AWVALID && M_AXI_AWREADY;
     wire       aw_has  = (awp != ivp);   // only entries whose lines are invalidated
     wire [DEPTH_LOG2-1:0] ai = awp[DEPTH_LOG2-1:0];
+    wire [DEPTH_LOG2-1:0] ai_m1 = ai - 1'b1;
+    wire       a_full = f_lt[ai] && f_nb[ai][3];                 // a whole line
+    wire       a_cont = aw_has && a_full && !rn_full && (f_wa[ai][29:3] == rn_next);
+    wire       rn_close = (rn != 0) && !a_cont &&
+                          (rn_full || aw_has || rn_age == RUN_IDLE);
 
     // ---- invalidation side ----
     reg        inv_valid;     // inv_line has been invalidated during this busy period
@@ -207,6 +227,8 @@ module npu_axi_wr #(
             inv_valid <= 1'b0; inv_line <= 27'd0; iv_half <= 1'b0;
             coh_req <= 1'b0; coh_line <= 27'd0;
             aw_second <= 1'b0; aw_ahead <= 0; b_pend <= 0;
+            aw_parts <= 3'd0; rn <= 3'd0; rn_wa <= 0; rn_next <= 0; rn_full <= 1'b0; rn_age <= 0;
+            f_more <= 0;
             M_AXI_AWVALID <= 1'b0; M_AXI_AWADDR <= 0; M_AXI_AWLEN <= 0;
             M_AXI_WVALID <= 1'b0; M_AXI_WDATA <= 0; M_AXI_WSTRB <= 0; M_AXI_WLAST <= 1'b0;
             w_active <= 1'b0; w_beat <= 0; w_end <= 0;
@@ -245,19 +267,46 @@ module npu_axi_wr #(
 
             // counters
             b_pend <= b_pend + (aw_fire ? 8'd1 : 8'd0) - (M_AXI_BVALID ? 8'd1 : 8'd0);
-            aw_ahead <= aw_ahead + (aw_fire ? 8'd1 : 8'd0) - (w_start ? 8'd1 : 8'd0);
+            aw_ahead <= aw_ahead + (aw_fire ? {5'd0, aw_parts} : 8'd0) - (w_start ? 8'd1 : 8'd0);
+
+            // the run of whole lines
+            if (rn == 0 || a_cont) rn_age <= 5'd0;
+            else if (rn_age != RUN_IDLE) rn_age <= rn_age + 5'd1;
+            if (a_cont && rn != 0) begin
+                rn      <= rn + 3'd1;
+                rn_next <= rn_next + 27'd1;
+                rn_full <= (rn_next[1:0] == 2'd3);
+                f_more[ai_m1] <= 1'b1;
+                f_more[ai]    <= 1'b0;
+                awp     <= awp + 1'b1;
+            end
 
             // AW
             if (M_AXI_AWVALID) begin
                 if (M_AXI_AWREADY) M_AXI_AWVALID <= 1'b0;
-            end else if (aw_has) begin
+            end else if (rn_close) begin
                 M_AXI_AWVALID <= 1'b1;
-                if (!aw_second) begin
+                M_AXI_AWADDR  <= {rn_wa, 2'b00};
+                M_AXI_AWLEN   <= {2'd0, rn, 3'd0} - 8'd1;
+                aw_parts      <= rn;
+                rn            <= 3'd0;
+            end else if (aw_has && rn == 0) begin
+                f_more[ai] <= 1'b0;
+                aw_parts   <= 3'd1;
+                if (a_full) begin
+                    rn      <= 3'd1;
+                    rn_wa   <= f_wa[ai];
+                    rn_next <= f_wa[ai][29:3] + 27'd1;
+                    rn_full <= (f_wa[ai][4:3] == 2'd3);
+                    awp     <= awp + 1'b1;
+                end else if (!aw_second) begin
+                    M_AXI_AWVALID <= 1'b1;
                     M_AXI_AWADDR <= {f_wa[ai], 2'b00};
                     M_AXI_AWLEN  <= {4'd0, f_n1[ai]} - 8'd1;
                     if (f_n1[ai] != f_nb[ai]) aw_second <= 1'b1;
                     else awp <= awp + 1'b1;
                 end else begin
+                    M_AXI_AWVALID <= 1'b1;
                     M_AXI_AWADDR <= {f_wa[ai] + {26'd0, f_n1[ai]}, 2'b00};
                     M_AXI_AWLEN  <= {4'd0, f_nb[ai]} - {4'd0, f_n1[ai]} - 8'd1;
                     aw_second <= 1'b0;
@@ -275,7 +324,7 @@ module npu_axi_wr #(
                     M_AXI_WVALID <= 1'b1;
                     M_AXI_WDATA  <= f_d[ri][{w_word, 5'd0} +: 32];
                     M_AXI_WSTRB  <= f_lt[ri] ? 4'hF : strb_of(f_s[ri], w_beat);
-                    M_AXI_WLAST  <= (w_beat == e);
+                    M_AXI_WLAST  <= (w_beat == e) && !f_more[ri];
                     w_end        <= e;
                     if (w_beat == e) begin
                         w_active <= 1'b0;
@@ -296,6 +345,6 @@ module npu_axi_wr #(
         end
     end
 
-    assign idle = !cb_v && (wp == rp) && (wp == awp) && !aw_second && !M_AXI_AWVALID &&
+    assign idle = !cb_v && (wp == rp) && (wp == awp) && !aw_second && (rn == 0) && !M_AXI_AWVALID &&
                   !M_AXI_WVALID && (b_pend == 0);
 endmodule
