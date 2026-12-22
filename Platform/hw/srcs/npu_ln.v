@@ -37,10 +37,12 @@
 //   1728..1737  ogamma, org, ox (MUL input offsets, 9 bit), Crg_p, Crg_n,
 //               Cms_p, Cms_n, Cxs_p, Cxs_n (value >> 8), Mq
 //   1738        Cq
+//   1739..1866  only with flag [8]: the reference row (N bytes) for the GEMM
 // flags: [0] A once (one row for all) [1] B once [2] A / [3] B from X bank
 //   region B instead of memory (not both) [4] A row table: row r of A at
 //   T[r], T = cfg_t_addr [5] COPY [6] y also into X bank region B
-//   [7] y not written to memory
+//   [7] y not written to memory [8] REF (with [6]): the block carries a
+//   reference row; the GEMM keeps it and notes where y differs from it
 // N: a multiple of 8, 256..512 (COPY: 8..512). M <= 125 with X banks or the
 // row table.
 // =============================================================================
@@ -82,6 +84,13 @@ module npu_ln (
     output reg [ 4:0] xbo_bank,
     output reg [11:0] xbo_wa,
     output reg [31:0] xbo_wd,
+    output reg [ 6:0] xbo_w,         // ... word in the row, pass, first row of it
+    output reg [ 2:0] xbo_p,
+    output reg        xbo_r0,
+    output reg        xbo_ref,       // ... compare it with the reference row
+    output reg        ref_we,        // reference row load
+    output reg [ 6:0] ref_a,
+    output reg [31:0] ref_d,
     output reg        xbr_v,
     output reg [ 4:0] xbr_bank,
     output reg [11:0] xbr_ra,
@@ -89,7 +98,7 @@ module npu_ln (
     input      [31:0] xbr_q
 );
     localparam TAG_P = 3'd4, TAG_A = 3'd5, TAG_B = 3'd6, TAG_T = 3'd7;
-    localparam NPAR = 1739;
+    localparam NPAR = 1739, NREF = 128;
     assign seg_nbytes = 4'd8;
 
     function [7:0] clamp10;              // 10-bit signed -> int8
@@ -101,11 +110,13 @@ module npu_ln (
     // op setup
     // ------------------------------------------------------------------
     reg        busy;
-    reg        fa1, fb1, fab, fbb, ftab, fcp, fxb, fnw;
+    reg        fa1, fb1, fab, fbb, ftab, fcp, fxb, fnw, frf;
+    reg [10:0] np;                       // words of the parameter block
     reg [12:0] M;
     reg [ 7:0] NW;                       // words per row, 32..128
     always @(posedge clk) if (start) begin
-        {fnw, fxb, fcp, ftab, fbb, fab, fb1, fa1} <= cfg_flags[7:0];
+        {frf, fnw, fxb, fcp, ftab, fbb, fab, fb1, fa1} <= cfg_flags[8:0];
+        np <= cfg_flags[8] ? NPAR + NREF : NPAR;
         M  <= cfg_m[12:0];
         NW <= cfg_n[9:2];
     end
@@ -144,7 +155,7 @@ module npu_ln (
             if (busy && (!rq_valid || rq_ready)) begin
                 if (rqp) begin
                     rqp <= 1'b0;
-                    rq_valid <= 1'b1; rq_addr <= cfg_p_addr; rq_len <= 4 * NPAR; rq_tag <= TAG_P;
+                    rq_valid <= 1'b1; rq_addr <= cfg_p_addr; rq_len <= {7'd0, np, 2'b00}; rq_tag <= TAG_P;
                 end else if (rqt) begin
                     rqt <= 1'b0;
                     rq_valid <= 1'b1; rq_addr <= cfg_t_addr; rq_len <= {5'd0, M, 2'b00}; rq_tag <= TAG_T;
@@ -199,7 +210,7 @@ module npu_ln (
         else if (start) begin p_a <= 0; p_ok <= cfg_flags[5]; end
         else if (p_we) begin
             p_a <= p_a + 11'd1;
-            if (p_a == NPAR - 1) p_ok <= 1'b1;
+            if (p_a == np - 11'd1) p_ok <= 1'b1;
         end
     // one more register: the tables are spread over the engine
     reg        pw_v;
@@ -232,6 +243,12 @@ module npu_ln (
         4'd10: c_cq <= pw_d;
         default: ;
     endcase
+
+    // the reference row goes to the GEMM (1739 = 1728 + 11)
+    wire [10:0] pw_r = pw_a - 11'd1739;
+    always @(posedge clk or negedge rst_n)
+        if (!rst_n) ref_we <= 1'b0; else ref_we <= pw_v && (pw_a >= 11'd1739);
+    always @(posedge clk) begin ref_a <= pw_r[6:0]; ref_d <= pw_d; end
 
     // ------------------------------------------------------------------
     // X bank reads (row i in bank i % 25 at 3072 + (i / 25) * NW)
@@ -590,23 +607,26 @@ module npu_ln (
     // X bank region B, and the count of finished rows
     reg  [ 6:0] ox_w;
     reg  [ 4:0] ox_r;
+    reg  [ 2:0] ox_p;
     reg  [11:0] ox_b;
     reg  [12:0] ox_n;
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             xbo_v <= 1'b0; xbo_bank <= 0; xbo_wa <= 0; ox_w <= 0; ox_r <= 0; ox_b <= 0; ox_n <= 0;
+            ox_p <= 0; xbo_w <= 0; xbo_p <= 0; xbo_r0 <= 1'b0; xbo_ref <= 1'b0;
         end else if (start) begin
-            xbo_v <= 1'b0; ox_w <= 0; ox_r <= 0; ox_b <= 12'd3072; ox_n <= 0;
+            xbo_v <= 1'b0; ox_w <= 0; ox_r <= 0; ox_b <= 12'd3072; ox_n <= 0; ox_p <= 0;
         end else begin
             xbo_v    <= o_v && fxb;
             xbo_bank <= ox_r;
             xbo_wa   <= ox_b + {5'd0, ox_w};
+            xbo_w <= ox_w; xbo_p <= ox_p; xbo_r0 <= (ox_r == 5'd0); xbo_ref <= frf;
             if (o_v) begin
                 ox_w <= ox_w + 7'd1;
                 if ({1'b0, ox_w} == NW - 8'd1) begin
                     ox_w <= 0;
                     ox_n <= ox_n + 13'd1;
-                    if (ox_r == 5'd24) begin ox_r <= 0; ox_b <= ox_b + {4'd0, NW}; end
+                    if (ox_r == 5'd24) begin ox_r <= 0; ox_b <= ox_b + {4'd0, NW}; ox_p <= ox_p + 3'd1; end
                     else ox_r <= ox_r + 5'd1;
                 end
             end

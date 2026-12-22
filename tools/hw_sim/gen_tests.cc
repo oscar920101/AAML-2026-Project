@@ -22,7 +22,7 @@
 #include "fixedpoint/fixedpoint.h"  // gemmlowp (from the TFLM tree, see run.sh)
 
 static const uint32_t MEM_BASE = 0x60000000u;
-static const uint32_t MEM_SIZE = 1u << 25;  // 32 MB (tb_npu.v MEM_SIZE)
+static const uint32_t MEM_SIZE = 1u << 26;  // 64 MB (tb_npu.v MEM_SIZE)
 
 struct Case {
   int m, k, n;
@@ -88,6 +88,12 @@ static LnBin ln_mul(double s1, int z1, double s2, int z2, double so, int zo) {
   return p;
 }
 
+// REF (LN flags[8], GEMM flags[13]): the next emit_ln has gammas at (or next to)
+// their zero point, so columns of y are constant (or nearly so), and carries a
+// reference row g_ref; the next emit_gemm with flag 8192 uses x - g_ref.
+static int g_flat = 0;              // percent of such gammas; 0: no REF
+static std::vector<int8_t> g_ref;
+
 // A LayerNorm with BERT-like random quantization that the engine takes
 static void ln_random(LnRef* r, int cols) {
   auto u = [&](double lo, double hi) { return std::uniform_real_distribution<double>(lo, hi)(rng); };
@@ -126,6 +132,7 @@ static void ln_random(LnRef* r, int cols) {
     for (int c = 0; c < cols; ++c) {
       r->gamma[c] = (int8_t)(rng() % 8 ? z(60, 127) : z(-128, 127));
       r->beta[c] = (int8_t)z(-128, 127);
+      if (z(0, 99) < g_flat) r->gamma[c] = (int8_t)std::max(-128, std::min(127, zg + (z(0, 3) ? 0 : z(-6, 6))));
     }
     s.m_steps = r->ms; s.v_steps = r->vs; s.r_of_v = r->rv; s.v_ok = r->ok;
     s.gamma = r->gamma; s.beta = r->beta;
@@ -183,7 +190,7 @@ static void emit_ln(const NCase& c, FILE* fc, FILE* fe, std::uniform_int_distrib
   const uint32_t a = alloc(c.rows * as, c.amis), b = alloc(c.rows * bs, c.bmis);
   const uint32_t ylen = (c.rows - 1) * ys + c.cols, rlen = ylen + 16;
   const uint32_t yg = alloc(rlen, c.ymis), y = yg + 8;
-  const uint32_t blk = alloc(4 * kLnWords, 0), tab = alloc(4 * c.rows, 0);
+  const uint32_t blk = alloc(4 * (kLnWords + (g_flat ? kLnRefWords : 0)), 0), tab = alloc(4 * c.rows, 0);
   // rows of different spread and mean; every fourth uniform
   for (int r = 0; r < c.rows; ++r) {
     const int sp = r % 4 == 3 ? 0 : 2 + (int)(rng() % 60), mean = (int)(rng() % 41) - 20;
@@ -207,7 +214,16 @@ static void emit_ln(const NCase& c, FILE* fc, FILE* fe, std::uniform_int_distrib
     if (c.copy) memcpy(o, ar, c.cols); else ref_ln_row(L, (const int8_t*)ar, (const int8_t*)br, o);
     if (!c.no_y) memcpy(&yr[8 + r * ys], o, c.cols);
   }
-  const uint32_t flags = (c.a == 1 ? 1u : c.a == 2 ? 4u : c.a == 3 ? 16u : 0u) | (c.b == 1 ? 2u : c.b == 2 ? 8u : 0u) |
+  if (g_flat) {   // a row of y, some columns off, one of them by the full range
+    g_ref.assign(c.cols, 0);
+    for (int k = 0; k < c.cols; ++k) {
+      g_ref[k] = (int8_t)out[(size_t)(rng() % c.rows) * c.cols + k];
+      if (rng() % 16 == 0) g_ref[k] = (int8_t)b8(rng);
+      if (rng() % 64 == 0) g_ref[k] = rng() & 1 ? -128 : 127;
+      mem[blk + 4 * kLnWords + k] = (uint8_t)g_ref[k];
+    }
+  }
+  const uint32_t flags = (g_flat ? 256u : 0u) | (c.a == 1 ? 1u : c.a == 2 ? 4u : c.a == 3 ? 16u : 0u) | (c.b == 1 ? 2u : c.b == 2 ? 8u : 0u) |
                          (c.copy ? 32u : 0u) | (c.ybank ? 64u : 0u) | (c.no_y ? 128u : 0u);
   uint32_t regs[32] = {MEM_BASE + a, as, MEM_BASE + b, bs, MEM_BASE + y, ys, MEM_BASE + blk, flags,
                        (uint32_t)c.rows, MEM_BASE + tab, (uint32_t)c.cols};
@@ -488,7 +504,7 @@ static void emit_gemm(const Case& c, size_t ci, FILE* fc, FILE* fe,
         for (int k = 0; k < c.k; ++k) {
           int32_t xv = xext ? (int8_t)(*xext)[(size_t)t * c.k + k] : (int8_t)mem[xr + t * xrs + k];
           int32_t wv = spw ? (int8_t)mem[w + (n / 16) * ws + 16 * k + n % 16] : c.trans ? (int8_t)mem[w + k * ws + n] : (int8_t)mem[w + n * ws + k];
-          acc += (xv + xo) * (wv + wo);
+          acc += (xv + ((xflags & 8192u) ? -g_ref[k] : xo)) * (wv + wo);
         }
         if (c.bias) {
           int32_t bv = 0;
@@ -740,6 +756,43 @@ static int gen_ysum(FILE* fc, FILE* fe, std::uniform_int_distribution<int>& b8, 
   return n;
 }
 
+// ---------------------------------------------------------------------------
+// REF: LayerNorm with a reference row, then GEMMs on it that skip the columns
+// equal to it (also as FFN 1 with Y_XBANK, whose own mask is built meanwhile).
+// ---------------------------------------------------------------------------
+static int gen_ref(FILE* fc, FILE* fe, std::uniform_int_distribution<int>& b8, int base) {
+  int n = 0;
+  uint32_t px = 0, pxs = 0;
+  std::vector<uint8_t> y, y1;
+  struct S { int m, cols, flat, n1; };
+  const S ss[] = {{125, 512, 50, 2048}, {125, 512, 100, 512}, {125, 512, 1, 512}, {37, 256, 80, 256},
+                  {1, 512, 60, 128}, {26, 384, 95, 64}, {100, 512, 90, 1008}};
+  for (const S& t : ss) {
+    g_flat = t.flat;
+    emit_ln({t.m, t.cols, 0, 0, false, true, false, 0, 0, 0, 0, 0, 0}, fc, fe, b8, &y); ++n;
+    g_flat = 0;
+    int32_t zp = 0;
+    const SpOpt o1 = {true, 60, 30, &zp, false, 0, 2};
+    emit_gemm({t.m, t.cols, t.n1, false, true, 0, 0, 0, 0, 0, 0, 0, 1}, base + n, fc, fe, b8, px, pxs, &y,
+              0, 8 | 16 | 8192, &y1, &o1); ++n;
+    const SpOpt o2 = {false, 0, 0, nullptr, true, zp, 2};
+    emit_gemm({t.m, t.n1, 64, false, true, 0, 0, 0, 0, 0, 0, 0, 1}, base + n, fc, fe, b8, px, pxs, &y1,
+              0, 64, nullptr, &o2); ++n;
+    // the mask and the row are still there; with Y_SUM; then the same X without REF
+    g_ysum = 1;
+    emit_gemm({t.m, t.cols, 41, false, false, 0, 0, 3, 0, 0, 5, 2, 1}, base + n, fc, fe, b8, px, pxs, &y,
+              0, 8 | 8192, nullptr); ++n;
+    g_ysum = -1;
+    emit_gemm({t.m, t.cols, 24, false, true, 0, 0, 0, 0, 0, 0, 0, 1}, base + n, fc, fe, b8, px, pxs, &y,
+              0, 8, nullptr); ++n;
+  }
+  // a LayerNorm without a row in between: back to x + x_off
+  emit_ln({125, 512, 0, 0, false, true, false, 0, 0, 0, 0, 0, 0}, fc, fe, b8, &y); ++n;
+  emit_gemm({125, 512, 32, false, true, 0, 0, 0, 0, 0, 0, 0, 1}, base + n, fc, fe, b8, px, pxs, &y, 0, 8,
+            nullptr); ++n;
+  return n;
+}
+
 int main() {
   std::vector<Case> cases = {
       // m    k     n   trans  bias  xmis wmis ymis xpad wpad ypad
@@ -794,6 +847,7 @@ int main() {
   nc += gen_sparse(fc, fe, b8, 400);
   nc += gen_ffn(fc, fe, b8, 500);
   nc += gen_ysum(fc, fe, b8, 600);
+  nc += gen_ref(fc, fe, b8, 700);
   fclose(fc);
   fclose(fe);
   FILE* fm = fopen("mem.hex", "w");

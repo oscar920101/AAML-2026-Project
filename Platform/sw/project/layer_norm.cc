@@ -28,7 +28,8 @@
 // a, b, gamma, beta, eps; output: y
 // custom_options (little endian): u8 version (1 or 2), 3 x u8 0, then the
 // quantization (float scale, int32 zero point) of m, sq, v, ve, r, rg, xs,
-// ms, t, and with version 2 that of x.
+// ms, t, and with version 2 that of x; then, optional, a reference row for y
+// (one int8 per column; npu.h). It never changes the result.
 #include "layer_norm.h"
 
 #include <string.h>
@@ -65,6 +66,9 @@ struct OpData {
   bool v_ok[256];           // false: ADD(v, eps) is below RSQRT's zero point
   tflite::ArithmeticParams p[kNumSteps];
   const int32_t* hw;        // the engine's parameter block, or nullptr: CPU
+  const char* ref_opt;      // the options' reference row (ref_len columns)
+  int ref_len;
+  const int8_t* ref;        // the same row inside hw, or nullptr
 };
 
 // Index of input `i` (kX ... kEps): version 2 has a, b in place of x.
@@ -81,7 +85,9 @@ void* Init(TfLiteContext* context, const char* buffer, size_t length) {
   if ((version == 1 || version == 2) && length >= 4 + (kNumQuant + d->add) * 8) {
     const char* b = buffer + 4;
     for (int i = 0; i < kNumQuant; ++i, b += 8) d->q[i] = ReadQuant(b);
-    if (d->add) d->qx = ReadQuant(b);
+    if (d->add) { d->qx = ReadQuant(b); b += 8; }
+    d->ref_opt = b;
+    d->ref_len = (int)(length - (b - buffer));
     d->valid = true;
   }
   return d;
@@ -185,6 +191,7 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
   TF_LITE_ENSURE_STATUS(AddOpParams(context, q[kXs], q[kT], qy, &d->p[kAddY]));
 
   d->hw = nullptr;
+  d->ref = nullptr;
 #ifndef NPU_DISABLE_LN
   bool full_range = true;
   for (int s = d->add ? kAdd : kSqd; s < kNumSteps; ++s)
@@ -201,11 +208,17 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
     ls.v_ok = d->v_ok;
     ls.gamma = gamma->data.int8;
     ls.beta = beta->data.int8;
-    uint8_t* raw = static_cast<uint8_t*>(mc->AllocatePersistentBuffer(kLnWords * 4 + 32));
+    uint8_t* raw = static_cast<uint8_t*>(mc->AllocatePersistentBuffer((kLnWords + kLnRefWords) * 4 + 32));
     TF_LITE_ENSURE(context, raw != nullptr);
     int32_t* blk = reinterpret_cast<int32_t*>(((uintptr_t)raw + 31) & ~(uintptr_t)31);
     if (ln_build(ls, blk)) {
-      npu_cache_clean(blk, kLnWords * 4);
+      memset(blk + kLnWords, 0, kLnRefWords * 4);
+      if (d->ref_len == C && C % 16 == 0) {
+        memcpy(blk + kLnWords, d->ref_opt, C);
+        d->ref = reinterpret_cast<const int8_t*>(blk + kLnWords);
+        npu_ref_note(node->outputs->data[0], d->ref, C);
+      }
+      npu_cache_clean(blk, (kLnWords + kLnRefWords) * 4);
       d->hw = blk;
     }
   }
@@ -268,6 +281,7 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
     e.y = y; e.y_stride = (uint32_t)C;
     e.rows = R; e.cols = C;
     e.params = d.hw;
+    e.ref = d.ref;
     // y also into the X banks: the FULLY_CONNECTED that follows (Q, V, FFN 1)
     // skips reading its X, and FFN 1's output goes there for FFN 2 (npu.cc)
     e.y_bank = true;

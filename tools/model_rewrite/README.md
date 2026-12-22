@@ -26,6 +26,7 @@ rewritten one on random inputs in the host simulation.
 | `pass_neurons.cc` | pass 11 (`neuron_order.txt`, made by `neuron_order.py`) |
 | `pass_selfattn.cc` | pass 12 |
 | `pass_attnout.cc` | pass 13 (`head_order.txt`) |
+| `pass_refrow.cc` | pass 14 (`ref_rows.txt`, made by `ref_rows.py`) |
 | `cleanup.cc` | removes unused tensors and buffers, remaps indices |
 | `list_ops.py` | prints a model's ops and tensors (`pip install tflite`) |
 
@@ -125,6 +126,14 @@ rewritten one on random inputs in the host simulation.
     move together, so again the sums only change order. Heads that are rarely
     uniform lie next to each other. Head 0 stays first (`scale[0]`).
     `--no-attnout` turns this off.
+14. **Reference rows.** In the last layers many columns of a LayerNorm's
+    output hold one value in all tokens. The op gets a row `ref` of such
+    values (`ref_rows.txt`, one line per LayerNorm, `-` = none) in its
+    options. The FULLY_CONNECTEDs on that output then compute
+    Σ (x − ref)·W with a bias that includes Σ (ref + x_off)·W, which is the
+    same integer sum for any row, and the NPU skips the columns that equal
+    `ref` in a whole 25-token pass. The row was made from the 5 public samples
+    and only affects speed. Without `--refs FILE` the pass does nothing.
 
 Only single-consumer intermediates are folded. Unused tensors and buffers are
 removed at the end.

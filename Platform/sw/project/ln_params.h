@@ -20,6 +20,7 @@
 #include "npu_ref.h"
 
 constexpr int kLnWords = 1739;      // the block (layout: npu_ln.v)
+constexpr int kLnRefWords = 128;    // ... a reference row may follow (npu.h)
 constexpr int kLnMaxCols = 512;
 constexpr int kLnMinCols = 256;
 

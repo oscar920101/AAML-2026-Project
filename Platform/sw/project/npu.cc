@@ -224,6 +224,9 @@ struct GemmX {
   // describes it, "zero" being the value zp
   bool mask;
   int32_t zp;
+  // region B, written by an LN launch with a reference row: that row, whose
+  // mask the NPU has too
+  const int8_t* ref;
 };
 constexpr int kXA = 0, kXB = 1;   // X bank regions
 GemmX g_gemm_x[2] = {};
@@ -260,6 +263,30 @@ struct FcOut {
 FcOut g_fcs[kMaxFcs];
 int g_num_fcs = 0;
 
+// Reference rows (npu.h): by LayerNorm output, and the biases made for them
+struct RefRow {
+  int tensor, k;
+  const int8_t* ref;
+};
+struct RefBias {
+  const int8_t* w;
+  const int32_t *bias, *b2;
+  const int8_t* ref;
+  int32_t x_off;
+};
+constexpr int kMaxRefRows = 24, kMaxRefBias = 32;
+RefRow g_refs[kMaxRefRows];
+RefBias g_ref_bias[kMaxRefBias];
+int g_num_refs = 0, g_num_ref_bias = 0;
+
+const RefBias* ref_bias_of(const NpuGemm& g, const int8_t* ref) {
+  for (int i = 0; i < g_num_ref_bias; ++i) {
+    const RefBias& r = g_ref_bias[i];
+    if (r.w == g.w && r.bias == g.bias && r.ref == ref && r.x_off == g.x_off) return &r;
+  }
+  return nullptr;
+}
+
 YsumSlot* ysum_of(const NpuGemm& g) {
   for (int i = 0; i < g_num_ysum; ++i)
     if (g_ysum[i].w == g.w && g_ysum[i].r.m == g.m && g_ysum[i].r.n == g.n) return &g_ysum[i];
@@ -274,6 +301,39 @@ void npu_fc_note(int tensor, const int8_t* w) {
   if (i == kMaxFcs) return;
   if (i == g_num_fcs) ++g_num_fcs;
   g_fcs[i] = {tensor, w};
+}
+
+void npu_ref_note(int tensor, const int8_t* ref, int k) {
+  int i = 0;
+  while (i < g_num_refs && g_refs[i].tensor != tensor) ++i;
+  if (i == kMaxRefRows) return;
+  if (i == g_num_refs) ++g_num_refs;
+  g_refs[i] = {tensor, k, ref};
+}
+
+const int8_t* npu_ref_of(int tensor, int k) {
+#ifndef NPU_DISABLE_REF
+  for (int i = 0; i < g_num_refs; ++i)
+    if (g_refs[i].tensor == tensor && g_refs[i].k == k) return g_refs[i].ref;
+#endif
+  (void)tensor; (void)k;
+  return nullptr;
+}
+
+void npu_ref_bias(const int8_t* w, const int32_t* bias, int n, int k, int32_t x_off,
+                  const int8_t* ref, int32_t* b2) {
+  int i = 0;
+  while (i < g_num_ref_bias && (g_ref_bias[i].w != w || g_ref_bias[i].bias != bias)) ++i;
+  if (i == kMaxRefBias) return;
+  if (i == g_num_ref_bias) ++g_num_ref_bias;
+  for (int r = 0; r < n; ++r) {
+    const int8_t* const row = w + (size_t)r * k;
+    uint32_t s = (uint32_t)bias[r];
+    for (int c = 0; c < k; ++c) s += (uint32_t)((ref[c] + x_off) * row[c]);
+    b2[r] = (int32_t)s;
+  }
+  npu_cache_clean(b2, 4u * n);
+  g_ref_bias[i] = {w, bias, b2, ref, x_off};
 }
 
 int npu_ysum_request(int tensor, const NpuYsum& r) {
@@ -463,13 +523,19 @@ void npu_gemm(const NpuGemm& g) {
 #else
       false;
 #endif
+  // REF: X came from an LN launch with a reference row, and Prepare made the
+  // bias for it
+  const RefBias* const rb = x_keep == kXB && g_gemm_x[kXB].ref && !g.w_trans && g.w_off == 0 &&
+                                    !g.acc_bias && !g.bias_keep && g.k % 16 == 0
+                                ? ref_bias_of(g, g_gemm_x[kXB].ref) : nullptr;
+  const int32_t* const bias = rb ? rb->b2 : g.bias;
   const int8_t* const w = sparse ? g.w_packed : g.w;
   const uint32_t w_stride = sparse ? 16u * g.k : g.w_stride;
   const uint32_t flags = (g.bias ? NPU_F_BIAS : 0u) | (g.w_trans ? NPU_F_WTRANS : 0u) |
                          (g.acc_bias ? NPU_F_ACCBIAS : 0u) | (g.bias_keep ? NPU_F_BIASKEEP : 0u) |
                          (sparse ? NPU_F_SPARSE : 0u) | (x_keep >= 0 ? NPU_F_XKEEP : 0u) |
                          (x_keep == kXB ? NPU_F_XREGB : 0u) | (y_xbank ? NPU_F_YXBANK : 0u) |
-                         (y_xbank_b ? NPU_F_YXBANKB : 0u);
+                         (y_xbank_b ? NPU_F_YXBANKB : 0u) | (rb ? NPU_F_REF : 0u);
   // Y_SUM: the row an attention kernel asked for (npu_ysum_request)
   YsumSlot* const ys = !g.w_trans && g.w_off == 0 ? ysum_of(g) : nullptr;
   const uint32_t ys_flags = ys ? NPU_F_YSUM | NPU_F_YSUM_SHIFT(ys->r.s) : 0u;
@@ -483,7 +549,7 @@ void npu_gemm(const NpuGemm& g) {
   NPU_REGW(0, g.x, g.x_stride);
   NPU_REGW(2, w, w_stride);
   NPU_REGW(4, g.y, g.y_stride);
-  NPU_REGW(6, g.bias, flags | ys_flags);
+  NPU_REGW(6, bias, flags | ys_flags);
   NPU_REGW(8, g.m, g.k);
   NPU_REGW(10, g.n, g.x_off);
   NPU_REGW(12, g.w_off, g.mult);
@@ -639,7 +705,7 @@ void npu_ln(const NpuLn& e) {
   const uint32_t flags = (e.a_once ? NPU_LN_A_ONCE : 0u) | (e.b_once ? NPU_LN_B_ONCE : 0u) |
                          (a_bank ? NPU_LN_A_BANK : 0u) | (b_bank ? NPU_LN_B_BANK : 0u) |
                          (e.a_rows ? NPU_LN_A_ROWS : 0u) | (copy ? NPU_LN_COPY : 0u) |
-                         (e.y_bank ? NPU_LN_Y_BANK : 0u);
+                         (e.y_bank ? NPU_LN_Y_BANK : 0u) | (e.ref ? NPU_LN_REF : 0u);
   npu_sync();
   NPU_REGW(0, e.a, e.a_stride);
   NPU_REGW(2, e.b, e.b_stride);
@@ -652,7 +718,8 @@ void npu_ln(const NpuLn& e) {
   uint64_t t2 = perf_get_mcycle64();
 
   drop_overwritten_x(e.y, y_len);
-  if (e.y_bank) g_gemm_x[kXB] = {e.y, e.y_stride, g_npu_cpu_epoch, e.rows, e.cols, true};
+  if (e.y_bank)
+    g_gemm_x[kXB] = {e.y, e.y_stride, g_npu_cpu_epoch, e.rows, e.cols, true, false, 0, e.ref};
   if (inval_after) npu_cache_inval(e.y, y_len);
   else add_clean(e.y, y_len);
   uint64_t t3 = perf_get_mcycle64();

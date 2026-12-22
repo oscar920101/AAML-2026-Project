@@ -21,17 +21,18 @@ CfuWord regs[NPU_NUM_REGS + 1];
 uint64_t g_ops = 0;
 // launch counts, printed at exit when NPU_MODEL_STATS is set
 uint64_t g_gemms = 0, g_gemm_keeps = 0, g_gemm_keeps_b = 0, g_gemm_yxbank = 0, g_gemm_yxbankb = 0,
-         g_gemm_sparse = 0, g_lns = 0, g_ln_abank = 0, g_ln_bbank = 0, g_gemm_ysum = 0;
+         g_gemm_sparse = 0, g_lns = 0, g_ln_abank = 0, g_ln_bbank = 0, g_gemm_ysum = 0,
+         g_gemm_ref = 0;
 struct StatsAtExit {
   ~StatsAtExit() {
     if (getenv("NPU_MODEL_STATS"))
       fprintf(stderr,
               "NPU model: %llu GEMMs (%llu X_KEEP, %llu of them from region B; Y_XBANK %llu, "
-              "Y_XBANK_B %llu, SPARSE %llu, Y_SUM %llu), %llu LNs (A bank %llu, B bank %llu)\n",
+              "Y_XBANK_B %llu, SPARSE %llu, Y_SUM %llu, REF %llu), %llu LNs (A bank %llu, B bank %llu)\n",
               (unsigned long long)g_gemms, (unsigned long long)g_gemm_keeps,
               (unsigned long long)g_gemm_keeps_b, (unsigned long long)g_gemm_yxbank,
               (unsigned long long)g_gemm_yxbankb, (unsigned long long)g_gemm_sparse,
-              (unsigned long long)g_gemm_ysum,
+              (unsigned long long)g_gemm_ysum, (unsigned long long)g_gemm_ref,
               (unsigned long long)g_lns, (unsigned long long)g_ln_abank,
               (unsigned long long)g_ln_bbank);
   }
@@ -50,12 +51,14 @@ struct XRegion {
 XRegion g_xr[2];
 bool g_xmask = false;     // region A came from Y_XBANK, zero value g_xmask_zp
 int32_t g_xmask_zp = 0;
+std::vector<int8_t> g_ref;         // region B's reference row (empty: none)
 std::vector<int32_t> g_bias;       // the bias banks (ACC_BIAS, BIAS_KEEP)
 int g_ymin = 127, g_ymax = -128;   // of the last GEMM's Y (STATUS)
 constexpr int kRegionWords[2] = {NPU_XB_A_WORDS, NPU_XB_B_WORDS};
 
 void xregion_put(int r, const int8_t* src, uint32_t stride, int m, int k) {
   if (r == 0) g_xmask = false;
+  else g_ref.clear();
   if (npu_xb_words(m, k) > kRegionWords[r]) {
     fprintf(stderr, "NPU model: %d x %d does not fit X bank region %d\n", m, k, r);
     abort();
@@ -110,6 +113,15 @@ void run_gemm() {
       abort();
     }
   }
+  // REF: x - ref[k] (region B from an LN launch with its reference row)
+  const bool ref = (flags & NPU_F_REF) && reg == 1 && !wt && (wo & 0x1FF) == 0;
+  if (ref) {
+    ++g_gemm_ref;
+    if ((int)g_ref.size() != K || K % 16 != 0) {
+      fprintf(stderr, "NPU model: REF without a reference row\n");
+      abort();
+    }
+  }
   const bool ysum = (flags & NPU_F_YSUM) && !wt && (wo & 0x1FF) == 0;
   std::vector<int32_t> col(ysum ? N : 0);
   const bool pk = !wt && (wo & 0x1FF) == 0;
@@ -126,6 +138,7 @@ void run_gemm() {
     if (flags & NPU_F_POUTER) g_bias.clear();   // the pass buffer
   }
   g_ymin = 127; g_ymax = -128;
+  const std::vector<int8_t> refv = g_ref;
   const std::vector<int8_t> xcur = g_xr[reg].x;  // region A may be overwritten by Y
   for (int t = 0; t < M; ++t) {
     const int8_t* xr = &xcur[(size_t)t * K];
@@ -134,7 +147,7 @@ void run_gemm() {
       for (int k = 0; k < K; ++k) {
         const int32_t wv = sparse ? w[(size_t)(n / 16) * ws + 16 * k + n % 16]
                            : wt ? w[(size_t)k * ws + n] : w[(size_t)n * ws + k];
-        acc += (xr[k] + xo) * (wv + wo);
+        acc += (xr[k] + (ref ? -refv[k] : xo)) * (wv + wo);
       }
       if (flags & NPU_F_BIAS) acc += g_bias[n];
       if (ab) { g_bias[n] = acc; continue; }
@@ -199,6 +212,14 @@ void run_ln() {
     else ln_row_hw(blk, cols, ar, br, &out[(size_t)r * cols]);
   }
   if (flags & NPU_LN_Y_BANK) xregion_put(1, out.data(), cols, rows, cols);
+  if (flags & NPU_LN_REF) {
+    if (copy || !(flags & NPU_LN_Y_BANK) || cols % 16 != 0) {
+      fprintf(stderr, "NPU model: LN with REF needs Y_BANK and a parameter block\n");
+      abort();
+    }
+    const int8_t* r = (const int8_t*)(blk + kLnWords);
+    g_ref.assign(r, r + cols);
+  }
   if (!(flags & NPU_LN_NO_Y))
     for (int r = 0; r < rows; ++r) memcpy(y + (size_t)r * ys, &out[(size_t)r * cols], cols);
   ++g_ops;

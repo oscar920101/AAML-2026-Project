@@ -231,6 +231,11 @@ module NPU (
     wire [ 4:0] e_xb_bank;
     wire [11:0] e_xb_wa;
     wire [31:0] e_xb_wd;
+    wire [ 6:0] e_xb_w;             // ... and compared with a reference row
+    wire [ 2:0] e_xb_p;
+    wire        e_xb_r0, e_xb_ref, e_ref_we;
+    wire [ 6:0] e_ref_a;
+    wire [31:0] e_ref_d;
     wire        e_xr_v, e_xr_qv;
     wire [ 4:0] e_xr_bank;
     wire [11:0] e_xr_ra;
@@ -261,6 +266,8 @@ module NPU (
         .seg_valid(e_seg_valid), .seg_addr(e_seg_addr), .seg_nbytes(e_seg_nbytes), .seg_data(e_seg_data),
         .seg_space(seg_space), .wr_idle(wr_idle),
         .xbo_v(e_xb_v), .xbo_bank(e_xb_bank), .xbo_wa(e_xb_wa), .xbo_wd(e_xb_wd),
+        .xbo_w(e_xb_w), .xbo_p(e_xb_p), .xbo_r0(e_xb_r0), .xbo_ref(e_xb_ref),
+        .ref_we(e_ref_we), .ref_a(e_ref_a), .ref_d(e_ref_d),
         .xbr_v(e_xr_v), .xbr_bank(e_xr_bank), .xbr_ra(e_xr_ra), .xbr_q_v(e_xr_qv), .xbr_q(e_xr_q)
     );
 
@@ -282,6 +289,8 @@ module NPU (
         .seg_valid(g_seg_valid), .seg_addr(g_seg_addr), .seg_nbytes(g_seg_nbytes), .seg_data(g_seg_data),
         .seg_space(seg_space), .wr_idle(wr_idle),
         .ext_xb_v(e_xb_v), .ext_xb_bank(e_xb_bank), .ext_xb_wa(e_xb_wa), .ext_xb_wd(e_xb_wd),
+        .ext_xb_w(e_xb_w), .ext_xb_p(e_xb_p), .ext_xb_r0(e_xb_r0), .ext_xb_ref(e_xb_ref),
+        .ref_we(e_ref_we), .ref_a(e_ref_a), .ref_d(e_ref_d),
         .ext_rd_v(e_xr_v), .ext_rd_bank(e_xr_bank), .ext_rd_ra(e_xr_ra), .ext_rq_v(e_xr_qv), .ext_rq(e_xr_q)
     );
 

@@ -59,6 +59,10 @@ int FoldSelfAttention(Graph& G);
 // order_file (may be nullptr); -1 = error.
 int FoldAttentionOutput(Graph& G, const char* order_file);
 
+// pass_refrow.cc, pass 14: appends a reference row (ref_file) to the
+// AAML_LAYER_NORM options; -1 = error.
+int AddReferenceRows(Graph& G, const char* ref_file);
+
 // cleanup.cc
 size_t RemoveUnusedTensors(ModelT& m);
 size_t RemoveUnusedBuffers(ModelT& m);

@@ -16,7 +16,7 @@ int main(int argc, char** argv) {
   auto env = [](const char* n, int d) { const char* e = getenv(n); return e ? atoi(e) : d; };
   const int LAT = env("LAT", 40), MO = env("MAXOUT", 64), STALL = env("STALL", 0);
   std::mt19937 rng(env("SEED", 1));
-  const uint32_t MS = 1u << 25, MK = MS - 1;
+  const uint32_t MS = 1 << 26, MK = MS - 1;
   std::vector<uint8_t> mem(MS, 0);
   { FILE* p = fopen("mem.hex", "r"); unsigned a, v; while (fscanf(p, " @%x %x", &a, &v) == 2) mem[a] = v; fclose(p); }
   auto cfg = hex("cfg.hex"), ex = hex("exp.hex");

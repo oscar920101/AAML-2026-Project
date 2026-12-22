@@ -87,6 +87,24 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
     }
   }
 
+  // [AAML final project] the input is a LayerNorm output with a reference row:
+  // the bias for x - ref (npu.h)
+  if (filter->type == kTfLiteInt8 && filter->dims->size == 2 && bias != nullptr &&
+      bias->type == kTfLiteInt32 && filter->params.zero_point == 0) {
+    const int n = filter->dims->data[0], k = filter->dims->data[1];
+    const int8_t* w = GetTensorData<int8_t>(filter);
+    const int32_t* b = GetTensorData<int32_t>(bias);
+    const int8_t* ref = npu_ref_of(node->inputs->data[kFullyConnectedInputTensor], k);
+    if (ref != nullptr && w != nullptr && b != nullptr && npu_is_model_const(w) &&
+        npu_is_model_const(b) && npu_gemm_supported(1, k, n, false)) {
+      uint8_t* p = static_cast<uint8_t*>(
+          context->AllocatePersistentBuffer(context, sizeof(int32_t) * n + 64));
+      TF_LITE_ENSURE(context, p != nullptr);
+      p += -reinterpret_cast<uintptr_t>(p) & 63;
+      npu_ref_bias(w, b, n, k, -input->params.zero_point, ref, reinterpret_cast<int32_t*>(p));
+    }
+  }
+
   // [AAML final project] an attention kernel may ask this FC for the column
   // sums of its output (Y_SUM, npu.h)
   if (filter->type == kTfLiteInt8 && GetTensorData<int8_t>(filter) != nullptr)

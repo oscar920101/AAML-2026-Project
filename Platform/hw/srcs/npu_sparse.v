@@ -10,6 +10,12 @@
 //   * issues only the k used by the pass being computed (scanner).
 // A skipped k would add 0 * w to every accumulator, so Y is the same.
 //
+// The LayerNorm engine's output (X bank region B) gets such a mask too, against
+// a reference row: bit = some row of the pass differs from ref[k]. The GEMM on
+// it (REF, flags[13]) multiplies x - ref[k], and only issues the k of the
+// mask; W is loaded whole. That GEMM may be an FFN 1, which builds the mask
+// of its own Y meanwhile, so this one lives where p would be 5..7 (rf_addr).
+//
 // mask  : 1024 x 16, address {w, p}, bit b = column 16w + b (one RAMB18)
 // runs  : 1024 x 18, {start[10:0], len - 1 [6:0]} over the union of the
 //         passes, runs at most 128 columns long, in increasing order. Holes
@@ -32,6 +38,12 @@ module npu_sparse (
     input      [ 3:0] nz_b,         // column value != zero point
     input      [ 3:0] cfg_gap,
     output            b_busy,       // run list not finished
+    // LayerNorm side: words of a row in order, 4 columns each (N <= 512)
+    input             r_v,
+    input      [ 6:0] r_w,          // word in the row
+    input      [ 2:0] r_p,          // pass
+    input             r_r0,         // first row of the pass
+    input      [ 3:0] r_b,          // column value != reference
     // run list read (rl_q one cycle after rl_ra)
     input      [ 9:0] rl_ra,
     output reg [17:0] rl_q,
@@ -40,6 +52,7 @@ module npu_sparse (
     input             s_start,
     input      [ 7:0] s_nw,         // mask words per pass (ceil(K / 16))
     input      [ 2:0] s_np,
+    input             s_ref,        // scan the LayerNorm's mask
     output reg        k_v,
     output reg [10:0] k_k,
     output reg        k_first,      // first / last k of the pass
@@ -75,7 +88,32 @@ module npu_sparse (
             end
         end
     end
-    always @(posedge clk) if (mw_v) mram[mw_a] <= acc;
+    // LayerNorm side: rows come one after the other, so each 16-column word is
+    // read, ORed with the row's bits and written back
+    function [9:0] rf_addr;         // word g, pass p (0..4)
+        input [4:0] g;
+        input [2:0] p;
+        rf_addr = (p < 3'd3) ? {2'b00, g, p + 3'd5} : {2'b01, g, p + 3'd2};
+    endfunction
+    reg         ra_rd, rw_v;
+    reg  [15:0] ra_acc, ra_old, rw_d;
+    reg  [ 9:0] rw_a;
+    reg  [15:0] m_q;
+    wire [15:0] ra_nz  = {12'd0, r_b} << {r_w[1:0], 2'b00};
+    wire [15:0] ra_new = ((r_w[1:0] == 2'd0) ? 16'd0 : ra_acc) | ra_nz;
+    always @(posedge clk or negedge rst_n)
+        if (!rst_n) begin ra_rd <= 1'b0; rw_v <= 1'b0; end
+        else begin ra_rd <= r_v && (r_w[1:0] == 2'd0); rw_v <= r_v && (r_w[1:0] == 2'd3); end
+    always @(posedge clk) begin
+        if (ra_rd) ra_old <= m_q;
+        if (r_v) ra_acc <= ra_new;
+        rw_a <= rf_addr(r_w[6:2], r_p);
+        rw_d <= ra_new | (r_r0 ? 16'd0 : ra_old);
+    end
+    wire        mm_v = mw_v || rw_v;
+    wire [ 9:0] mm_a = rw_v ? rw_a : mw_a;
+    wire [15:0] mm_d = rw_v ? rw_d : acc;
+    always @(posedge clk) if (mm_v) mram[mm_a] <= mm_d;
 
     // ------------------------------------------------------------------
     // run list: one column per cycle (a group takes FFN 1 at least 25)
@@ -138,13 +176,15 @@ module npu_sparse (
     reg         sc_on, s1_v, s1_end;
     reg  [ 6:0] sc_w, s1_w;
     reg  [ 2:0] sc_p;
-    reg  [15:0] m_q;
+    reg         sc_ref;
     (* ram_style = "distributed" *) reg [23:0] wf [0:15];   // {last, w, bits}
     reg  [ 4:0] wf_wp, wf_rp;
     reg         wf_room;
     wire        sc_go  = sc_on && wf_room;
     wire        sc_end = ({1'b0, sc_w} == s_nw - 8'd1);
-    always @(posedge clk) m_q <= mram[{sc_w, sc_p}];
+    wire [ 9:0] m_ra   = r_v    ? rf_addr(r_w[6:2], r_p) :
+                         sc_ref ? rf_addr(sc_w[4:0], sc_p) : {sc_w, sc_p};
+    always @(posedge clk) m_q <= mram[m_ra];
 
     reg         pd_v, pd_fin;
     reg  [ 6:0] pd_w;
@@ -171,13 +211,13 @@ module npu_sparse (
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            sc_on <= 1'b0; s1_v <= 1'b0; s1_end <= 1'b0; sc_w <= 0; s1_w <= 0; sc_p <= 0;
+            sc_on <= 1'b0; s1_v <= 1'b0; s1_end <= 1'b0; sc_w <= 0; s1_w <= 0; sc_p <= 0; sc_ref <= 1'b0;
             wf_wp <= 0; wf_rp <= 0; wf_room <= 1'b0;
             pd_v <= 1'b0; pd_fin <= 1'b0; pd_w <= 0; pd_b <= 0;
             cu_v <= 1'b0; cu_l <= 1'b0; cu_f <= 1'b0; cu_w <= 0; cu_b <= 0;
             k_v <= 1'b0; k_k <= 0; k_first <= 1'b0; k_last <= 1'b0;
         end else if (s_start || b_start) begin
-            sc_on <= s_start; s1_v <= 1'b0; sc_w <= 0; sc_p <= 0;
+            sc_on <= s_start; s1_v <= 1'b0; sc_w <= 0; sc_p <= 0; sc_ref <= s_ref;
             wf_wp <= 0; wf_rp <= 0; wf_room <= 1'b1;
             pd_v <= 1'b0; pd_fin <= 1'b0; cu_v <= 1'b0; cu_f <= 1'b1; k_v <= 1'b0;
         end else begin

@@ -90,6 +90,7 @@
 #define NPU_F_YSUM_SHIFT(s) ((uint32_t)(s) << 9)
 #define NPU_F_ACCBIAS 2048u
 #define NPU_F_BIASKEEP 4096u
+#define NPU_F_REF 8192u     // x - ref[k] instead of x + x_off (npu_ref_note)
 #define NPU_F_POUTER 32u  // pass-outer order + packed write-back (see npu_gemm_launch)
 #define NPU_XB_A_WORDS 2560   // words per bank in X bank region A
 #define NPU_XB_B_WORDS 1024   // ... in region B
@@ -114,6 +115,7 @@ inline int npu_xb_words(int m, int k) { return ((m + 24) / 25) * ((k + 3) / 4); 
 #define NPU_LN_COPY 32u     // Y = A (no parameters)
 #define NPU_LN_Y_BANK 64u   // Y also into X bank region B
 #define NPU_LN_NO_Y 128u    // Y not to memory
+#define NPU_LN_REF 256u     // the block has a reference row (with Y_BANK)
 #define NPU_LN_MAX_ROWS 125
 #define NPU_LN_MIN_COLS 256  // (COPY: 8)
 #define NPU_LN_MAX_COLS 512
@@ -201,6 +203,24 @@ void npu_fc_note(int tensor, const int8_t* w);
 int npu_ysum_request(int tensor, const NpuYsum& r);
 const int8_t* npu_ysum_take(int slot, const int8_t* v);
 
+// Reference rows (REF). For any row ref[k],
+//   sum_k (x[k] + x_off) W[n,k] + bias[n]
+//     = sum_k (x[k] - ref[k]) W[n,k] + (bias[n] + sum_k (ref[k] + x_off) W[n,k]),
+// so columns k where x = ref[k] need no multiplication. In this model's last
+// layers many columns of a LayerNorm's output are the same in all tokens and
+// for all inputs. The model rewrite puts such a row into the LayerNorm op
+// (chosen from recorded activations; it affects speed only), the LayerNorm
+// engine notes per 25-row pass which columns differ from it, and the GEMM on
+// that output skips the others.
+//   npu_ref_note(tensor, ref, k)   LN Prepare: the tensor's reference row
+//   npu_ref_of(tensor, k)          FC Prepare: the row of its input, or nullptr
+//   npu_ref_bias(...)              FC Prepare: b2[n] = the new bias, computed
+//                                  here for the weights w (b2 is written back)
+void npu_ref_note(int tensor, const int8_t* ref, int k);
+const int8_t* npu_ref_of(int tensor, int k);
+void npu_ref_bias(const int8_t* w, const int32_t* bias, int n, int k, int32_t x_off,
+                  const int8_t* ref, int32_t* b2);
+
 struct NpuLn {
   const int8_t* a = nullptr; uint32_t a_stride = 0; bool a_once = false, a_const = false;
   const uintptr_t* a_rows = nullptr;  // A row table (rows entries; A must be constant)
@@ -209,6 +229,7 @@ struct NpuLn {
   int rows = 0, cols = 0;
   const int32_t* params = nullptr;    // ln_build() block, written back; nullptr: COPY
   bool y_bank = false;                // Y also into the X banks (the next GEMM's X)
+  const int8_t* ref = nullptr;        // reference row: inside params, or nullptr
 };
 // All addresses and strides must be multiples of 4 (Y: 8, for whole bursts).
 inline bool npu_ln_supported(int rows, int cols, bool copy) {

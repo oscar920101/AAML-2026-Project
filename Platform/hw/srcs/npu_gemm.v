@@ -35,6 +35,11 @@
 //   some pass uses are loaded (npu_sparse.v). W then has another layout:
 //   byte (g * W_STRIDE) + 16 * k + c = W(16g + c, k), N a multiple of 16.
 //   Tiles take one cycle per used k (at least 25).
+// REF (flags[13], packed mode, only with X_REGB after a LayerNorm launch with
+//   its REF flag): x_off is replaced by -ref[k], ref being the reference row
+//   that launch loaded, and columns k with x = ref[k] in all 25 rows of a pass
+//   are not issued. The driver's bias then includes sum_k (ref[k] + xo) W(n,k),
+//   so Y is the same for any reference row. K a multiple of 16, <= 512.
 // P_OUTER (flags[5], only plain mode without bias or X_KEEP; ignored
 //   otherwise; the driver also needs N <= 128 and NG * KW <= 1024):
 //   W is loaded first and kept whole (group g at g*KW, as in trans mode),
@@ -131,6 +136,13 @@ module npu_gemm (
     input      [ 4:0] ext_xb_bank,
     input      [11:0] ext_xb_wa,
     input      [31:0] ext_xb_wd,
+    input      [ 6:0] ext_xb_w,      // word in the row, pass, first row of the pass
+    input      [ 2:0] ext_xb_p,
+    input             ext_xb_r0,
+    input             ext_xb_ref,    // compare it with the reference row
+    input             ref_we,        // reference row load
+    input      [ 6:0] ref_a,
+    input      [31:0] ref_d,
     input             ext_rd_v,
     input      [ 4:0] ext_rd_bank,
     input      [11:0] ext_rd_ra,
@@ -167,6 +179,8 @@ module npu_gemm (
     reg        yxc;        // Y_XBANK or Y_XBANK_B: Y also into the X banks
     reg [11:0] yx0;        // ... from this word on
     reg        sp;         // SPARSE
+    reg        rf;         // REF
+    reg        sk;         // the k come from the scanner: SPARSE or REF
     reg        ab;         // ACC_BIAS
     reg        ys;         // Y_SUM
     reg [ 1:0] ys_ps;      // ... shift of the sums
@@ -181,6 +195,7 @@ module npu_gemm (
                         (n_in <= 13'd128);   // pass buffer entry: g < 16
     wire        xrb_in = cfg_flags[3] && cfg_flags[2];
     wire        sp_in  = cfg_flags[6] && cfg_flags[2] && pk_in;
+    wire        rf_in  = cfg_flags[13] && xrb_in && pk_in;
     wire        yxb_in = cfg_flags[4] && xrb_in && pk_in;
     wire        yxbb_in = cfg_flags[7] && !xrb_in && pk_in;
     wire [11:0] xb0_in = xrb_in ? 12'd3072 : 12'd0;   // X read base
@@ -604,10 +619,10 @@ module npu_gemm (
     reg  [ 4:0] sq_hold;
     wire        sq_act = tile_ok || sq_run;
     wire        sk_ok  = sk_v && !(sk_last && sq_hold != 5'd0);
-    wire        sk_take = sp && sq_act && sk_ok;
-    wire [11:0] sq_ki  = sp ? {1'b0, sk_k} : sq_k;
-    wire        sq_kf  = sp ? sk_first : (sq_k == 12'd0);
-    wire        sq_kl  = sp ? sk_last  : (sq_k == K - 12'd1);
+    wire        sk_take = sk && sq_act && sk_ok;
+    wire [11:0] sq_ki  = sk ? {1'b0, sk_k} : sq_k;
+    wire        sq_kf  = sk ? sk_first : (sq_k == 12'd0);
+    wire        sq_kl  = sk ? sk_last  : (sq_k == K - 12'd1);
 
     // control word presented to row 0 (registered)
     reg        c_valid, c_first, c_last;
@@ -629,7 +644,7 @@ module npu_gemm (
             if (start) begin
                 sq_run <= 1'b0; sq_fin <= 1'b0; sq_g <= 0; sq_p <= 0; sq_k <= 0;
                 sq_xbase <= xb0_in; sq_wbase <= 0; g_cdone <= 0; sq_xt <= 7'd25;
-            end else if (sq_act && sp && !sk_ok) begin
+            end else if (sq_act && sk && !sk_ok) begin
                 sq_run <= 1'b1;        // tile open, no k this cycle
             end else if (sq_act) begin
                 c_valid <= 1'b1;
@@ -759,14 +774,16 @@ module npu_gemm (
     assign ext_rq_v = xr_v[26];
     assign ext_rq   = xr_q[R-1];
 
-    // Timing (fanout): xo reaches the rows in two levels, one copy per 5
-    // rows (xo_g), then each row's own copy (xo_r). xo only changes at a
-    // GEMM's start and X is first used many cycles later (after the first W
-    // group), so the copies being two cycles behind xo change nothing.
-    (* keep = "true" *) reg [8:0] xo_g [0:4];
-    integer ig;
-    always @(posedge clk)
-        for (ig = 0; ig < 5; ig = ig + 1) xo_g[ig] <= xo;
+    // X offset: goes down the rows with the control word it belongs to (of a
+    // k), then each row's own copy (xo_r). Constant (xo), or -ref[k] with REF.
+    (* ram_style = "distributed" *) reg [31:0] refm [0:127];
+    always @(posedge clk) if (ref_we) refm[ref_a] <= ref_d;
+    wire [31:0] rf_w  = refm[sq_ki[8:2]];
+    wire [ 7:0] rf_b  = rf_w >> {sq_ki[1:0], 3'b000};
+    wire [ 8:0] xofs [0:R-1];
+    reg  [ 8:0] c_xo;
+    always @(posedge clk) c_xo <= rf ? 9'd0 - {rf_b[7], rf_b} : xo;
+    assign xofs[0] = c_xo;
 
     generate
         for (gr = 0; gr < R; gr = gr + 1) begin : g_row
@@ -797,6 +814,11 @@ module npu_gemm (
             wire        cl  = ctl[gr][14];
             wire [ 1:0] cs  = ctl[gr][13:12];
             wire [11:0] cxa = ctl[gr][11:0];
+            if (gr > 0) begin : g_xo
+                reg [8:0] xq;
+                always @(posedge clk) xq <= xofs[gr-1];
+                assign xofs[gr] = xq;
+            end
 
             // ---- X bank ----
             wire [31:0] xrd;
@@ -823,7 +845,7 @@ module npu_gemm (
             reg       upd3, ld3;   // t3: p was updated at the end of t2 / was loaded
             // d5 gates the 448-bit row capture: let synthesis replicate it
             (* max_fanout = 32 *) reg d5;
-            // Timing (fanout): this row's own copy of xo (from xo_g above);
+            // Timing (fanout): this row's own copy of the X offset (xofs above);
             // the X value is copied per DSP (xv in g_mac below), because its
             // sign bit drives 10 B inputs of each DSP. keep stops synthesis
             // from merging the equal registers again.
@@ -832,7 +854,7 @@ module npu_gemm (
             always @(posedge clk) begin
                 sel1 <= cs;
                 v1 <= cv; f1 <= cf & cv; l1 <= cl & cv;
-                xo_r <= xo_g[gr / 5];
+                xo_r <= xofs[gr];
                 v2 <= v1; f2 <= f1; l2 <= l1;
                 v3 <= v2; f3 <= f2; l3 <= l2;
                 v4 <= v3; f4 <= f3; l4 <= l3;
@@ -1264,13 +1286,32 @@ module npu_gemm (
         nz_w0 <= dx_w1;
         nz_gl <= (dx_nz[12:6] == NG[6:0] - 7'd1);
     end
+    // LayerNorm output against the reference row: two registers
+    (* ram_style = "distributed" *) reg [31:0] refc [0:127];   // same contents as refm
+    always @(posedge clk) if (ref_we) refc[ref_a] <= ref_d;
+    reg         ea_v, ea_r0, eb_v, eb_r0;
+    reg  [ 6:0] ea_w, eb_w;
+    reg  [ 2:0] ea_p, eb_p;
+    reg  [31:0] ea_d, ea_ref;
+    reg  [ 3:0] eb_b;
+    integer eb;
+    always @(posedge clk or negedge rst_n)
+        if (!rst_n) begin ea_v <= 1'b0; eb_v <= 1'b0; end
+        else begin ea_v <= ext_xb_v && ext_xb_ref; eb_v <= ea_v; end
+    always @(posedge clk) begin
+        ea_w <= ext_xb_w; ea_p <= ext_xb_p; ea_r0 <= ext_xb_r0; ea_d <= ext_xb_wd;
+        ea_ref <= refc[ext_xb_w];
+        eb_w <= ea_w; eb_p <= ea_p; eb_r0 <= ea_r0;
+        for (eb = 0; eb < 4; eb = eb + 1) eb_b[eb] <= (ea_d[8*eb +: 8] != ea_ref[8*eb +: 8]);
+    end
     npu_sparse u_sp (
         .clk(clk), .rst_n(rst_n),
         .b_start(start && yxb_in), .nz_v(nz_v), .nz_g(nz_i[12:6]), .nz_w({nz_i[0], nz_w0}),
         .nz_p(nz_i[5:3]), .nz_r0(nz_i[2]), .nz_rl(nz_i[1]), .nz_gl(nz_gl), .nz_b(nz_b),
         .cfg_gap(cfg_gap), .b_busy(sp_bbusy),
         .rl_ra(sr_i[9:0]), .rl_q(sr_q), .rl_n(sr_n),
-        .s_start(start && sp_in), .s_nw(cfg_k[11:4]), .s_np(NP),
+        .r_v(eb_v), .r_w(eb_w), .r_p(eb_p), .r_r0(eb_r0), .r_b(eb_b),
+        .s_start(start && (sp_in || rf_in)), .s_nw(cfg_k[11:4]), .s_np(NP), .s_ref(rf_in),
         .k_v(sk_v), .k_k(sk_k), .k_first(sk_first), .k_last(sk_last), .k_take(sk_take)
     );
 
@@ -1450,7 +1491,7 @@ module npu_gemm (
             busy <= 1'b0; done <= 1'b0; fin_cnt <= 0;
             has_bias <= 0; wtrans <= 0; pk <= 0; M <= 0; K <= 0; N <= 0; KW <= 0; NG <= 0;
             NWT <= 0; NP <= 0; GW <= 0; last_nc <= 0; ls <= 0; rs <= 0; xo <= 0; wo <= 0;
-            xrb <= 1'b0; yxb <= 1'b0; po <= 1'b0; sp <= 1'b0; yxc <= 1'b0; yx0 <= 0;
+            xrb <= 1'b0; yxb <= 1'b0; po <= 1'b0; sp <= 1'b0; rf <= 1'b0; sk <= 1'b0; yxc <= 1'b0; yx0 <= 0;
             ab <= 1'b0; ys <= 1'b0; ys_ps <= 0; ys_ls <= 0; ys_rs <= 0;
         end else begin
             done <= 1'b0;
@@ -1480,6 +1521,8 @@ module npu_gemm (
                 yxc <= yxb_in || yxbb_in;
                 yx0 <= yxbb_in ? 12'd3072 : 12'd0;
                 sp  <= sp_in;
+                rf  <= rf_in;
+                sk  <= sp_in || rf_in;
                 po  <= po_in;
                 ab    <= cfg_flags[11] && pk_in;
                 ys    <= cfg_flags[8] && pk_in;
