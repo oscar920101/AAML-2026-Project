@@ -412,6 +412,10 @@ struct SpOpt {
 // Y_SUM (flags[8]) for the next emit_gemm: the shift s (0..3), or -1 = off.
 // The sum row lies behind Y in the checked region, with guard bytes around it.
 static int g_ysum = -1;
+// ACC_BIAS (flags[11]) and BIAS_KEEP (flags[12]) for the next emit_gemm: the
+// bias banks' contents by channel. With ACC_BIAS nothing may be written.
+static bool g_acc = false, g_bkeep = false;
+static std::vector<int32_t> g_bbank;
 
 // one GEMM case. keep: X_KEEP, the result uses the previous X (px, pxs), or
 // xext (m x k, packed) when given: X that EWISE wrote into the X banks.
@@ -489,8 +493,10 @@ static void emit_gemm(const Case& c, size_t ci, FILE* fc, FILE* fe,
         if (c.bias) {
           int32_t bv = 0;
           for (int j = 0; j < 4; ++j) bv |= (int32_t)mem[b + 4 * n + j] << (8 * j);
+          if (g_bkeep) bv = g_bbank[n];
           acc += bv;
         }
+        if (g_acc) { g_bbank.resize(c.n); g_bbank[n] = acc; continue; }
         int32_t v = npu_mbqm(acc, mult, shift) + zp;
         v = v < lo ? lo : (v > hi ? hi : v);
         yr[8 + t * ys + n] = (uint8_t)v;
@@ -505,7 +511,9 @@ static void emit_gemm(const Case& c, size_t ci, FILE* fc, FILE* fe,
     if (sp) regs[31] = (uint32_t)sp->gap << 8;
     // for the testbench: {max, min, 1} of Y, compared with STATUS (the NPU
     // has no register 30)
-    regs[30] = (uint32_t)(uint8_t)ymax << 24 | (uint32_t)(uint8_t)ymin << 16 | 1u;
+    if (!g_acc) regs[30] = (uint32_t)(uint8_t)ymax << 24 | (uint32_t)(uint8_t)ymin << 16 | 1u;
+    if (g_acc) regs[7] |= 2048u;
+    if (g_bkeep) regs[7] |= 4096u;
     if (ysum) {
       const int32_t voff = std::uniform_int_distribution<int>(-127, 128)(rng);
       const int32_t add = (c.m * voff) * (1 << g_ysum), szp = std::uniform_int_distribution<int>(-128, 127)(rng);
@@ -715,6 +723,20 @@ static int gen_ysum(FILE* fc, FILE* fe, std::uniform_int_distribution<int>& b8, 
   gemm({ 60, 128, 256, false, true,  0, 0, 0, 0, 0, 0}, 1, nullptr, 128, &y);
   gemm({ 60, 256, 128, false, true,  0, 0, 0, 0, 0, 0, 0, 1}, 1, &y, 8 | 16, &y1);
   gemm({ 60, 128,  40, false, true,  0, 0, 0, 0, 0, 0, 0, 1}, -1, &y1, 0, nullptr);
+  // ACC_BIAS once or twice, then all rows with the sums as the bias
+  auto acc = [&](int k, int nn, bool keep) {
+    g_acc = true; g_bkeep = keep;
+    gemm({1, k, nn, false, true, 0, 0, 0, 0, 3, 0}, -1, nullptr, 0, nullptr);
+    g_acc = false; g_bkeep = true;
+  };
+  acc(384, 128, false);
+  gemm({125, 128, 128, false, true,  0, 0, 0, 384, 384, 0}, -1, nullptr, 0, nullptr);
+  g_bkeep = false;
+  acc(64, 41, false);
+  acc(100, 41, true);
+  gemm({ 37,  64,  41, false, true,  1, 2, 3, 0, 0, 1}, 1, nullptr, 0, nullptr);
+  g_bkeep = false;
+  gemm({ 37,  64,  41, false, true,  0, 0, 0, 0, 0, 0}, -1, nullptr, 0, nullptr);   // loads it again
   return n;
 }
 

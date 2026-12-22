@@ -37,6 +37,9 @@
 //     YS[n] = clamp8(MBQM((sum_t Y[t,n] << s) + add, mult, shift) + zp)
 //   s = flags[10:9], the rest in registers 18..22.
 //   STATUS after a GEMM has the smallest / largest Y it wrote.
+//   ACC_BIAS (flag 2048, packed, M = 1, with bias): no Y; the bias banks get
+//   bias[n] + sum_k instead. BIAS_KEEP (flag 4096, with flag 1): the bias is
+//   what the ACC_BIAS launch just before left there.
 //   P_OUTER (flag 32, plain: w_trans or w_off != 0; no bias, no X_KEEP,
 //   N <= 128, ceil(N/8) * ceil(K/4) <= 1024): same Y; W is loaded first and
 //   X pass by pass under the compute, and Y goes out row by row as whole
@@ -85,6 +88,8 @@
 #define NPU_F_YXBANKB 128u  // Y also into X bank region B
 #define NPU_F_YSUM 256u     // the sum row (Y_SUM); s in bits 10:9
 #define NPU_F_YSUM_SHIFT(s) ((uint32_t)(s) << 9)
+#define NPU_F_ACCBIAS 2048u
+#define NPU_F_BIASKEEP 4096u
 #define NPU_F_POUTER 32u  // pass-outer order + packed write-back (see npu_gemm_launch)
 #define NPU_XB_A_WORDS 2560   // words per bank in X bank region A
 #define NPU_XB_B_WORDS 1024   // ... in region B
@@ -161,6 +166,8 @@ struct NpuGemm {
   int m, k, n;
   int32_t x_off, w_off;
   int32_t mult, shift, zp, act_min, act_max;
+  bool acc_bias = false;    // ACC_BIAS: m = 1, y unused
+  bool bias_keep = false;   // BIAS_KEEP: right after an acc_bias launch
 };
 
 // true if the shape is supported by the hardware

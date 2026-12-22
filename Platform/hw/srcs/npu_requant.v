@@ -30,6 +30,7 @@ module npu_requant #(
     input      [31:0]     zp,     zp2,
     input      [31:0]     act_min, act_min2,
     input      [31:0]     act_max, act_max2,
+    output reg [31:0]     s1_v,       // acc + bias, one cycle after in_valid
     output reg            out_valid,
     output reg [ 7:0]     out_q,
     output reg [TAGW-1:0] out_tag
@@ -54,7 +55,6 @@ module npu_requant #(
     end
 
     // s1: value and its left shift amount
-    reg [31:0] s1_v;
     reg [ 5:0] s1_ls;
     always @(posedge clk) begin
         s1_v  <= in_acc + in_bias;

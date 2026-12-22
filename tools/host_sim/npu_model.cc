@@ -50,6 +50,7 @@ struct XRegion {
 XRegion g_xr[2];
 bool g_xmask = false;     // region A came from Y_XBANK, zero value g_xmask_zp
 int32_t g_xmask_zp = 0;
+std::vector<int32_t> g_bias;       // the bias banks (ACC_BIAS, BIAS_KEEP)
 int g_ymin = 127, g_ymax = -128;   // of the last GEMM's Y (STATUS)
 constexpr int kRegionWords[2] = {NPU_XB_A_WORDS, NPU_XB_B_WORDS};
 
@@ -111,6 +112,19 @@ void run_gemm() {
   }
   const bool ysum = (flags & NPU_F_YSUM) && !wt && (wo & 0x1FF) == 0;
   std::vector<int32_t> col(ysum ? N : 0);
+  const bool pk = !wt && (wo & 0x1FF) == 0;
+  const bool ab = (flags & NPU_F_ACCBIAS) && pk;
+  if (flags & NPU_F_BIAS) {
+    if (!(flags & NPU_F_BIASKEEP)) g_bias.assign(bias, bias + N);
+    if ((int)g_bias.size() != N || (ab && M != 1)) {
+      fprintf(stderr, "NPU model: BIAS_KEEP / ACC_BIAS with N=%d M=%d, bias banks hold %d\n", N, M,
+              (int)g_bias.size());
+      abort();
+    }
+  } else {
+    if (ab) { fprintf(stderr, "NPU model: ACC_BIAS without bias\n"); abort(); }
+    if (flags & NPU_F_POUTER) g_bias.clear();   // the pass buffer
+  }
   g_ymin = 127; g_ymax = -128;
   const std::vector<int8_t> xcur = g_xr[reg].x;  // region A may be overwritten by Y
   for (int t = 0; t < M; ++t) {
@@ -122,7 +136,8 @@ void run_gemm() {
                            : wt ? w[(size_t)k * ws + n] : w[(size_t)n * ws + k];
         acc += (xr[k] + xo) * (wv + wo);
       }
-      if (flags & NPU_F_BIAS) acc += bias[n];
+      if (flags & NPU_F_BIAS) acc += g_bias[n];
+      if (ab) { g_bias[n] = acc; continue; }
       int32_t v = npu_mbqm(acc, mult, shift) + zp;
       v = v < lo ? lo : (v > hi ? hi : v);
       y[(size_t)t * ys + n] = (int8_t)v;

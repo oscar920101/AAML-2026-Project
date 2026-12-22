@@ -51,6 +51,11 @@
 //   drain adds each group's requantized rows up (two 8-entry accumulators);
 //   after the group's last row they go through the same requant lanes with the
 //   second parameter set, to ys_addr + n. ys_add already holds the shift.
+// ACC_BIAS (flags[11], packed, M = 1): no Y; bias[n] in the bias banks becomes
+//   bias[n] + sum_k ... instead. BIAS_KEEP (flags[12], with flags[0]): the
+//   bias is not loaded, the banks still hold the one of the ACC_BIAS op(s)
+//   before. A product whose X columns are partly the same in every row is
+//   done as one row over those columns, then all rows over the others.
 // y_min / y_max: the smallest and largest Y the op wrote (all modes; STATUS).
 // One "tile" = 25 rows x GW channels, K cycles (one k per cycle).
 // Order: for group g (GW channels) { for pass p (25 rows) { tile } }.
@@ -162,6 +167,7 @@ module npu_gemm (
     reg        yxc;        // Y_XBANK or Y_XBANK_B: Y also into the X banks
     reg [11:0] yx0;        // ... from this word on
     reg        sp;         // SPARSE
+    reg        ab;         // ACC_BIAS
     reg        ys;         // Y_SUM
     reg [ 1:0] ys_ps;      // ... shift of the sums
     reg [ 5:0] ys_ls, ys_rs;
@@ -232,7 +238,7 @@ module npu_gemm (
                         // P_OUTER, transposed W: W first (no bias), X after it
                         rq_ptr <= cfg_w_addr;
                         rqs <= RQ_WT;
-                    end else if (cfg_flags[0]) begin
+                    end else if (cfg_flags[0] && !cfg_flags[12]) begin
                         rqs <= RQ_BIAS;
                         rq_valid <= 1'b1;
                         rq_addr  <= cfg_b_addr;
@@ -377,6 +383,11 @@ module npu_gemm (
     reg         pw_v;
     reg  [ 9:0] pw_bi;
     reg  [63:0] pw_d;
+
+    // ACC_BIAS: the sums of one feed step back into both bias banks
+    reg         bw_v1, bw_v2;
+    reg  [10:0] bw_a1, bw_a2;
+    wire [31:0] bw_d0, bw_d1;
 
     // Y_XBANK: drain words into the X banks (set in the drain section)
     reg        dx_v, dx_p;
@@ -538,6 +549,14 @@ module npu_gemm (
                 xb_we[dx_bank] <= 4'hF;
                 xb_wa <= dx_wa;
                 xb_wd <= dx_wd;
+            end
+            // ACC_BIAS (the bias was loaded before the first tile)
+            if (bw_v2) begin
+                bb_we0 <= 1'b1;
+                bb_we1 <= 1'b1;
+                bb_wa  <= bw_a2;
+                bb_wd  <= bw_d0;
+                bb_wd1 <= bw_d1;
             end
             // P_OUTER pass buffer (no bias, so never with a TAG_B word)
             if (pw_v) begin
@@ -966,7 +985,7 @@ module npu_gemm (
             if (cap2_v) df_wp <= df_wp + 7'd1;
             // (P_OUTER: the drain does not write to the writer, the packer does)
             if (!po)
-                inflight <= inflight + ((do_pop && d_keep) ? d_nseg[3:0] : ys_feed ? h_nseg[3:0] : 4'd0)
+                inflight <= inflight + ((do_pop && d_keep && !ab) ? d_nseg[3:0] : ys_feed ? h_nseg[3:0] : 4'd0)
                                      - (seg_valid ? 4'd1 : 4'd0);
             if (start) begin
                 df_wp <= 0; df_rp <= 0;
@@ -1111,6 +1130,11 @@ module npu_gemm (
     always @(*) bb_ra = po ? {1'b0, e_bi} :
                         pk ? {hold_g[7:0], rq_j} : {hold_g[8:0], rq_j[1:0]};
 
+    always @(posedge clk or negedge rst_n)
+        if (!rst_n) begin bw_v1 <= 1'b0; bw_v2 <= 1'b0; end
+        else        begin bw_v1 <= rq_busy && ab; bw_v2 <= bw_v1; end
+    always @(posedge clk) begin bw_a1 <= bb_ra; bw_a2 <= bw_a1; end
+
     wire [31:0] bias0 = f_ys ? cfg_ys_add : has_bias ? bb_rd0 : 32'd0;
     wire [31:0] bias1 = f_ys ? cfg_ys_add : has_bias ? bb_rd1 : 32'd0;
 
@@ -1123,14 +1147,14 @@ module npu_gemm (
         .act_min(cfg_act_min), .act_max(cfg_act_max),
         .mult2(cfg_ys_mult), .lshift2(ys_ls), .rshift2(ys_rs), .zp2(cfg_ys_zp),
         .act_min2(-32'sd128), .act_max2(32'sd127),
-        .out_valid(q0_v), .out_q(q0), .out_tag(q0_j));
+        .s1_v(bw_d0), .out_valid(q0_v), .out_q(q0), .out_tag(q0_j));
     npu_requant #(.TAGW(2)) u_rq1 (
         .clk(clk), .in_valid(f_valid), .in_sel(f_ys), .in_acc(f_acc1), .in_bias(bias1), .in_tag(f_j),
         .mult(cfg_mult), .lshift(ls), .rshift(rs), .zp(cfg_zp),
         .act_min(cfg_act_min), .act_max(cfg_act_max),
         .mult2(cfg_ys_mult), .lshift2(ys_ls), .rshift2(ys_rs), .zp2(cfg_ys_zp),
         .act_min2(-32'sd128), .act_max2(32'sd127),
-        .out_valid(q1_v), .out_q(q1), .out_tag(q1_j));
+        .s1_v(bw_d1), .out_valid(q1_v), .out_q(q1), .out_tag(q1_j));
 
     // segment metadata queue (rows inside the requant pipeline)
     reg [31:0] mq_addr [0:7];
@@ -1169,7 +1193,7 @@ module npu_gemm (
     reg signed [7:0] a_q0, a_q1;
     always @(posedge clk or negedge rst_n)
         if (!rst_n) a_v <= 1'b0;
-        else        a_v <= q0_v && !h_ys;
+        else        a_v <= q0_v && !h_ys && !ab;   // ACC_BIAS writes no Y
     always @(posedge clk) begin
         a_q0    <= q0;
         a_q1    <= q1;
@@ -1399,7 +1423,7 @@ module npu_gemm (
                     pw_bi <= mq_bi[mq_rp];
                     pw_lg <= mq_lg[mq_rp];
                     pw_d  <= {q1, q0, col};
-                end else begin
+                end else if (!ab) begin
                     seg_valid  <= 1'b1;
                     seg_addr   <= mq_addr[mq_rp];
                     seg_nbytes <= mq_nb[mq_rp];
@@ -1427,7 +1451,7 @@ module npu_gemm (
             has_bias <= 0; wtrans <= 0; pk <= 0; M <= 0; K <= 0; N <= 0; KW <= 0; NG <= 0;
             NWT <= 0; NP <= 0; GW <= 0; last_nc <= 0; ls <= 0; rs <= 0; xo <= 0; wo <= 0;
             xrb <= 1'b0; yxb <= 1'b0; po <= 1'b0; sp <= 1'b0; yxc <= 1'b0; yx0 <= 0;
-            ys <= 1'b0; ys_ps <= 0; ys_ls <= 0; ys_rs <= 0;
+            ab <= 1'b0; ys <= 1'b0; ys_ps <= 0; ys_ls <= 0; ys_rs <= 0;
         end else begin
             done <= 1'b0;
             if (start) begin
@@ -1457,6 +1481,7 @@ module npu_gemm (
                 yx0 <= yxbb_in ? 12'd3072 : 12'd0;
                 sp  <= sp_in;
                 po  <= po_in;
+                ab    <= cfg_flags[11] && pk_in;
                 ys    <= cfg_flags[8] && pk_in;
                 ys_ps <= cfg_flags[10:9];
                 ys_ls <= $signed(cfg_ys_shift) > 0 ? cfg_ys_shift[5:0] : 6'd0;
@@ -1465,6 +1490,7 @@ module npu_gemm (
                 // finished: every tile issued, every row drained and written
                 if (sq_fin && !c_valid && credits == FD && df_empty && !rq_busy &&
                     !f_valid && inflight == 0 && !seg_valid && !dx_v && !dx_p && !nz_v && !sp_bbusy && !ys_wait &&
+                    (mq_wp == mq_rp) && !mq_push &&
                     wr_idle && rd_idle &&
                     (!po || (e_done && !pc_v && !pa_v && !pw_v && !pw_row)) &&
                     (rqs == RQ_DONE) && !rq_valid) begin

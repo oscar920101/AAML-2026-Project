@@ -22,10 +22,21 @@
 // of the FULLY_CONNECTED that computes V, npu.h) or from a one-row GEMM; the
 // NPU then copies it into the T rows of the head.
 //
-// inputs: Q, K, V [.., T, H*D] (folded heads), mask (T elements), c1, c2
-// output: [.., T, H*D]
+// Version 2 also computes the FULLY_CONNECTED that reads O (the output
+// projection; O is then a scratch buffer). A uniform head's columns of O are
+// the same in all rows, so
+//   sum_k (O[t,k] + z) W[n,k] + bias[n]
+//     = (sum over the uniform heads' k, the same for all t, + bias[n])
+//       + sum over the other k
+// and the NPU computes the first part once, as a one-row product that stays in
+// its bias memory (ACC_BIAS), and then the T rows over the columns between
+// the first and the last other head.
+//
+// inputs: Q, K, V [.., T, H*D] (folded heads), mask (T elements), c1, c2;
+//   version 2: the FC's weights and bias
+// output: [.., T, H*D]; version 2: the FC's output [.., T, n]
 // custom_options: as AAML_UNIFORM_ATTN (u8 version 1, u8 heads, u16 0, the
-//   quantization of S, A, B, C, P, float beta).
+//   quantization of S, A, B, C, P, float beta); version 2: then that of O.
 #include "self_attn.h"
 
 #include <string.h>
@@ -67,6 +78,11 @@ struct OpData {
   int8_t* ctx;                  // the uniform context row (H*D bytes, own lines)
   int ysum;                     // npu_ysum_request slot, or -1
   int s_idx, p_idx;             // scratch: scores, softmax
+  bool fc;                      // version 2
+  Quant qo;
+  int fc_n;                     // the FC's output size and parameters
+  int32_t fc_mult, fc_shift, fc_zp;
+  int o_idx;                    // scratch: O
 };
 
 int8_t* AllocLines(TfLiteContext* context, size_t bytes) {
@@ -79,11 +95,14 @@ void* Init(TfLiteContext* context, const char* buffer, size_t length) {
   auto* d = static_cast<OpData*>(context->AllocatePersistentBuffer(context, sizeof(OpData)));
   if (d == nullptr) return nullptr;
   d->valid = false;
-  if (buffer != nullptr && length >= 4 + kNumQuant * 8 + 4 && buffer[0] == 1) {
+  if (buffer != nullptr && length >= 4 + kNumQuant * 8 + 4 &&
+      (buffer[0] == 1 || (buffer[0] == 2 && length >= 4 + kNumQuant * 8 + 4 + 8))) {
+    d->fc = buffer[0] == 2;
     d->H = (uint8_t)buffer[1];
     const char* b = buffer + 4;
     for (int i = 0; i < kNumQuant; ++i, b += 8) d->q[i] = ReadQuant(b);
     memcpy(&d->beta, b, 4);
+    if (d->fc) d->qo = ReadQuant(b + 4);
     d->valid = d->H >= 1 && d->H <= kMaxHeads;
   }
   return d;
@@ -102,7 +121,7 @@ TfLiteStatus BmmParams(TfLiteContext* context, const TfLiteTensor* a, const TfLi
 TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
   auto* d = static_cast<OpData*>(node->user_data);
   TF_LITE_ENSURE(context, d != nullptr && d->valid);
-  TF_LITE_ENSURE_EQ(context, tflite::NumInputs(node), 6);
+  TF_LITE_ENSURE_EQ(context, tflite::NumInputs(node), d->fc ? 8 : 6);
   TF_LITE_ENSURE_EQ(context, tflite::NumOutputs(node), 1);
   tflite::MicroContext* mc = tflite::GetMicroContext(context);
   TfLiteTensor* in[6];
@@ -121,7 +140,7 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
   const int N = q->dims->data[r - 1];
   TF_LITE_ENSURE_EQ(context, N % d->H, 0);
   d->D = N / d->H;
-  for (const TfLiteTensor* t : {q, k, v, out}) {
+  for (const TfLiteTensor* t : {q, k, v, d->fc ? q : out}) {
     TF_LITE_ENSURE_EQ(context, t->dims->data[tflite::NumDimensions(t) - 1], N);
     TF_LITE_ENSURE_EQ(context, tflite::NumElements(t), (int64_t)d->T * N);
   }
@@ -130,6 +149,32 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
                               npu_gemm_supported(1, T, kChunk, true) && D % 8 == 0 &&
                               T <= NPU_RO_SOFTMAX_MAX_COLS && T <= NPU_LN_MAX_ROWS &&
                               N <= NPU_LN_MAX_COLS);
+
+  TfLiteTensor to = QuantOnlyTensor(d->qo);
+  TfLiteTensor* const o = d->fc ? &to : out;   // the context O
+  if (d->fc) {
+    TfLiteTensor* w = mc->AllocateTempInputTensor(node, 6);
+    TfLiteTensor* bias = mc->AllocateTempInputTensor(node, 7);
+    TF_LITE_ENSURE(context, w && bias && w->type == kTfLiteInt8 && bias->type == kTfLiteInt32 &&
+                                tflite::IsConstantTensor(w) && tflite::IsConstantTensor(bias) &&
+                                tflite::NumDimensions(w) == 2 && w->params.zero_point == 0);
+    d->fc_n = w->dims->data[0];
+    TF_LITE_ENSURE_EQ(context, w->dims->data[1], N);
+    TF_LITE_ENSURE_EQ(context, tflite::NumElements(bias), d->fc_n);
+    TF_LITE_ENSURE_EQ(context, tflite::NumElements(out), (int64_t)T * d->fc_n);
+    TF_LITE_ENSURE(context, npu_gemm_supported(T, N, d->fc_n, false) && D >= NPU_GEMM_MIN_K);
+    // as CalculateOpDataFullyConnected
+    double real = 0.0;
+    TF_LITE_ENSURE_STATUS(
+        tflite::GetQuantizedConvolutionMultipler(context, o, w, bias, out, &real));
+    int s;
+    tflite::QuantizeMultiplier(real, &d->fc_mult, &s);
+    d->fc_shift = s;
+    d->fc_zp = out->params.zero_point;
+    mc->DeallocateTempTfLiteTensor(w);
+    mc->DeallocateTempTfLiteTensor(bias);
+    TF_LITE_ENSURE_STATUS(context->RequestScratchBufferInArena(context, (size_t)T * N, &d->o_idx));
+  }
 
   // the mask: a constant with one value
   TF_LITE_ENSURE(context, tflite::IsConstantTensor(mask) && tflite::IsConstantTensor(c1) &&
@@ -144,12 +189,12 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
   TfLiteTensor ts = QuantOnlyTensor(d->q[kS]), tc = QuantOnlyTensor(d->q[kC]),
                tp = QuantOnlyTensor(d->q[kP]);
   TF_LITE_ENSURE_STATUS(BmmParams(context, q, k, &ts, &d->s_mult, &d->s_shift));
-  TF_LITE_ENSURE_STATUS(BmmParams(context, &tp, v, out, &d->o_mult, &d->o_shift));
+  TF_LITE_ENSURE_STATUS(BmmParams(context, &tp, v, o, &d->o_mult, &d->o_shift));
   d->q_off = -q->params.zero_point;
   d->k_off = -k->params.zero_point;
   d->v_off = -v->params.zero_point;
   d->p_off = -d->q[kP].zp;
-  d->o_zp = out->params.zero_point;
+  d->o_zp = o->params.zero_point;
 
   // G[s] = ADD(ADD(MUL(s, c1), mask), c2)
   tflite::ArithmeticParams mp, p1, p2;
@@ -222,7 +267,8 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
   for (int i = 0; i < 3; ++i)
     in[i] = tflite::micro::GetTensorData<int8_t>(tflite::micro::GetEvalInput(context, node, i));
   const int8_t *Q = in[0], *K = in[1], *V = in[2];
-  int8_t* O = tflite::micro::GetTensorData<int8_t>(tflite::micro::GetEvalOutput(context, node, 0));
+  int8_t* const Y = tflite::micro::GetTensorData<int8_t>(tflite::micro::GetEvalOutput(context, node, 0));
+  int8_t* const O = d.fc ? static_cast<int8_t*>(context->GetScratchBuffer(context, d.o_idx)) : Y;
   int8_t* S = static_cast<int8_t*>(context->GetScratchBuffer(context, d.s_idx));
   int8_t* P = static_cast<int8_t*>(context->GetScratchBuffer(context, d.p_idx));
   const int H = d.H, T = d.T, D = d.D, N = H * D;
@@ -265,6 +311,17 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
   g_attn_heads_skipped += H - left;
   const bool any_uni = left < H;
 
+  // version 2: the heads [h0, h1) the T-row FC covers (all others uniform);
+  // the split pays off from two heads on
+  int h0 = 0, h1 = H;
+  if (d.fc) {
+    while (h0 < H && uni[h0]) ++h0;
+    while (h1 > h0 && uni[h1 - 1]) --h1;
+    if (h0 == H) { h0 = 0; h1 = 1; }        // all uniform: head 0 stands in
+    if (H - (h1 - h0) < 2) { h0 = 0; h1 = H; }
+  }
+  const bool last_here = !d.fc;             // the last launch is one of these
+
   // softmax and context of the other heads
   g.x_stride = (uint32_t)T; g.w_stride = (uint32_t)N; g.w_trans = true;
   g.y_stride = (uint32_t)N;
@@ -282,7 +339,7 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
     r.lut = d.rtab;
     npu_rowop(r);
     g.x = P + (size_t)h * T * T; g.w = V + h * D; g.y = O + h * D;
-    if (--left == 0 && !any_uni && !inval) npu_defer_next();  // last launch (npu.h)
+    if (--left == 0 && !any_uni && !inval && last_here) npu_defer_next();  // last launch (npu.h)
     npu_gemm_launch(g);
   }
 
@@ -296,13 +353,13 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
         npu_gemm_launch(g);
       }
     }
-    int last = H - 1;
-    while (!uni[last]) --last;
-    for (int h = 0; h <= last; ++h) {
+    int last = h1 - 1;
+    while (last >= h0 && !uni[last]) --last;
+    for (int h = h0; h <= last; ++h) {
       if (!uni[h]) continue;
       int e = h + 1;
-      while (e < H && uni[e]) ++e;
-      if (e > last && !inval) npu_defer_next();   // last launch
+      while (e < h1 && uni[e]) ++e;
+      if (e > last && !inval && last_here) npu_defer_next();   // last launch
       npu_broadcast_launch(d.ctx + h * D, O + h * D, (uint32_t)N, T, (e - h) * D);
       h = e;
     }
@@ -312,6 +369,38 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
     npu_finish_output(P, sq, true);
   }
   npu_finish_output(O, (size_t)T * N, inval);
+
+  if (d.fc) {
+    NpuGemm f;
+    f.w_trans = false; f.w_const = true;
+    f.bias = tflite::micro::GetTensorData<int32_t>(tflite::micro::GetEvalInput(context, node, 7));
+    const int8_t* const W = tflite::micro::GetTensorData<int8_t>(tflite::micro::GetEvalInput(context, node, 6));
+    f.w_stride = (uint32_t)N;
+    f.n = d.fc_n;
+    f.x_off = -d.qo.zp; f.w_off = 0;
+    f.mult = d.fc_mult; f.shift = d.fc_shift; f.zp = d.fc_zp;
+    f.act_min = -128; f.act_max = 127;
+    // the uniform heads on both sides: one row into the bias memory
+    npu_mark_clean(d.ctx, N);
+    const int side[2][2] = {{0, h0}, {h1, H}};
+    for (const auto& r : side) {
+      if (r[0] == r[1]) continue;
+      f.x = d.ctx + r[0] * D; f.x_stride = (uint32_t)N;
+      f.w = W + r[0] * D;
+      f.y = nullptr; f.y_stride = (uint32_t)f.n;
+      f.m = 1; f.k = (r[1] - r[0]) * D;
+      f.acc_bias = true;
+      npu_gemm(f);
+      f.bias_keep = true;
+    }
+    f.acc_bias = false;
+    f.x = O + h0 * D; f.x_stride = (uint32_t)N;
+    f.w = W + h0 * D;
+    f.y = Y; f.y_stride = (uint32_t)f.n;
+    f.m = T; f.k = (h1 - h0) * D;
+    npu_defer_next();   // last launch (npu.h)
+    npu_gemm(f);
+  }
   return kTfLiteOk;
 }
 

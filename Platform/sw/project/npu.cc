@@ -425,7 +425,7 @@ void npu_gemm(const NpuGemm& g) {
   const size_t x_len = span(g.m, g.x_stride, g.k);
   const size_t w_len = g.w_trans ? span(g.k, g.w_stride, g.n)
                                  : span(g.n, g.w_stride, g.k);
-  const size_t y_len = span(g.m, g.y_stride, g.n);
+  const size_t y_len = g.acc_bias ? 0 : span(g.m, g.y_stride, g.n);
   // Inputs may have been produced by CPU kernels: write dirty lines back.
   npu_prepare_input(g.x, x_len);
   if (!g.w_const) npu_prepare_input(g.w, w_len);
@@ -466,6 +466,7 @@ void npu_gemm(const NpuGemm& g) {
   const int8_t* const w = sparse ? g.w_packed : g.w;
   const uint32_t w_stride = sparse ? 16u * g.k : g.w_stride;
   const uint32_t flags = (g.bias ? NPU_F_BIAS : 0u) | (g.w_trans ? NPU_F_WTRANS : 0u) |
+                         (g.acc_bias ? NPU_F_ACCBIAS : 0u) | (g.bias_keep ? NPU_F_BIASKEEP : 0u) |
                          (sparse ? NPU_F_SPARSE : 0u) | (x_keep >= 0 ? NPU_F_XKEEP : 0u) |
                          (x_keep == kXB ? NPU_F_XREGB : 0u) | (y_xbank ? NPU_F_YXBANK : 0u) |
                          (y_xbank_b ? NPU_F_YXBANKB : 0u);
@@ -494,7 +495,7 @@ void npu_gemm(const NpuGemm& g) {
 
   // Y may have overwritten the memory of a recorded X: drop that record
   const uintptr_t yl = (uintptr_t)g.y;
-  drop_overwritten_x(g.y, y_len);
+  if (y_len) drop_overwritten_x(g.y, y_len);
   // an X read from memory went into region A; it stays valid unless Y
   // overwrote it
   if (x_keep < 0) {

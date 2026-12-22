@@ -54,6 +54,11 @@ int ReorderNeurons(Graph& G, const char* order_file);
 // AAML_SELF_ATTN.
 int FoldSelfAttention(Graph& G);
 
+// pass_attnout.cc, pass 13: the FULLY_CONNECTED on a block's context is
+// folded into its AAML_SELF_ATTN (version 2), with the heads reordered by
+// order_file (may be nullptr); -1 = error.
+int FoldAttentionOutput(Graph& G, const char* order_file);
+
 // cleanup.cc
 size_t RemoveUnusedTensors(ModelT& m);
 size_t RemoveUnusedBuffers(ModelT& m);
