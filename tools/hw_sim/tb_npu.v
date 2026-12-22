@@ -167,21 +167,25 @@ module tb_npu;
     integer c, i, eoff, yoff, ylen, bad, r;
     reg [31:0] res, st;
     reg [7:0] got_b, exp_b;
-    // +FIRST=a +LAST=b: only cases a..b (default: all)
-    integer first = 0, last = NCASES - 1;
+    // +FIRST=a +LAST=b: only cases a..b (default: all). +PRE=p: case p before
+    // them (checked too). A packed GEMM with an odd N reads a W channel nobody
+    // needs; if nobody wrote that bank yet it is X, and the DSP model then makes
+    // the whole product X. A packed case with N >= 16 in front avoids that.
+    integer first = 0, last = NCASES - 1, pre = -1, ci, cj;
     initial begin
         if ($value$plusargs("FIRST=%d", first)) ;
         if ($value$plusargs("LAST=%d", last)) ;
+        if ($value$plusargs("PRE=%d", pre)) ;
         $readmemh("mem32.hex", mem);
         $readmemh("cfg.hex", cfg);
         $readmemh("exp32.hex", expv);
         repeat (5) @(posedge clk);
         rst_n = 1;
         repeat (5) @(posedge clk);
-        eoff = 0;
-        for (c = 0; c < NCASES; c = c + 1)
-          if (c < first || c > last) eoff = eoff + cfg[c*35 + 33];
-          else begin
+        for (ci = (pre >= 0) ? first - 1 : first; ci <= last; ci = ci + 1) begin
+            c = (ci < first) ? pre : ci;
+            eoff = 0;
+            for (cj = 0; cj < c; cj = cj + 1) eoff = eoff + cfg[cj*35 + 33];
             for (r = 0; r < 32; r = r + 2) begin
                 cmd(0, r, cfg[c*35 + r], cfg[c*35 + r + 1], res);
                 // REGW returns rs1 + rs2 + funct7 (the course stub's compute)
@@ -215,7 +219,6 @@ module tb_npu;
                      c, cfg[c*35+34], cfg[c*35+8], cfg[c*35+9], cfg[c*35+10], cfg[c*35+7], res, bad,
                      coh_reqs);
             errors = errors + bad;
-            eoff = eoff + ylen;
         end
         if (errors == 0) $display("ALL TESTS PASSED");
         else             $display("FAILED: %0d errors", errors);

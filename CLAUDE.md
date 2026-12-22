@@ -26,9 +26,11 @@ Experiment log: `NOTES.md`.
   key numbers and the reason for the choice in the round's `NOTES.md` entry.
 - **The basic score comes first.** Any failed basic item (a wrong output,
   negative slack, a clock that is not a 5 MHz step, a forbidden change) makes
-  the whole project score 0. `main` is the submission (105 MHz, 437 ms,
-  WNS +0.075 ns from a fresh clone, verified on the board; the 95 MHz
-  round 49 version, 499 ms, WNS +0.119 ns, is commit 1b1f2c4). Never leave `main` worse or
+  the whole project score 0. `main` is the submission (105 MHz, 272 ms,
+  WNS +0.136 ns from a fresh clone, verified on the board; the full xsim run
+  is not finished, see `docs/HANDOFF.md`. Older versions: round 63, 437 ms,
+  105 MHz, WNS +0.075 ns, commit ca07dda; round 49, 499 ms, 95 MHz,
+  WNS +0.119 ns, commit 1b1f2c4). Never leave `main` worse or
   unverified; a faster but risky version stays on its branch.
 - Several team members work on this repo, each possibly with their own
   assistant. Do not rewrite or revert other people's work on `main`.
@@ -126,6 +128,10 @@ Extra checks, depending on what changed:
 - The CPU timing paths have little margin: a larger NPU can break CPU timing
   (load path D-cache → WB, EX redirect). When WNS drops, look at which
   paths fail in the timing report before changing the NPU further.
+- After switching to a version that removed a file from `tflm_patches/`, run
+  `make sw_clean` before `make run`: the build keeps the old patched copy
+  (seen: `npu_copy_bytes was not declared` in `reshape.cc`). A fresh clone is
+  not affected, and the bitstream stays.
 - Only one program may use the UART at a time (`make run`, `screen`,
   `run_board.py`). Do not `killall vivado` in scripts while a build is running.
 - Under WSL (usbipd) opening the UART does not always reset the board (no
