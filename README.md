@@ -16,10 +16,12 @@
     channels per DSP for FULLY_CONNECTED). A GEMM on the same input as the
     previous GEMM, or on the output of the LayerNorm just before it, reuses
     the input already in its buffers (flag `X_KEEP`, details below).
-  - Elementwise engine for ADD, SUB, MUL, SQUARED_DIFFERENCE and row copies,
-    4 elements per cycle, with optional per-row sums, a per-row B address
-    table (a repeated B row is loaded once), and LayerNorm modes that keep
-    an intermediate row on chip (details below).
+    Input columns that contribute nothing to a pass of 25 rows are skipped
+    (the second FFN layer, and layers after a LayerNorm whose output has
+    constant columns).
+  - LayerNorm engine: a whole int8 LayerNorm with its residual ADD in one
+    pass, 4 elements per cycle, with nothing stored in between. It also
+    copies rows (GATHER, broadcast).
   - Row engine for SOFTMAX and MEAN, with an optional 256-byte input table
     (the attention score chain in front of the softmax).
   - It reads and writes DDR directly over its AXI master; extra non-AXI wires
@@ -46,15 +48,18 @@ Please specify any additional comment you want the TAs to know when grading your
   - Memory layout: the rewritten model's tensor layout (below) and
     `Platform/sw/runtime/linker.ld` (see "Software memory layout").
 - **Build settings:** `Platform/sw/project.mk` is committed with `git add -f`.
-  It sets `TENSOR_ARENA_SIZE := 8000000`, since the default 262,144 bytes is
-  too small for this model. It also sets
+  It sets `TENSOR_ARENA_SIZE := 17000000`: the default 262,144 bytes is
+  too small for this model, and Prepare also keeps a reordered copy of each
+  second FFN layer's weights there (1 MB each, see "Sparse FFN"). It also sets
   `MODEL_FILE := bert_medium_int8_fold.tflite` (see the next item).
 - **Custom model (offline graph rewrite; bit-exact for any input):**
   `Platform/sw/models/bert_medium_int8_fold.tflite` is generated from the
   stock `bert_medium_int8.tflite` (still in the repo) by
-  `tools/model_rewrite/run.sh`. No weight or quantization parameter is
-  changed. The rewrite changes memory layout, fuses ops, and limits the last
-  layer to the [CLS] row. The custom ops are in
+  `tools/model_rewrite/run.sh`. No weight value or quantization parameter is
+  changed. The rewrite changes memory layout, fuses ops, limits the last
+  layer to the [CLS] row, and reorders the FFN neurons and the attention heads
+  (rows and columns of the weights move together, so every output is the same
+  integer sum in another order). The custom ops are in
   `Platform/sw/project/` and are registered in `tflm_ops.cc`:
   - 32 RESHAPEs next to the attention TRANSPOSEs are removed. A RESHAPE only
     reinterprets a contiguous buffer, and the patched `transpose.cc` takes the
@@ -98,60 +103,49 @@ Please specify any additional comment you want the TAs to know when grading your
     an inserted STRIDED_SLICE of the previous layer's output (the last
     layer's attention is uniform, so its context is already one row). The
     TAs allow computing only the [CLS] row in the last layer.
+  - **`AAML_SELF_ATTN` (`self_attn.cc`), the 2 non-uniform layers (passes
+    12-13).** The Q·Kᵀ, softmax and P·V ops and the output projection of a
+    block become one op.
+    - Uniform heads are skipped dynamically, for any input. The chain in
+      front of the softmax maps long ranges of scores to one value. The NPU
+      reports the smallest and largest score of each head; if the chain table
+      is constant between them, every softmax input is the same, so every row
+      of the softmax is one constant row (computed in Prepare with the
+      reference kernel) and every row of the context is the same vector.
+      That vector is the requantized column sum of V, which the NPU computes
+      while it writes V.
+    - The output projection computes the part of the uniform heads once (they
+      are the same in all rows) and adds it to the other heads' part in 32-bit
+      arithmetic, before the requantization.
+    - Pass 13 also reorders the heads so that the ones that are often
+      non-uniform lie next to each other.
   - **`AAML_LAYER_NORM` (`layer_norm.cc`), all 17 LayerNorms.** TFLite
     writes each LayerNorm as ten ops (MEAN, SQUARED_DIFFERENCE, MEAN, ADD,
-    RSQRT, three MULs, SUB, ADD). The custom op runs the same ten steps with
-    the stock kernels' arithmetic and NPU paths. All parameters are computed
-    in Prepare, and the ADD(variance, eps) → RSQRT pair becomes one 256-entry
-    table built in Prepare with the stock code. It saves nine interpreter
-    steps and their per-op setup per LayerNorm.
-    Row sharing (dynamic, exact for any input): a row of `r·γ` depends only
-    on that row's int8 `r`, and a row of `m·(r·γ)` and `β − m·(r·γ)` only on
-    its (`m`, `r`) pair. These are computed once per distinct value (BERT has
-    4–22 distinct `r` and 11–81 pairs in 125 rows), and the two full-size
-    steps read them through the NPU's B row table (EWISE flag `B_ROWS`).
-    The NPU finds the distinct values itself (EWISE flag `LN_DEDUP`, with
-    `LN_FUSE`): Prepare turns the r table into its step points (U, at most
-    255 thresholds on the SQD row sum, and the r of each step, Vr; checked
-    against the table for every reachable sum, otherwise the CPU does the
-    dedup as before), loaded with the LUT. During the fused first launch the
-    NPU numbers each row's r and (m, r) in order of first appearance and
-    writes the three row tables, the distinct values and their counts, which
-    the next launches use as they are.
-    Residual ADD (pass 6): each LayerNorm's input x = ADD(a, b) is read by
-    nothing else, so the op takes a and b and computes x itself with the
-    ADD's stock parameters; the NPU writes the row sums of x while it writes
-    x (EWISE flag `ROW_SUMS`), so `MEAN(x)` needs no separate pass over x.
-    The NPU parameters of the seven EWISE passes are set up once in Prepare.
-    Three pairs of those passes run as one NPU launch each, with the
-    intermediate row kept on chip:
-    - Fused first steps (EWISE flag `LN_FUSE`): x = ADD(a, b) is written,
-      m is found from x's row sum by a binary search over a Prepare-time
-      table of MEAN-tail thresholds (the exact steps of TFLM's MEAN tail),
-      and the row sum of SQUARED_DIFFERENCE(x, m) is computed from x held on
-      chip, with the SQD's own LUTs and requantization.
-    - Chained middle steps (EWISE flags `CHAIN` and `C_ONCE`), one row per
-      distinct (m, r) pair: ms = MUL(m, rg row) stays on chip and
-      t = SUB(β, ms) is written, with each op's own LUTs and requantization
-      (the NPU's SUB is an ADD with the second table negated, so the chain's
-      ADD takes the SUB's two tables in swapped order: the same integer sum);
-      β is read once for all rows (`C_ONCE`).
-    - Chained last steps (EWISE flag `CHAIN`): xs = MUL(x, rg row) stays on
-      chip and y = ADD(xs, t row) is written, with each op's own LUTs and
-      requantization; the row table holds the rg and the t row of each row.
-      With EWISE flag `X_BANK` the NPU also writes y into the GEMM's input
-      buffers (region B of the X banks), in the layout the GEMM loads X in
-      (y is still written to memory as usual, so every tensor keeps its
-      value). The FULLY_CONNECTED after the LayerNorm (Q, V or the first FFN
-      layer) then skips reading X (`X_KEEP`): the driver records y as the
-      GEMM's X (same address, row stride, M = rows, K = columns), and the
-      record is dropped by the same rules as below. Not used for the [CLS]
-      layer's single row.
-    - FFN 1 → FFN 2 on chip (GEMM flag `Y_XBANK`): an FC that reads its X
-      from region B also writes its output into region A of the X banks
-      (again as well as to memory), so the second FFN layer, whose input is
-      the first one's output, skips reading its 256 KB X.
-    The LUTs of these modes are built in Prepare from the stock parameters.
+    RSQRT, three MULs, SUB, ADD). The custom op takes them and the residual ADD
+    in front (passes 5-6) and runs the whole chain in one launch of the NPU's
+    LayerNorm engine. Every int8 step keeps its own requantization: the
+    engine computes each one in a cheaper fixed-point form, and Prepare builds
+    the constants and checks that form against TFLM's arithmetic for every
+    possible input pair (`ln_params.h`). If a check fails, the op runs the
+    reference code on the CPU.
+  - **On-chip hand-over.** The LayerNorm engine also writes its output into
+    the GEMM's input buffers, so the FULLY_CONNECTED after it does not read X
+    from memory (`X_KEEP`); the first FFN layer does the same for the second,
+    and the second FFN layer and the attention output for the next LayerNorm.
+    Every tensor is still written to memory as usual.
+  - **Sparse FFN (pass 11).** The first FFN layer's activation sets most
+    outputs to the zero point. The NPU notes the columns that are at the zero
+    point in all 25 rows of a pass; the second layer skips them, and does not
+    load weight columns that no pass needs. The result is the same (each
+    skipped term is 0 * w). Pass 11 reorders the 2048 neurons of each block so
+    that the often active ones are next to each other and load in long bursts.
+  - **Reference rows (pass 14).** In the last layers many columns of a
+    LayerNorm's output hold the same value in all tokens. Each such op carries
+    a constant row `ref`, and the FULLY_CONNECTEDs on its output compute
+    `sum (x - ref) * W` with the bias `b + sum (ref + x_off) * W` from Prepare:
+    the same integer for any x and any `ref`. Columns where x equals `ref` in
+    a whole pass are skipped. The neuron order, head order and `ref` were
+    chosen from the public samples; they only affect speed.
   - **Constant attention mask (pass 7).** The mask chain ends in
     `MUL(·, −10000)`, whose int8 output is the same (127) for all 256
     possible inputs (TFLM's MUL arithmetic, checked offline for every input
@@ -171,9 +165,8 @@ Please specify any additional comment you want the TAs to know when grading your
     its new position, and its output is read only after its old one. The
     GEMM driver (`npu.cc`) then skips reading X again (`X_KEEP`) when a GEMM
     has the same X address, row stride, M and K as the last GEMM that read
-    X into the same X bank region (or the last LayerNorm launch that wrote
-    it with `X_BANK`, or the last GEMM that wrote its output there with
-    `Y_XBANK`), and
+    X into the same X bank region (or the last LayerNorm or GEMM launch that
+    wrote its output there), and
     nothing that may have written memory ran in between (a CPU
     kernel, a declared CPU store, any other NPU op, or a GEMM whose output
     overlaps its X).
@@ -181,7 +174,7 @@ Please specify any additional comment you want the TAs to know when grading your
     `op_params.{h,cc}`, which calls the same TFLM functions as the stock
     kernels (SQUARED_DIFFERENCE and RSQRT share that code with their stock
     kernels).
-  - The rewritten model has 71 ops instead of 358, and its tensor buffers
+  - The rewritten model has 65 ops instead of 358, and its tensor buffers
     are 16-byte aligned (the converter's were 4-byte aligned).
   - Check: `tools/host_sim` with `-r N` runs N random inputs (random token
     ids; masks with a leading run of 1s or random 0/1). The original and the
@@ -195,14 +188,14 @@ Please specify any additional comment you want the TAs to know when grading your
   `PLATFORM_CLOCK_HZ` at build time (the timing report shows a 9.524 ns,
   105 MHz CPU clock).
 - **CPU changes for 105 MHz (timing only, same instruction behavior):**
-  - `SRTDivider.v` / `QuotientSelect.v` / `DIV_Reg.v`: each radix-4 step
-    takes two cycles. The first picks the quotient digit and registers it
-    with the step's partial remainder; the second applies it (subtrahend
-    select and 3:2 compressor). The data registers have no reset and the
-    result has one more output register. A divide takes 40 cycles instead
-    of 22; the results are the same (checked in simulation against the
-    RISC-V definition of DIV / DIVU / REM / REMU on 40,036 random and edge
-    operand pairs). This model's per-element code has no divides.
+  - `IterDivider.v` (new, instantiated in `MUL_DIV_top.v` in place of
+    `SRTDivider.v`): a radix-2 restoring divider, one quotient bit per
+    cycle, 36 cycles per divide (the SRT divider took 22, or 40 with the
+    pipelining 105 MHz needed), with about 4 K fewer LUTs and flip-flops,
+    which eases routing around the NPU. The results are the same (checked in
+    simulation against the RISC-V definition of DIV / DIVU / REM / REMU on
+    2,002,048 random and edge operand pairs). This model's per-element code
+    has no divides.
   - `Exec.v` / `Backend_top.v`: the EX redirect PC is stored as its parts
     (branch target, pc+4, taken) and selected in the next cycle.
   - `RAS.v` / `Backend_top.v`: the return-address redirect of a `jalr`
@@ -224,9 +217,6 @@ Please specify any additional comment you want the TAs to know when grading your
     `rs1 + rs2 + funct7`, the course stub's scalar compute, so the lab menu
     test `a` ("NPU Scalar Compute", 100 + 200 + 5 = 305) passes; the driver
     ignores the value.
-  - `npu_ewise.v`: the read segment queue stores each stream's row address
-    and element offset separately and adds them when the segment leaves
-    the queue; LayerNorm dedup reads its r-value table one cycle early.
   - `npu_gemm.v`: the read data is registered on entry, the packer's output
     column is chosen by the merge step, and for Q·Kᵀ (W not transposed) X
     is loaded before W so each W group starts as soon as it arrives.
@@ -244,9 +234,8 @@ Please specify any additional comment you want the TAs to know when grading your
     starts any unit, writes back or redirects. Same cycle count.
   - `Exec.v` / `Backend_top.v`: each ALU operand is one 4:1 mux (WB,
     register file, MEM, pc or immediate) with its select formed in ID.
-  - `npu_ewise.v` / `npu_gemm.v`: the LayerNorm dedup's used flag is read
-    one cycle early; the GEMM's `pb_free` flag is a register (it can only
-    become true one cycle later, which is safe).
+  - `npu_gemm.v`: the `pb_free` flag is a register (it can only become true
+    one cycle later, which is safe).
 - **CPU changes for 100 MHz (same instruction behavior):**
   - `Backend_top.v` / `PipelineCtrl.v`: a branch mispredict or `fence.i`
     reaches the frontend one cycle later, from registers (+1 cycle per EX
@@ -267,7 +256,6 @@ Please specify any additional comment you want the TAs to know when grading your
     an in-flight memory access (only a stall, never a different result).
   - `ALU.v`: shifts take the amount straight from the operand; ADD/SUB is
     one adder with the subtract's +1 as carry-in.
-  - `SRTDivider.v`: operands registered on entry (one more cycle per divide).
   - `dcache_pro.v` / `way_32Bx512.v` / `data_block32B.v`: the load word is
     picked from both ways' whole lines by one mux on the registered word
     offset. A store writes the way it matched without also waiting for the
@@ -279,10 +267,8 @@ Please specify any additional comment you want the TAs to know when grading your
     writes the valid bit in the same cycle as tag and data.
 - **NPU change for 100 MHz:** `npu_rowop.v` computes the row-word max of all
   four bytes and of the last word's valid bytes in parallel and picks one.
-- **4-lane EWISE** (`npu_ewise.v`): 4 elements per cycle instead of 2 (one
-  buffer word of each input; four LUT / multiplier / requant lanes, the LUTs
-  in block RAM). Same arithmetic per element. CPU changes that keep 100 MHz
-  with the larger NPU (same instruction behavior):
+- **CPU changes that keep the clock with the larger NPU** (same instruction
+  behavior):
   - `Exec.v`: EX's registered forwarding select is not cleared on a bubble
     (like the data registers, a bubble never uses it).
   - `MEM.v` / `Backend_top.v`: the fast-path load result is assembled from
@@ -312,12 +298,6 @@ Please specify any additional comment you want the TAs to know when grading your
   - `Exec.v`: the destination register number `reg_rd` is not cleared on a
     bubble. Every use of it is gated by a control bit that a bubble does
     clear (register write / memory read enables).
-- **EWISE row sums** (`npu_ewise.v`, `layer_norm.cc`): the elementwise
-  engine can add up the int8 results of each output row and write the int32
-  sum, with or without writing the results. LayerNorm's
-  `MEAN(SQUARED_DIFFERENCE(x, m))` uses it: the squared differences are
-  summed as they are computed instead of being written and read back. Same
-  int8 values, same sums (the MEAN tail is unchanged).
 - **D-cache cleared at reset** (`dcache_pro.v`, state `INIT`): the valid and
   dirty bits are LUT RAMs without a reset, so after the UART (DTR) reset of a
   second `make run` they still held the previous program's lines, and the
@@ -341,7 +321,7 @@ Please specify any additional comment you want the TAs to know when grading your
   - `PipelineCtrl.v`: the instruction-request signal no longer waits for
     the redirect flush; the queues already drop anything fetched in that
     cycle (flush wins over pop).
-  - `dcache_pro.v` (added with the EWISE chain mode, a larger NPU):
+  - `dcache_pro.v` (added with a larger NPU):
     `data_vld` (the registered `dcache_data_vld_o`) and the `ns == IDLE`
     term that sets `idx_cpu_w0/w1` are written as state and request terms
     combined with the tag compare results at the end, instead of going
@@ -374,8 +354,6 @@ Please specify any additional comment you want the TAs to know when grading your
   - `CPU.v`: the core gets a local reset (asserted asynchronously, released
     two cycles later, fanout-limited copies) instead of the board reset
     directly. `NPU.v` does the same for the NPU.
-  - `SRTDivider.v`: the quotient/remainder select is registered, so a divide
-    takes one more cycle (22 instead of 21). The result is the same.
   - `RAS.v`: the return-address stack entry is written on every call, without
     `fire` in the write enable. The stack pointer still moves only on `fire`.
   - `data_block32B.v`: the RAM write data is selected by `mem_wr` alone

@@ -374,7 +374,7 @@ BERT 可能剛好沒用到，golden 照樣 PASS，換了 hidden test 才出錯�
 **每一輪優化開始前都要用目前的 main 跑一次**（第 8 節第 1 步），依最新的分佈選題目。
 
 ```bash
-DEFS="-DOP_PROFILE -DMODEL_SAMPLE_LIMIT=2" UNTIL="npu_ewise calls" tools/board/run_eval.sh prof
+DEFS="-DOP_PROFILE -DMODEL_SAMPLE_LIMIT=2" UNTIL="npu_ln calls" tools/board/run_eval.sh prof
 ```
 
 （`MODEL_SAMPLE_LIMIT=2` 只跑 2 筆，比較快。印出的是最後一筆的 profile。）輸出範例（507 ms 版，main a3f08f5）：
@@ -464,7 +464,7 @@ git push origin main
 1. **先看整體時間花在哪（每一輪都要做）**：用**目前的 main** 在板子上跑一次 profile（第 6.1 節），
    看每個 op 的 cycles 和佔比，以及 `cycles` 減掉 `npu`、`cache` 後剩下的 CPU 時間：
    ```bash
-   DEFS="-DOP_PROFILE -DMODEL_SAMPLE_LIMIT=2" UNTIL="npu_ewise calls" bash tools/board/run_eval.sh prof_main
+   DEFS="-DOP_PROFILE -DMODEL_SAMPLE_LIMIT=2" UNTIL="npu_ln calls" bash tools/board/run_eval.sh prof_main
    grep PROF ../logs/runs/final_prof_main.log
    ```
    - 時間：已有 bitstream 約 4–5 分鐘（編譯軟體約 2 分鐘、燒錄上傳跑 2 筆約 2.5 分鐘）。

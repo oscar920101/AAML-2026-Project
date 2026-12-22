@@ -11,7 +11,7 @@ Experiment log: `NOTES.md`.
   idea, search `NOTES.md` for it: many ideas were already tried, some failed
   (rounds 24 and 26, for example), and the notes say why.
 - **Before every optimization round, profile the current `main` on the board
-  first** (`DEFS="-DOP_PROFILE -DMODEL_SAMPLE_LIMIT=2" UNTIL="npu_ewise calls"
+  first** (`DEFS="-DOP_PROFILE -DMODEL_SAMPLE_LIMIT=2" UNTIL="npu_ln calls"
   bash tools/board/run_eval.sh <name>`, see `docs/HANDOFF.md` 6.1 and 8;
   about 4–5 min with an existing bitstream, plus 12–25 min for
   `tools/hw_build_only.sh` if there is none or `Platform/hw/` changed).

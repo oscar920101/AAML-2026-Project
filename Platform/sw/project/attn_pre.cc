@@ -86,7 +86,7 @@ inline int8_t Chain(const OpData& d, int8_t s, int8_t m) {
   return tflite::reference_integer_ops::AddFunc(b, d.c2, d.p2);
 }
 
-// G_m for mask value m: the EWISE table LA (version 1) or the ROWOP remap
+// G_m for mask value m: the lookup table (version 1) or the ROWOP remap
 // bytes after the softmax tables (version 2), written back for the NPU
 void BuildTable(OpData* d, int8_t m) {
   if (d->fused) {

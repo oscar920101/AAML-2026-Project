@@ -74,16 +74,17 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
                               |
              +----------------+----------------+
              |                |                |
-         npu_gemm         npu_ewise        npu_rowop        (one runs at a time)
+         npu_gemm          npu_ln          npu_rowop        (one runs at a time)
              |                |                |
              +---- npu_axi_rd (reads, tagged) -+--> AXI4 master --> DDR3
              +---- npu_axi_wr (byte segments) -+
 ```
 
 * Command interface (`funct3`): `0 REGW` writes `reg[f7]=rs1, reg[f7+1]=rs2`;
-  `1 START` launches op `f7` (1 GEMM, 2 EWISE, 3 ROWOP) and returns at once;
+  `1 START` launches op `f7` (1 GEMM, 2 LN, 3 ROWOP) and returns at once;
   `2 WAIT` blocks until the op finishes and returns its cycle count;
-  `3 STATUS` returns the busy bit.
+  `3 STATUS` returns the busy bit and the smallest / largest int8 of the last
+  GEMM's Y.
   On branch `exp/105mhz` (105 MHz timing) the NPU registers each command
   once before it writes a register or starts an engine. START still
   answers (`NPU_done`) in the same cycle; REGW and STATUS answer one cycle
@@ -102,11 +103,12 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
 |---|---|
 | `NPU.v` | Top: register file, command decode, engine muxing, AXI reader and writer |
 | `npu_gemm.v` | int8 GEMM, 25 x 8 DSP array (two channels per DSP for FULLY_CONNECTED), bias, requantization |
-| `npu_ewise.v` | Element-wise ops via two 256-entry int32 LUTs, 4 elements/cycle (4 lanes) |
+| `npu_ln.v` | A whole int8 LayerNorm with its residual ADD in one pass, 4 elements/cycle; row copies |
+| `npu_sparse.v` | Notes which X columns are at their zero point (or equal the reference row) in a whole pass; run list and column scanner for the GEMM |
 | `npu_rowop.v` | Per-row SOFTMAX (max, exp-sum, reciprocal, scale) and ROWSUM, optional 256-byte input remap |
 | `npu_requant.v` | Bit-exact TFLM `MultiplyByQuantizedMultiplier` + zero point + clamp (9 stages) |
 | `npu_axi_rd.v` | Read requests {addr, len, tag} → AXI bursts (≤256 beats, no 4 KB crossing); unaligned starts are re-packed |
-| `npu_axi_wr.v` | Byte segments {addr, ≤8 bytes} → AXI writes with strobes. Consecutive segments of one 32-byte line are merged into one burst (≤8 beats; flushed when the line is full, the next segment does not continue it, or after 15 idle cycles). Asks the D-cache to invalidate each line before writing it |
+| `npu_axi_wr.v` | Byte segments {addr, ≤8 bytes} → AXI writes with strobes. Consecutive segments of one 32-byte line are merged into one entry (flushed when the line is full, the next segment does not continue it, or after 15 idle cycles); whole lines that follow each other go out as one burst of up to 4 lines, ending at a 128-byte boundary. Asks the D-cache to invalidate each line before writing it |
 | `npu_ram.v` | BRAM wrappers, X bank (region A 2048+512 words, region B 1024 words), GEMM DSP cell (`npu_mac2`, a DSP48E1 instance) |
 
 ### GEMM (op 1)
@@ -136,7 +138,7 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
   once.
 * X bank regions: each of the 25 X banks has region A (words 0..2559,
   2048 + 512 words; X loads go here) and region B (words 3072..4095, one
-  RAMB36; written by EWISE `X_BANK`). An M×K X takes ceil(M/25)·ceil(K/4)
+  RAMB36; written by the LN engine and by Y_XBANK_B). An M×K X takes ceil(M/25)·ceil(K/4)
   words of a region. The three RAMs' output latches are reset to 0 when a
   read selects another RAM (the block RAM's own synchronous reset), so the
   read word is their OR: no wider mux than the old 2 to 1 (X bank → `xv`
@@ -159,7 +161,7 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
   without the flag. Board, per launch: Q·Kᵀ 15.5 K → about 11 K, P·V
   12.1 K → about 8.5 K cycles (HEAD_BMM 445 K → 358 K per inference).
 * X_KEEP (flag 4): X is not read; the X banks still hold the X of the last
-  GEMM that read it, the y of the last EWISE launch with `X_BANK` (see
+  GEMM that read it, the y of the last LN launch with `Y_BANK` (see
   below) or the Y of a GEMM with `Y_XBANK`, which must have had the same M
   and K. X_REGB (flag 8, with X_KEEP): X from region B.
 * Y_XBANK (flag 16, with X_REGB, packed mode): each output segment also goes
@@ -167,12 +169,12 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
   the row's first or second segment of group g), one word per cycle; the
   second word only if the segment has more than 4 bytes, so no N writes
   past its slot. The X bank write port is free then (X_KEEP: no X load;
-  EWISE only writes while the GEMM is idle). The driver sets it for an FC
+  the LN engine only writes while the GEMM is idle). The driver sets it for an FC
   whose X comes from region B when ceil(M/25)·ceil(N/4) ≤ 2560, and then
   records Y as region A's X (M = M, K = N): FFN 2 uses X_KEEP on it. Q / K /
   V also get it (their Y is not reused, but it costs nothing). The driver sets it when that GEMM had the same X address, row
   stride, M and K and nothing that may have written memory ran since (a CPU
-  kernel, a declared CPU store, an EWISE / ROWOP launch, a raw GEMM launch,
+  kernel, a declared CPU store, an LN / ROWOP launch, a raw GEMM launch,
   or a GEMM whose output overlaps its X). Used by the Q / K / V projections
   of the two non-uniform layers (model rewrite pass 10) and the second
   column block of the uniform-attention context GEMM. Saves the X load
@@ -183,72 +185,60 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
 * Limits: M ≤ 125, 25 ≤ K ≤ 2048, N ≤ 2048 (bias banks 1024 words each since
   round 43; the model's largest N is 2048).
 
-### EWISE (op 2)
-`v = LA[a] op LB[b]` (ADD, MUL, or SQD = `(LA+LB)^2`), followed by requant.
-* TFLM's int8 ADD/SUB/MUL/SQUARED_DIFFERENCE do per-input rescaling. That part
-  only depends on the int8 value, so the driver tabulates it into the two LUTs.
-  SUB is ADD with LB negated.
-* Supports a per-input row stride and column broadcast.
-* Optional B row table (`B_ROWS`, ≤ 256 rows): B's row r starts at the r-th
-  address of a table read before the first row, so output rows can share B
-  rows (LayerNorm row sharing). When a row's entry equals the previous
-  row's, that B row is not requested again: a 4-entry FIFO gives each row
-  the buffer slot of the load it uses.
-* A stride-0 input (one row for all output rows) is loaded once.
-* Fused LayerNorm first steps (`LN_FUSE`, flag 8): x = ADD(a, b) is
-  written and kept in an on-chip x buffer (two rows); m is found from x's
-  row sum by a binary search over 255 thresholds T (the MEAN tail's exact
-  steps, loaded with the LUT: 5120 bytes = LA, LB, LA2, LB2, T); the row's
-  SQD pass `(LA2[x] + LB2[m])^2` reads x from the buffer and uses a second
-  requant set (registers 18–22), and only `{m, Σ SQD}` is written per row.
-  The SQD row r − 1 is interleaved quad by quad with the ADD row r.
-* LayerNorm row dedup (`LN_DEDUP`, flag 13, with `LN_FUSE`, M ≤ 256): the
-  LUT grows to 6400 bytes (+ U, 256 int32 thresholds on the SQD row sum s,
-  and Vr, 256 bytes); per row, r = Vr[#{k : U[k] ≤ s}] (an 8-step search),
-  r gets an index in a direct 256-entry table and the key (m, r) a pair
-  index in a 512-slot linear-probing table (hash (key ^ key >> 7) & 511),
-  both in order of first appearance. A 4-entry FIFO of {m, s} sits between
-  the SQD rows and the dedup FSM (SQD row r waits for row r − 4's dedup).
-  After the last row the D block (address in K, 8-byte aligned) is written
-  in 8-byte segments, every byte: words [0, M) = A + ri·N (rg row of row i),
-  [M, 2M) = B + pi·N (t row), [2M, (3M + 2) & ~1) = A + ri(pair p)·N for
-  p < k2, else β; then ur and um (Mp = (M + 7) & ~7 bytes each, zero past
-  k1 / k2) and u32 k1, k2. A, B, β in registers 12, 23, 24 (`NPU_R_DD_B`,
-  `NPU_R_DD_BETA`). The LayerNorm tail (`TailFromTables`) launches `r·γ`,
-  the `m·rg` / `β − ms` chain and the last chain straight from these
-  tables; `-DNPU_DISABLE_LN_HWDEDUP` turns it off (round 47).
-* Chain (`CHAIN`, flag 9, needs `B_ROWS`): per row, xs = the op of `mode`
-  with the first requant set stays in the x buffer, then
-  `y = requant2(LA2[xs] + LB2[c])` is written, with c the row's C row. The
-  row table holds 2M addresses (B rows, then C rows); C rows are read on tag
-  T into a 4-slot buffer. LUT = 4096 bytes (LA, LB, LA2, LB2). LayerNorm
-  runs `x·rg` and `xs + t` this way, and `m·rg` and `β − ms` with C once.
-* C once (`C_ONCE`, flag 10, chain mode): every row uses row 0's C row
-  (table entry M), which is requested once and kept in C buffer slot 0.
-* X bank write (`X_BANK`, flag 11, chain mode): each output word of y
-  (second step, in row order) also goes to the GEMM X banks in the GEMM's
-  own layout: row r in bank r % 25 at (r / 25)·NW + word. The write port
-  of the X banks takes these words while the GEMM is idle (one register
-  stage in EWISE, then the GEMM's own write registers). Y is written to
-  memory as usual. The driver sets it only for rows ≤ 125 and a column
-  count that is a multiple of 8 in the GEMM's K range, and then records y
-  as the GEMM's X (address, stride, M = rows, K = cols), so the next GEMM
-  on that X uses `X_KEEP`. LayerNorm sets it on its last launch
-  (`y = xs + t`), so the FC after it (Q, V, FFN 1: 15 per inference) does
-  not read X; `-DNPU_DISABLE_LN_XBANK` turns it off.
-* Optional row sums (`ROW_SUMS`, address in `X_OFF`): the int32 sum of
-  each output row's int8 values, one 4-byte write per row; with `NO_Y` the
-  values themselves are not written. LayerNorm uses it for
-  `Σ_c SQD(x, m)`. The collector adds a word's valid bytes, then the row
-  total; data segments have the writer port first and a finished sum waits
-  in one register (rows need N ≥ 5 when Y is also written).
-* The same op doubles as a strided copy engine for RESHAPE and TRANSPOSE.
-* Four lanes take one 32-bit buffer word of A and of B per cycle (a
-  broadcast input gives all lanes its byte). Each lane has its own LA/LB copy
-  in one dual-port block RAM (LA on port A, which also takes the LUT writes;
-  LB on port B), its own multiplier and its own requant. Two words fill one
-  8-byte write segment. With both inputs streamed, the 4 B/cycle read port
-  limits it to 2 elements/cycle; with one input broadcast it reaches 4.
+* Y_XBANK_B (flag 128, without X_REGB): Y also goes into region B, where the
+  LN engine reads it. Set for the FC in front of a LayerNorm (attention
+  output, FFN 2).
+* STATUS after a GEMM holds the smallest and largest Y it wrote (not for
+  ACC_BIAS). `AAML_SELF_ATTN` uses it to find uniform heads.
+* **SPARSE** (flag 64, with X_KEEP on a region A that a Y_XBANK GEMM wrote):
+  FFN 1's activation puts most of its outputs on the zero point.
+  `npu_sparse.v` watches Y_XBANK's writes and keeps one bit per (column k,
+  pass p of 25 rows): some value differs from the zero point. FFN 2 then
+  issues only the k set for its pass (a skipped k would add `0 * w`), and
+  loads only the W columns that some pass uses, as runs of up to 128 columns
+  (holes of a few columns are loaded too: cheaper than another burst). W must
+  be packed as `W(n,k) = w[(n/16)*ws + 16k + n%16]`, so a k is 16 contiguous
+  bytes per group; FC Prepare makes that copy (`npu_pack_weights()`).
+* **REF** (flag 8192, with X_REGB after an LN launch with REF): X is used as
+  `x - ref[k]` with a constant row `ref` that came with the LN's parameter
+  block; the bias passed in includes `sum_k (ref[k] + x_off) * W(n,k)`, from
+  Prepare. The LN side of `npu_sparse.v` notes which columns differ from `ref`
+  in each pass, and the GEMM issues only those. W is loaded whole, so an op
+  drops at most to its W stream time (FFN 1: 332 K -> 266 K). `ref[k]` runs
+  down the 25 rows with the systolic skew, next to W.
+* **Y_SUM** (flag 256): one more output row,
+  `YS[n] = clamp8(MBQM((sum_t Y[t,n] << s) + add, mult, shift) + zp)`: the
+  context row of a uniform attention, computed while V is written (it was a
+  GEMM of its own that read V back).
+* **ACC_BIAS / BIAS_KEEP** (flags 2048 / 4096): an M = 1 launch that adds its
+  products to the bias banks instead of writing Y, and a launch that uses what
+  is there. `AAML_SELF_ATTN` sums the columns of the uniform heads this way
+  once, then runs the 125 rows over the other heads only.
+
+### LN (op 2)
+One launch is a whole LayerNorm of M x N with its residual ADD:
+`x = a + b, m = mean(x), v = mean((x - m)^2), r = 1/sqrt(v + eps),
+y = x*(r*gamma) + (beta - m*(r*gamma))`, with all the int8 roundings of the ten
+TFLM ops.
+* Three stages work on three rows at the same time, 4 elements per cycle:
+  (1) x and its row sum; (2) the squared differences and their row sum, after
+  a search of m among 255 thresholds; (3) the rest, after a search of r.
+  A row takes N/4 cycles; 125 x 512 is 16 K cycles plus the parameter block
+  (1739 words) and the pipeline.
+* Each int8 step is a function of at most two int8 values. The engine uses a
+  cheap fixed-point form of each (sums of two 16-entry tables per ADD input,
+  one multiply for MUL and SQD). `ln_params.h` builds the constants in Prepare
+  and compares the form with TFLM's arithmetic for every input pair; if one
+  differs, the kernel uses the CPU reference path. The parameter block layout
+  and the exact formulas are in the header of `npu_ln.v`.
+* A or B can come from X bank region B (the FC output in front of it), and y
+  goes there too (with `Y_BANK`), so the only DDR traffic is the other
+  addend in and y out.
+* Flags: one row of A or B for all rows, a row table for A, COPY (y = a, used
+  for GATHER, the broadcast of a uniform head's context row), REF (above).
+* It replaces the EWISE engine of rounds 7-61 (element-wise ops with two LUTs;
+  a LayerNorm took four launches). ADD, SUB and MUL outside LayerNorms do not
+  occur in the rewritten model and use the stock kernels.
 
 ### ROWOP (op 3)
 * SOFTMAX reproduces TFLM's int8 softmax exactly. The CPU builds two tables
@@ -462,17 +452,16 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
 | TFLM op | Path |
 |---|---|
 | FULLY_CONNECTED, BATCH_MATMUL | `npu_gemm()` from the patched reference headers `fully_connected.h`, `batch_matmul.h` |
-| ADD, SUB, MUL, SQUARED_DIFFERENCE | `npu_binary_int8()` (`npu_tflm.cc`): builds the LUTs and folds broadcasts into 2-D; CPU fallback if unsupported |
 | AAML_HEAD_BMM (custom, from the model rewrite) | `head_bmm.cc`: one `npu_gemm_launch()` per head on column blocks of the FC outputs (row stride 512) |
-| AAML_ATTN_PRE (custom, model rewrite) | `attn_pre.cc`: version 2 (pass 9, the softmax folded in): one ROWOP SOFTMAX with the chain table as input remap; version 1: one EWISE table-lookup pass; CPU chain + `fast_softmax_int8()` fallback for a non-uniform mask |
+| AAML_ATTN_PRE (custom, model rewrite) | `attn_pre.cc`: version 2 (pass 9, the softmax folded in): one ROWOP SOFTMAX with the chain table as input remap; version 1: CPU table lookup; CPU chain + `fast_softmax_int8()` fallback for a non-uniform mask |
 | AAML_UNIFORM_ATTN (custom, model rewrite) | `uniform_attn.cc`: one softmax row (`fast_softmax_int8`), then p·V as an m = 1 GEMM per 256 output columns (CPU fallback) |
-| AAML_LAYER_NORM (custom, model rewrite) | `layer_norm.cc`: x = the folded residual ADD with its row sums (EWISE `ROW_SUMS`, pass 6), then SQD row sums; two MEAN-tail lookups, one table for RSQRT(ADD(v, eps)); seven EWISE passes in all (ADD with row sums, SQD row sums, `r·γ`, `m·r·γ`, `β − m·r·γ`, `x·rg`, `xs + t`), no ROWOP, run as four launches (`LN_FUSE`: ADD + SQD row sums; `r·γ`; `CHAIN` + `C_ONCE`: `m·r·γ` + `β − m·r·γ`; `CHAIN`: `x·rg` + `xs + t`); with row sharing, `r` comes straight from the SQD row sum through one Prepare-time table (MEAN tail composed with RSQRT, used only when every reachable `v` is valid) inside the dedup loop; their `NpuEwise` parameters are set up in Prepare and Eval fills in only pointers and sizes; `r·γ`, `m·r·γ` and `β − m·r·γ` only for distinct `r` / (`m`, `r`) rows, read back through the B row table (`npu_binary_rows_int8()`); parameters from Prepare |
-| TRANSPOSE | `npu_transpose_rows_int8()`: strided copies on EWISE (none left in the rewritten model) |
+| AAML_SELF_ATTN (custom, model rewrite) | `self_attn.cc`: Q·Kᵀ per head, uniform heads found from the GEMM's min / max, softmax and P·V for the others, then the output projection (`ACC_BIAS` for the uniform heads' columns) |
+| AAML_LAYER_NORM (custom, model rewrite) | `layer_norm.cc`: one LN launch; parameters built and checked in Prepare (`ln_params.h`); reference code on the CPU as fallback |
 | RESHAPE | `npu_copy_bytes()` for ≥ 8 KB; `memcpy` otherwise (one tiny one left) |
 | SOFTMAX | `fast_softmax_int8()` → ROWOP; table-driven CPU code as fallback |
 | MEAN (last axis) | `fast_row_sums_int8()` → ROWSUM, then `fast_mean_tail_lookup()` with the `MeanTailTable` from Prepare |
 | RSQRT, TANH (int8) | 256-entry table built in Prepare from the stock code (`elementwise.cc`, `tanh.cc`) |
-| GATHER (int8 rows of a constant 2-D table) | `npu_gather_rows_int8()` (`gather.cc`): up to `NPU_EW_MAX_TABLE_ROWS` rows in one EWISE launch, A = a zero byte broadcast, B rows through the row table (`B_ROWS`), LUT `LA = 0`, `LB` = identity, identity requant; more rows fall back to one identity copy per row |
+| GATHER (int8 rows of a constant 2-D table) | `npu_gather_rows_int8()` (`gather.cc`): one LN COPY launch with a row address table |
 | everything else | stock TFLM |
 
 * MEAN tail: the float expression `clamp(round(sum/inner*scale+bias)+zp)` is
@@ -501,7 +490,8 @@ The course's baseline log is 263.17 G cycles for 5 samples at 65 MHz
   `tools/board/step_sum.awk` sums one sample. A separate flag from
   `OP_PROFILE` because the printing falls inside the op's `[PROF]` time.
   `-DMODEL_SAMPLE_LIMIT=n` runs only the first n samples.
-* Kill switches for A/B testing: `-DNPU_DISABLE_EWISE`, `-DNPU_DISABLE_ROWOP`.
+* Kill switches for A/B testing: `-DNPU_DISABLE_ROWOP`, `-DNPU_DISABLE_HEAD_SKIP`,
+  `-DNPU_DISABLE_REF`.
 
 **Rule:** every modified TFLM file must live under `tflm_patches/`. The build
 copies it over the TFLM tree.
@@ -546,9 +536,8 @@ pass 10 moves an FC next to the earlier FCs on the same input.
        fails otherwise.
    - **The other 2 layers.** The chain becomes
      `AAML_ATTN_PRE(S, mask, c1, c2)` (`attn_pre.cc`).
-     - If all mask values are equal, the op is one EWISE pass. `LA = G_m` is
-       the composed chain tabulated per int8 score with TFLM's MUL/ADD code,
-       `LB = 0`, and the requant is the identity (`MBQM(x, 2^30, 1) = x`).
+     - If all mask values are equal, the op is one table lookup per score:
+       `G_m` is the composed chain tabulated with TFLM's MUL/ADD code.
      - The mask values are always equal here, because the mask chain's own
        `MUL(·, −10000)` returns one value for every input.
      - Otherwise the CPU evaluates the chain per element.
@@ -568,20 +557,14 @@ pass 10 moves an FC next to the earlier FCs on the same input.
 5. **LayerNorm.** The ten ops of each LayerNorm (x → MEAN → SQD → MEAN →
    ADD(eps) → RSQRT → MUL(γ) → MUL(x, ·) and MUL(m, ·) → SUB(β, ·) → ADD)
    become `AAML_LAYER_NORM(x, γ, β, eps)` (`layer_norm.cc`), matched from each
-   RSQRT with every intermediate used only inside the pattern. The kernel runs
-   the same steps: the [R, C] ones through `npu_binary_int8()` with the
-   parameters from `op_params.{h,cc}`, the MEANs through the ROWSUM + tail
-   table path, and `r = RSQRT(ADD(v, eps))` as one 256-entry table (the
-   stock RSQRT table code, `RsqrtInt8Table` in `elementwise.cc`). It runs
+   RSQRT with every intermediate used only inside the pattern. The kernel
+   gets the parameters of the ten ops from `op_params.{h,cc}`. It runs
    after pass 4, so the last LayerNorm is matched with its row-0 shapes.
 6. **Residual ADD.** Every LayerNorm input x is a residual ADD(a, b) that
    nothing else reads, so the ADD is folded in: `AAML_LAYER_NORM(a, b, γ, β,
    eps)` (custom_options version 2, x's quantization appended). The kernel
-   computes x into its scratch with the ADD's stock parameters
-   (`AddOpParams`) through `npu_binary_int8_row_sums()`, which also sets the
-   EWISE `ROW_SUMS` flag: the row sums for `m = MEAN(x)` come with x, and
-   the separate ROWSUM pass over x is gone. If the NPU path is not available,
-   the reference ADD and the ROWSUM path run instead (same result).
+   computes x itself with the ADD's stock parameters (`AddOpParams`), in the
+   LN engine's first stage or in the CPU fallback.
    `--no-addln` turns this off.
 7. **Constant MULs** (`pass_const.cc`). A MUL with a constant int8 scalar
    operand (per-tensor, no fused activation) is run with TFLM's
@@ -609,9 +592,11 @@ pass 10 moves an FC next to the earlier FCs on the same input.
     Here: the V projections of the two non-uniform layers, which then reuse
     the GEMM's X (`X_KEEP`). `--no-fcorder` turns this off.
 
+11. **Neuron order**, 12. **`AAML_SELF_ATTN`**, 13. **output projection into
+    it**, 14. **reference rows**: see `tools/model_rewrite/README.md`.
+
 Unused tensors and buffers are removed (`RemoveUnusedBuffers`). Result:
-358 → 71 ops (73 without pass 9, 74 without passes 8–9, 79 without passes 7–9, 96 without
-passes 6–9).
+358 → 65 ops (71 after pass 10).
 
 Check: `tools/host_sim/build/host_sim -r N` runs N random inputs (token ids
 uniform over the vocabulary; masks are a leading run of 1s, or random 0/1
@@ -697,7 +682,7 @@ If you add a kernel that runs per node, add its object file to the hot list.
 To compare two versions, look at the steady-state samples (1–4). A board
 re-run of the same binary varies by only about 0.1 M.
 
-Every table (EWISE LUTs, softmax exp tables, row-sum table) is built in the
+Every table (LN parameter blocks, softmax exp tables, row-sum table) is built in the
 kernels' Prepare (`npu_binary_prewarm`, `fast_softmax_prewarm`,
 `fast_row_sums_prewarm`). The host simulation prints how many tables were
 built during Invoke, and that number should be 0.

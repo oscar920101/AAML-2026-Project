@@ -6,14 +6,14 @@
 The firmware prints one line per (node, engine, flags, size), for the last
 profiled sample:
     [TRACE] <node> <builtin code> <op> <flags> <a> <b> <c> <count> <sum> <min> <max>
-op 1 = GEMM (a, b, c = M, K, N), 2 = EWISE (a = rows, c = cols), 3 = ROWOP
+op 1 = GEMM (a, b, c = M, K, N), 2 = LN (a = rows, c = cols), 3 = ROWOP
 (a = rows, c = cols); the cycles are the NPU's own op cycles (WAIT's value).
 
 For each line this prints simple lower bounds and how far the op is from them:
   compute  GEMM : ceil(M/25) * ceil(N/GW) * K cycles (25 x 8 DSP array, one k
                   per cycle; GW = 16 channels per group in packed mode, i.e.
                   w_off == 0 and W not transposed, else 8)
-           EWISE: rows * cols / 4 (one quad per cycle), twice that for a chain
+           LN: rows * cols / 4 (one quad per cycle)
            ROWOP: rows * cols / 4 per pass (rough; the engine has 2-3 passes)
   memory   bytes read / 4 (the NPU's AXI read data is 32 bit; reads and writes
            use separate channels, so the larger side counts)
@@ -24,31 +24,13 @@ import re
 import sys
 
 F_BIAS, F_WTRANS, F_XKEEP = 1, 2, 4
-EW_CHAIN_BIT = None  # set from npu.h below if found
 
 
 def ceil(a, b):
     return -(-a // b)
 
 
-def load_flags():
-    # NPU_EW_CHAIN from npu.h, so the script follows the driver
-    import os
-    h = os.path.join(os.path.dirname(__file__), "../../Platform/sw/project/npu.h")
-    try:
-        for line in open(h):
-            m = re.match(r"#define NPU_EW_CHAIN\s+\(?(\d+)u?\s*<<\s*(\d+)", line)
-            if m:
-                return int(m.group(1)) << int(m.group(2))
-            m = re.match(r"#define NPU_EW_CHAIN\s+(\d+)u", line)
-            if m:
-                return int(m.group(1))
-    except OSError:
-        pass
-    return None
-
-
-def bounds(node, op, fl, a, b, c, chain_bit):
+def bounds(node, op, fl, a, b, c):
     if op == 1:  # GEMM
         M, K, N = a, b, c
         # packed needs w_off == 0 and W not transposed: FULLY_CONNECTED (int8
@@ -59,10 +41,9 @@ def bounds(node, op, fl, a, b, c, chain_bit):
         rd = (0 if fl & F_XKEEP else M * K) + N * K + (4 * N if fl & F_BIAS else 0)
         wr = M * N
         return comp, max(rd, wr) / 4
-    if op == 2:  # EWISE
+    if op == 2:  # LN: one addend read, y written (the other comes from the X bank)
         n = a * c
-        chain = chain_bit is not None and (fl & chain_bit)
-        return n / 4 * (2 if chain else 1), 2 * n / 4
+        return n / 4, n / 4
     if op == 3:  # ROWOP
         n = a * c
         return n / 4, n / 4
@@ -76,7 +57,6 @@ def main():
     top = 40
     if "--top" in sys.argv:
         top = int(sys.argv[sys.argv.index("--top") + 1])
-    chain_bit = load_flags()
     rows = []
     for line in open(sys.argv[1], errors="replace"):
         m = re.match(r"\[TRACE\] (\S+) (-?\d+) (\d+) (\d+) (\d+) (\d+) (\d+) (\d+) (\d+) (\d+) (\d+)", line)
@@ -86,9 +66,9 @@ def main():
         code, op, fl, a, b, c, cnt, s, mn, mx = (int(x) for x in m.groups()[1:])
         if node == "-":
             node = {9: "FULLY_CONNECTED"}.get(code, "builtin%d" % code)
-        comp, mem = bounds(node, op, fl, a, b, c, chain_bit)
+        comp, mem = bounds(node, op, fl, a, b, c)
         lb = max(comp, mem)
-        rows.append(dict(node=node, op={1: "GEMM", 2: "EWISE", 3: "ROWOP"}.get(op, str(op)),
+        rows.append(dict(node=node, op={1: "GEMM", 2: "LN", 3: "ROWOP"}.get(op, str(op)),
                          fl=fl, a=a, b=b, c=c, cnt=cnt, sum=s, mn=mn, mx=mx,
                          comp=comp, mem=mem, excess=s - cnt * lb,
                          eff=(cnt * lb / s) if s else 0))
