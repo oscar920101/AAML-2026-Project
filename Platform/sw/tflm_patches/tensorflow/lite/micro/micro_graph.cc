@@ -177,6 +177,16 @@ TfLiteStatus MicroGraph::InvokeSubgraph(int subgraph_idx) {
                        ? registration->custom_name : nullptr);
     TfLiteStatus invoke_status = registration->invoke(context_, node);
     npu_note_node_done();  // D-cache dirty tracking (Platform/sw/project/npu.cc)
+#ifdef NODE_HASH  // debug: compare every node's output, board against host_sim
+    npu_sync();
+    for (int o = 0; o < node->outputs->size; ++o) {
+      const int ti = node->outputs->data[o];
+      size_t len = 0;
+      TfLiteEvalTensorByteLength(&subgraph_allocations_[subgraph_idx].tensors[ti], &len);
+      MicroPrintf("[HASH] %d %s %x", (int)i, OpNameFromRegistration(registration),
+                  npu_debug_hash(subgraph_allocations_[subgraph_idx].tensors[ti].data.data, len));
+    }
+#endif
 
     // All TfLiteTensor structs used in the kernel are allocated from temp
     // memory in the allocator. This creates a chain of allocations in the

@@ -320,4 +320,12 @@ void npu_cache_inval(const void* p, size_t len);
 extern uint64_t g_npu_busy_cycles;
 extern uint64_t g_npu_cache_cycles;
 
+#ifdef NODE_HASH
+inline unsigned npu_debug_hash(const void* p, size_t n) {  // FNV-1a
+  unsigned h = 2166136261u;
+  for (size_t i = 0; i < n; ++i) h = (h ^ ((const uint8_t*)p)[i]) * 16777619u;
+  return h;
+}
+#endif
+
 #endif  // PLATFORM_SW_PROJECT_NPU_H_

@@ -219,6 +219,9 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
         npu_ref_note(node->outputs->data[0], d->ref, C);
       }
       npu_cache_clean(blk, (kLnWords + kLnRefWords) * 4);
+#ifdef NODE_HASH
+      MicroPrintf("[HASH] ln block %x", npu_debug_hash(blk, (kLnWords + kLnRefWords) * 4));
+#endif
       d->hw = blk;
     }
   }
