@@ -23,6 +23,9 @@ rewritten one on random inputs in the host simulation.
 | `pass_slice.cc` | pass 8 |
 | `pass_attnsm.cc` | pass 9 |
 | `pass_order.cc` | pass 10 |
+| `pass_neurons.cc` | pass 11 (`neuron_order.txt`, made by `neuron_order.py`) |
+| `pass_selfattn.cc` | pass 12 |
+| `pass_attnout.cc` | pass 13 (`head_order.txt`) |
 | `cleanup.cc` | removes unused tensors and buffers, remaps indices |
 | `list_ops.py` | prints a model's ops and tensors (`pip install tflite`) |
 
@@ -98,6 +101,30 @@ rewritten one on random inputs in the host simulation.
     non-uniform attention layers moves next to Q and K, so the GEMM keeps X
     in its buffers (`X_KEEP`). `--no-fcorder` turns this off (the output is
     then the round-38 model byte for byte).
+11. **Neuron order of the feed-forward blocks.** The 2048 hidden neurons of
+    each block are permuted: rows of FFN 1's weights and bias, columns of
+    FFN 2's weights (`neuron_order.txt`, one line per block, new position →
+    old neuron). Every output is the same integer sum in another order. The
+    NPU's sparse GEMM skips the FFN 2 columns whose neuron is at its zero
+    point; with the often active neurons next to each other it reads them in
+    long bursts. The order was made from the 5 public samples and only
+    affects speed. Neuron 0 stays first (TFLM uses `scale[0]` for all
+    channels). Without `--order FILE` the pass does nothing.
+12. **`AAML_SELF_ATTN`** (`self_attn.cc`). In the two non-uniform attention
+    blocks, `AAML_HEAD_BMM` (Q·Kᵀ) → `AAML_ATTN_PRE` v2 → `AAML_HEAD_BMM`
+    (P·V) becomes one op, with the quantization of the tensors that disappear
+    in its options. The kernel looks at each head's scores (the NPU reports
+    the smallest and largest): if every softmax input is the same, every row
+    of the head is the same, and it needs neither the softmax nor the
+    product. `--no-selfattn` turns this off (and pass 13).
+13. **Output projection into `AAML_SELF_ATTN`** (version 2). The
+    FULLY_CONNECTED on the context joins the op, which computes the part of
+    the heads found uniform once instead of once per row. First the heads
+    are permuted (`head_order.txt`, one line per block): their rows in the
+    Q / K / V weights and biases and their columns in the output projection
+    move together, so again the sums only change order. Heads that are rarely
+    uniform lie next to each other. Head 0 stays first (`scale[0]`).
+    `--no-attnout` turns this off.
 
 Only single-consumer intermediates are folded. Unused tensors and buffers are
 removed at the end.
