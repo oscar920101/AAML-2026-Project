@@ -40,6 +40,8 @@ module way_32Bx512(
     output [255:0]mem_data_o,   // whole line; dcache_pro picks the load word
     output vld_o,
     output dty_o,
+    input [17:0]cmp_i,          // tag to compare with (the CPU request's)
+    output match_o,             // tag_o == cmp_i
     output [17:0]tag_o
 );
     // parameter definition //
@@ -70,7 +72,7 @@ module way_32Bx512(
         .spo(dty_o)
     );
     
-    tag_block18b t_arr (.clk(clk), .write(mem_wr), .index(index), .tag_i(tag_i), .tag_o(tag_o));
+    tag_block18b t_arr (.clk(clk), .write(mem_wr), .index(index), .tag_i(tag_i), .cmp_i(cmp_i), .match_o(match_o), .tag_o(tag_o));
     data_block32B d_arr (.clk(clk), .cpu_wr(cpu_wr), .mem_wr(mem_wr), .mask(mask), .index(index), .word_offset(word_offset), .cpu_data_i(cpu_data_i), .mem_data_i(mem_data_i), .mem_data_o(mem_data_o));
     
     // input logic //

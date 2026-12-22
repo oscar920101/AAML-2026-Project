@@ -11,3 +11,4 @@ vivado*.log
 # local logs
 tools/host_sim/build.log
 tools/hw_sim/vl/build/
+tools/hw_sim/dcache_eq/build/

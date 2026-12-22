@@ -132,8 +132,9 @@ module dcache_pro(
     reg data_o_sel;
 	wire vld_0,vld_1;           // valid bits as of this cycle (RAM + late write)
 	wire vld_0_r,vld_1_r;       // valid RAM outputs
-    wire match1 = vld_1 & (tag_i == tag_1);
-    wire match0 = vld_0 & (tag_i == tag_0);
+    wire tag_eq0, tag_eq1;      // tag_0 / tag_1 == tag_i (tag_block18b.v)
+    wire match1 = vld_1 & tag_eq1;
+    wire match0 = vld_0 & tag_eq0;
 	wire match = match0 | match1;
 	wire comp_mode = cpu_req_rd | cpu_req_wr;
     wire hit =  comp_mode & match;
@@ -160,10 +161,10 @@ module dcache_pro(
 	// the boot ROM's fence.i then wrote its dirty lines over the new image.
 	parameter INIT = 13;
 
-    // one-hot (timing, 105 MHz: IDLE -> tag compare -> next state; each state
-    // bit is then a short function of the compare result)
-    (* fsm_encoding = "one_hot" *) reg [3:0]cs;
-    reg [3:0]ns;
+    // One-hot, written out by hand (timing, 110 MHz): cs[X] is "in state X", and
+    // cs_nx below has the tag compare results only in its last level.
+    (* fsm_encoding = "none" *) reg [13:0]cs;
+    wire [13:0]cs_nx;
 
 	// NPU invalidation: compare the requested tag with both ways at its index.
 	// The compare is registered and the clear lands one cycle later (timing,
@@ -176,7 +177,7 @@ module dcache_pro(
 		coh_m0 <= vld_0 & (tag_0 == coh_tag);
 		coh_m1 <= vld_1 & (tag_1 == coh_tag);
 	end
-	assign coh_ack_o = (cs == COH_WR);
+	assign coh_ack_o = cs[COH_WR];
 
 	// fence.i whole-cache writeback walk state
 	reg [8:0]walk_idx;
@@ -184,10 +185,10 @@ module dcache_pro(
 	reg [17:0]walk_tag;
 	wire walk_dty0 = vld_0 & dty_0;
 	wire walk_dty1 = vld_1 & dty_1;
-	assign clean_done_o = (cs == CL_DONE);
+	assign clean_done_o = cs[CL_DONE];
 
-	wire [8:0] walk_idx_nx = (cs == IDLE) ? 9'd0 :
-	                         (cs == INIT || (cs == CL_SCAN && !(walk_dty0 | walk_dty1))) ? walk_idx + 9'd1 :
+	wire [8:0] walk_idx_nx = cs[IDLE] ? 9'd0 :
+	                         (cs[INIT] || (cs[CL_SCAN] && !(walk_dty0 | walk_dty1))) ? walk_idx + 9'd1 :
 	                         walk_idx;
 
 	always@(posedge clk or negedge rst_n)begin
@@ -198,7 +199,7 @@ module dcache_pro(
 		end
 		else begin
 			walk_idx <= walk_idx_nx;
-			if(cs == CL_SCAN && (walk_dty0 | walk_dty1))begin
+			if(cs[CL_SCAN] && (walk_dty0 | walk_dty1))begin
 				walk_way <= ~walk_dty0;
 				walk_tag <= walk_dty0 ? tag_0 : tag_1;
 			end
@@ -221,7 +222,7 @@ module dcache_pro(
 			hold_mask        <= 0;
 			hold_match0      <= 0;
             hold_match1      <= 0;end
-		else if(cs == IDLE)begin 
+		else if(cs[IDLE])begin 
 			hold_tag0        <= tag_0;
 			hold_tag1        <= tag_1;
 			hold_cpu_wr      <=  cpu_req_wr;
@@ -239,15 +240,15 @@ module dcache_pro(
     // state control //
     always@(posedge clk or negedge rst_n)begin //state update
         if(!rst_n)
-            cs <= INIT;
+            cs <= 14'd1 << INIT;
         else
-            cs <= ns;
+            cs <= cs_nx;
     end
 
 	// RAM index (timing). Decoding cs in front of the tag/valid/dirty/LRU
 	// address (about 360 loads per bit) was the start of the SoC's critical
 	// path, so the selection is registered from the next state instead:
-	//   idx_cpu_w0/w1 == (cs == IDLE): read the CPU request's index idx_i
+	//   idx_cpu_w0/w1 == cs[IDLE]: read the CPU request's index idx_i
 	//   idx_alt       == the index of every other state (same as before):
 	//                    hold_idx_i (WM..RECOMP), walk_idx (CL_*), coh_idx (COH*)
 	// Each way has its own copy of the select bit, so each way gets its own
@@ -275,13 +276,13 @@ module dcache_pro(
 	reg [8:0] idx_alt;
 	reg [8:0] idx_alt_nx;
 	always@(*)begin
-		case(cs)
-			IDLE:    idx_alt_nx = clean_all_i ? walk_idx_nx :                         // -> CL_SCAN
+		(* parallel_case *) case(1'b1)   // cs is one-hot
+			cs[IDLE]:    idx_alt_nx = clean_all_i ? walk_idx_nx :                         // -> CL_SCAN
 			                      (comp_mode | flush_i | writeback_i) ? idx_i :      // -> WM / RM
 			                      coh_idx;                                           // -> COH
-			CL_SCAN, CL_WM, CL_WMEND, INIT:
+			cs[CL_SCAN], cs[CL_WM], cs[CL_WMEND], cs[INIT]:
 			         idx_alt_nx = walk_idx_nx;
-			COH:     idx_alt_nx = coh_idx;
+			cs[COH]:     idx_alt_nx = coh_idx;
 			default: idx_alt_nx = hold_idx_i;
 		endcase
 	end
@@ -292,16 +293,16 @@ module dcache_pro(
 	//         or invalidate, or a hit, or no request and no NPU invalidation
 	//   WMEND: write done and (failed or a flush/writeback)
 	//   RMEND: read done and failed;  RECOMP, CL_DONE, COH_WR, EXC: 1
-	//   INIT: last set;  unused encodings (14, 15): 1;  others: 0
-	wire dv_idle = (cs == IDLE);
+	//   INIT: last set;  others: 0
+	wire dv_idle = cs[IDLE];
 	wire dv_fw   = flush_i | writeback_i;
 	wire ni_x    = dv_idle & ~clean_all_i & dv_fw;
 	wire ni_z    = dv_idle & ~clean_all_i & ~dv_fw & ~invalidate_i & comp_mode;
 	wire ni_y    = (dv_idle & ~clean_all_i & ~dv_fw & (invalidate_i | (~comp_mode & ~coh_req_i))) |
-	               ((cs == WMEND) & wm_complete & (~wm_success | hold_wb | hold_flush)) |
-	               ((cs == RMEND) & rm_complete & ~rm_success) |
-	               (cs == RECOMP) | (cs == CL_DONE) | (cs == COH_WR) | (cs == EXC) |
-	               ((cs == INIT) & (walk_idx == 9'd511)) | (cs > INIT);
+	               (cs[WMEND] & wm_complete & (~wm_success | hold_wb | hold_flush)) |
+	               (cs[RMEND] & rm_complete & ~rm_success) |
+	               cs[RECOMP] | cs[CL_DONE] | cs[COH_WR] | cs[EXC] |
+	               (cs[INIT] & (walk_idx == 9'd511));
 	wire ns_idle_f = ni_y | (ni_x & ~(match1 & dty_1 | match0 & dty_0)) |
 	                 (ni_z & (match0 | match1));
 	always@(posedge clk or negedge rst_n)begin
@@ -320,68 +321,35 @@ module dcache_pro(
 	wire [8:0] cache_idx_w1 = idx_cpu_w1 ? idx_i_w1 : idx_alt;
     
 	// state transfer //
-    always@(*)begin
-        ns = IDLE;
-		case(cs)
-			IDLE :  if(clean_all_i)
-						ns = CL_SCAN;
-					else if(flush_i | writeback_i)begin
-						ns = (match1 & dty_1 | match0 & dty_0) ? WM : IDLE;
-					end
-					else if(invalidate_i | hit) begin
-						ns = IDLE;
-					end
-					else if(!comp_mode) begin
-						ns = coh_req_i ? COH : IDLE;
-					end
-					else if(is_dty)
-						ns = WM;
-					else
-						ns = RM;
-			WM : 	if(wm_rdy)
-						ns = WMEND;
-					else
-						ns = WM;
-			WMEND: 	if(wm_complete & wm_success)begin //update cache block&status
-						ns = (hold_wb | hold_flush) ? IDLE : RM;
-					end
-				    else if(wm_complete & ~wm_success)
-				        ns = IDLE;
-					else
-						ns = WMEND;
-			RM : 	if(rm_rdy)
-						ns = RMEND;
-					else
-						ns = RM;
-			RMEND : if(rm_complete)begin
-						ns = rm_success ? RECOMP : IDLE;
-					end
-					else 
-						ns = RMEND;
-			RECOMP: begin
-			            ns = IDLE;
-			        end               
-			CL_SCAN:if(walk_dty0 | walk_dty1)
-						ns = CL_WM;
-					else if(walk_idx == 9'd511)
-						ns = CL_DONE;
-					else
-						ns = CL_SCAN;
-			CL_WM : if(wm_rdy)
-						ns = CL_WMEND;
-					else
-						ns = CL_WM;
-			CL_WMEND: if(wm_complete)   // rescan the same set: the other way may be dirty too
-						ns = CL_SCAN;
-					else
-						ns = CL_WMEND;
-			CL_DONE: ns = IDLE;
-			COH:     ns = COH_WR;
-			COH_WR:  ns = IDLE;
-			INIT:    ns = (walk_idx == 9'd511) ? IDLE : INIT;
-			default:ns = IDLE;
-		endcase
-	end
+	//   IDLE: fence.i -> CL_SCAN; flush/writeback -> WM if a dirty way matches;
+	//         invalidate or a hit -> IDLE; no request -> COH if the NPU asks;
+	//         miss -> WM (dirty victim) or RM
+	//   WM -> WMEND -> IDLE (failed, or a flush/writeback) or RM;  RM -> RMEND
+	//   -> RECOMP (or IDLE if failed) -> IDLE;  COH -> COH_WR -> IDLE
+	//   CL_SCAN -> CL_WM -> CL_WMEND -> CL_SCAN (the other way may be dirty
+	//   too), CL_SCAN -> CL_DONE -> IDLE after the last set;  INIT -> IDLE
+	// cs_nx[IDLE] is ns_idle_f. (Checked against the former case statement for
+	// every state and input: tools/hw_sim/dcache_fsm.)
+	wire walk_last = (walk_idx == 9'd511);
+	wire ns_dm     = match1 & dty_1 | match0 & dty_0;
+	wire ni_zd     = ni_z & is_dty;
+	wire ni_zc     = ni_z & ~is_dty;
+	wire wmend_rm  = cs[WMEND] & wm_complete & wm_success & ~(hold_wb | hold_flush);
+	assign cs_nx[IDLE]     = ns_idle_f;
+	assign cs_nx[WM]       = (cs[WM] & ~wm_rdy) | (ni_x & ns_dm) | (ni_zd & ~(match0 | match1));
+	assign cs_nx[WMEND]    = (cs[WM] & wm_rdy) | (cs[WMEND] & ~wm_complete);
+	assign cs_nx[RM]       = (cs[RM] & ~rm_rdy) | wmend_rm | (ni_zc & ~(match0 | match1));
+	assign cs_nx[RMEND]    = (cs[RM] & rm_rdy) | (cs[RMEND] & ~rm_complete);
+	assign cs_nx[EXC]      = 1'b0;
+	assign cs_nx[RECOMP]   = cs[RMEND] & rm_complete & rm_success;
+	assign cs_nx[CL_SCAN]  = (cs[IDLE] & clean_all_i) | (cs[CL_WMEND] & wm_complete) |
+	                         (cs[CL_SCAN] & ~(walk_dty0 | walk_dty1) & ~walk_last);
+	assign cs_nx[CL_WM]    = (cs[CL_SCAN] & (walk_dty0 | walk_dty1)) | (cs[CL_WM] & ~wm_rdy);
+	assign cs_nx[CL_WMEND] = (cs[CL_WM] & wm_rdy) | (cs[CL_WMEND] & ~wm_complete);
+	assign cs_nx[CL_DONE]  = cs[CL_SCAN] & ~(walk_dty0 | walk_dty1) & walk_last;
+	assign cs_nx[COH]      = cs[IDLE] & ~clean_all_i & ~dv_fw & ~invalidate_i & ~comp_mode & coh_req_i;
+	assign cs_nx[COH_WR]   = cs[COH];
+	assign cs_nx[INIT]     = cs[INIT] & ~walk_last;
 
 	// lru one cycle late, for the states after a miss (WMEND, RMEND, RECOMP).
 	// There the index has been hold_idx_i since the cycle after IDLE and the
@@ -416,10 +384,10 @@ module dcache_pro(
 		idle_dty_i = 0;
 		idle_do_lru = 0;
         {exception_saf,exception_laf} = 0;
-		case(cs)
-			IDLE :  if(flush_i | writeback_i)begin
+		(* parallel_case *) case(1'b1)   // cs is one-hot
+			cs[IDLE]:  if(flush_i | writeback_i)begin
 						idle_wr_vld = flush_i ? {match1& ~dty_1,match0& ~dty_0} : 2'b00;
-						data_vld = ns == IDLE;
+						data_vld = ns_idle_f;
 					end
 					else if(invalidate_i) begin
                         idle_wr_vld = {match1,match0};
@@ -437,15 +405,15 @@ module dcache_pro(
 						idle_do_lru = hit;
 						data_vld = hit;
 					end
-			WMEND: 	if(wm_complete & wm_success)begin //update cache block&status
+			cs[WMEND]: 	if(wm_complete & wm_success)begin //update cache block&status
 						wr_dty = (hold_wb | hold_flush) ? {hold_match1, hold_match0} : {lru_q, ~lru_q};
 						wr_vld = {hold_match1 & hold_flush, hold_match0 & hold_flush};
 						//dty_i = 0;
-						data_vld = ns == IDLE;
+						data_vld = ns_idle_f;
 					end
 				    else if(wm_complete & ~wm_success)
 				        {exception_saf,exception_laf} = {hold_cpu_wr,~hold_cpu_wr};
-			RMEND : if(rm_complete & rm_success)begin
+			cs[RMEND]: if(rm_complete & rm_success)begin
 					    mem_wr = {lru_q, ~lru_q};
 						wr_dty = mem_wr;
 						wr_vld = mem_wr;
@@ -453,17 +421,17 @@ module dcache_pro(
 					end
 				    else if(rm_complete & ~rm_success)
 				        {exception_saf,exception_laf} = {hold_cpu_wr,~hold_cpu_wr};
-			CL_WMEND: if(wm_complete)   // clear dirty even on a failed write, so the walk always terminates
+			cs[CL_WMEND]: if(wm_complete)   // clear dirty even on a failed write, so the walk always terminates
 						wr_dty = {walk_way, ~walk_way};
-			COH_WR: begin         // vld_i = dty_i = 0: clear both bits of a matching way
+			cs[COH_WR]: begin         // vld_i = dty_i = 0: clear both bits of a matching way
 						wr_vld = {coh_m1, coh_m0};
 						wr_dty = {coh_m1, coh_m0};
 					end
-			INIT:   begin         // vld_i = dty_i = 0: clear both ways of set walk_idx
+			cs[INIT]:   begin         // vld_i = dty_i = 0: clear both ways of set walk_idx
 						wr_vld = 2'b11;
 						wr_dty = 2'b11;
 					end
-			RECOMP: begin
+			cs[RECOMP]: begin
                         //cpu_wr = {(hold_tag_i == tag_1) & hold_cpu_wr, (hold_tag_i == tag_0) & hold_cpu_wr};
                         cpu_wr = {lru_q & hold_cpu_wr, ~lru_q & hold_cpu_wr};
                         do_lru = 1;
@@ -486,49 +454,49 @@ module dcache_pro(
     
 	// Define cache input
 	always@(*)begin
-		if(cs == IDLE)begin
+		if(cs[IDLE])begin
 			cache_tag_i = tag_i;
 			cache_ofs_i = word_ofs_i;
 			cache_mask = mask_i;
 			cache_mem_data_i = rm_data;
 			cache_cpu_data_i = cpu_data_i;end
-		else if(cs == WM)begin //RO cache, tag & data
+		else if(cs[WM])begin //RO cache, tag & data
 			cache_tag_i = hold_tag_i;
 			cache_ofs_i = 0;
 			cache_mask = 0;
 			cache_mem_data_i = rm_data;
 			cache_cpu_data_i = 0;end
-		else if(cs == WMEND)begin
+		else if(cs[WMEND])begin
 			cache_tag_i = hold_tag_i;
 			cache_ofs_i = 0;
 			cache_mem_data_i = rm_data;
 			cache_mask = 0;
 			cache_cpu_data_i = 0;end
-		else if(cs == RM)begin
+		else if(cs[RM])begin
 			cache_tag_i = hold_tag_i;
 			cache_ofs_i = 0;
 			cache_mem_data_i = rm_data;
 			cache_mask = 0;
 			cache_cpu_data_i = 0;end
-		else if(cs == RMEND)begin
+		else if(cs[RMEND])begin
 			cache_tag_i = hold_tag_i;
 			cache_ofs_i = 0;
 			cache_mask = 0;
 			cache_mem_data_i = rm_data;
 			cache_cpu_data_i = 0;end	
-		else if(cs == CL_SCAN || cs == CL_WM || cs == CL_WMEND)begin
+		else if(cs[CL_SCAN] || cs[CL_WM] || cs[CL_WMEND])begin
 			cache_tag_i = walk_tag;
 			cache_ofs_i = 0;
 			cache_mask = 0;
 			cache_mem_data_i = rm_data;
 			cache_cpu_data_i = 0;end
-		else if(cs == COH || cs == COH_WR)begin
+		else if(cs[COH] || cs[COH_WR])begin
 			cache_tag_i = coh_tag;
 			cache_ofs_i = 0;
 			cache_mask = 0;
 			cache_mem_data_i = rm_data;
 			cache_cpu_data_i = 0;end
-		else if(cs == RECOMP)begin
+		else if(cs[RECOMP])begin
 			cache_tag_i = hold_tag_i;
 			cache_ofs_i = hold_word_ofs;
 			cache_mask = hold_mask;
@@ -549,7 +517,7 @@ module dcache_pro(
        wm_vld = 0;
        wm_data = 0;
        mem_addr = 0;
-	   if(cs == WM)begin
+	   if(cs[WM])begin
 	       wm_vld = 1;
 			if(hold_flush | hold_wb)begin
 			   wm_data = hold_match1 ? mem_data_o1 : mem_data_o0;
@@ -566,12 +534,12 @@ module dcache_pro(
 			   mem_addr = {lru_q ? hold_tag1 : hold_tag0, hold_idx_i,5'd0};
 			end
 	   end
-	   else if(cs == CL_WM)begin
+	   else if(cs[CL_WM])begin
 	       wm_vld = 1;
 	       wm_data = walk_way ? mem_data_o1 : mem_data_o0;
 	       mem_addr = {walk_tag, walk_idx, 5'd0};
 	   end
-	   else if(cs == RM)begin
+	   else if(cs[RM])begin
 	       rm_vld = 1;
 	       mem_addr = {hold_tag_i,hold_idx_i,5'd0};
 	   end
@@ -589,13 +557,13 @@ module dcache_pro(
 	//   RECOMP: 1;  every other state: 0
 	wire dv_x    = dv_idle & dv_fw & ~clean_all_i;
 	wire dv_z    = dv_idle & ~dv_fw & ~invalidate_i & comp_mode;
-	wire dv_y    = (dv_idle & ~dv_fw & invalidate_i) | (cs == RECOMP) |
-	               ((cs == WMEND) & wm_complete & wm_success & (hold_wb | hold_flush));
+	wire dv_y    = (dv_idle & ~dv_fw & invalidate_i) | cs[RECOMP] |
+	               (cs[WMEND] & wm_complete & wm_success & (hold_wb | hold_flush));
 	wire data_vld_f = dv_y | (dv_x & ~(match1 & dty_1 | match0 & dty_0)) |
 	                  (dv_z & (match0 | match1));
 
 	// output logic
-    assign dcache_rdy_o = (cs == IDLE);
+    assign dcache_rdy_o = cs[IDLE];
     
 	// Way select for the load data (timing). cpu_data_o is only read on the
 	// cycle dcache_data_vld_o is high, i.e. one cycle after data_vld, when the
@@ -697,6 +665,8 @@ module dcache_pro(
         .mem_data_o(mem_data_o0),
         .vld_o(vld_0_r),
         .dty_o(dty_0_r),
+        .cmp_i(tag_i),
+        .match_o(tag_eq0),
         .tag_o(tag_0)
     );
     
@@ -718,6 +688,8 @@ module dcache_pro(
         .mem_data_o(mem_data_o1),
         .vld_o(vld_1_r),
         .dty_o(dty_1_r),
+        .cmp_i(tag_i),
+        .match_o(tag_eq1),
         .tag_o(tag_1)
     );
 endmodule

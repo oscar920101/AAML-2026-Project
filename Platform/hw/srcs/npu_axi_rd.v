@@ -62,7 +62,14 @@ module npu_axi_rd (
     // burst length for ar_cur: min(left, 256, to 4KB)
     wire [10:0] to_4k = 11'd1024 - {1'b0, ar_cur[11:2]};
     wire [17:0] lim   = (to_4k < 11'd256) ? {7'd0, to_4k} : 18'd256;
-    wire [17:0] blen  = (ar_left < lim) ? ar_left : lim;
+    wire        ar_end = (ar_left <= lim);           // this burst is the last one
+    wire [17:0] blen  = ar_end ? ar_left : lim;
+    // Only used when more bursts follow, so this burst has lim beats: up to
+    // the next 4 KB page if ar_cur is in the page's last KB, else 1 KB
+    // (timing, 110 MHz: no compare and full-length add in front of ar_cur).
+    wire        ar_pg  = (ar_cur[11:10] == 2'b11);
+    wire [31:0] ar_nx  = {ar_cur[31:12] + {19'd0, ar_pg}, ar_cur[11:10] + 2'd1,
+                          ar_pg ? 10'd0 : ar_cur[9:0]};
 
     wire ar_fire = M_AXI_ARVALID && M_AXI_ARREADY;
     wire r_fire  = M_AXI_RVALID && M_AXI_RREADY;
@@ -88,9 +95,9 @@ module npu_axi_rd (
                 M_AXI_ARVALID <= 1'b1;
                 M_AXI_ARADDR  <= ar_cur;
                 M_AXI_ARLEN   <= blen[7:0] - 8'd1;
-                ar_cur  <= ar_cur + {blen[15:0], 2'b00};
-                ar_left <= ar_left - blen;
-                if (ar_left == blen) ar_busy <= 1'b0;
+                ar_cur  <= ar_nx;
+                ar_left <= ar_left - lim;
+                if (ar_end) ar_busy <= 1'b0;
             end
         end
     end
