@@ -125,7 +125,8 @@ Extra checks, depending on what changed:
 - Keep the D-cache `INIT` walk in `dcache_pro.v`. Without it a second
   `make run` without `make prog` crashes (round 28).
 - Do not raise the clock above 105 MHz without several fresh-clone builds that
-  all have clear margin. 110 MHz failed by 0.48 ns (round 64b).
+  all have clear margin. 110 MHz failed twice: by 0.48 ns
+  (round 64b) and by 0.111 ns, in the CPU only (round 67).
 - The CPU timing paths have little margin: a larger NPU can break CPU timing
   (load path D-cache → WB, EX redirect). When WNS drops, look at which
   paths fail in the timing report before changing the NPU further.

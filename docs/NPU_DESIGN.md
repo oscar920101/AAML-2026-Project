@@ -321,7 +321,8 @@ figures that name EWISE are from before round 64.
   (NPU 27.2 K LUT). The tightest NPU paths are long routes without logic (LN
   parameter tables, `dfifo` write address), not deep logic. 110 MHz: the
   same design failed by 0.48 ns on 15 CPU / AXI reader endpoints; those paths
-  are rewritten here, but no complete 110 MHz build exists yet.
+  are rewritten here. A 110 MHz build with more NPU timing edits (round 67,
+  not kept) still failed by 0.111 ns, on 4 CPU endpoints.
 * **RAM inference trap (Vivado 2024.1).** A true dual-port RAM with one port
   shared by writes and reads through an address mux was synthesized without
   the mux: every write went to the read address. RTL simulation passes; the
@@ -768,6 +769,6 @@ take 5.35–6.21 M cycles.
 * **Clock:** allowed in 5 MHz steps via `PLATFORM_CLOCK_HZ` in
   `Platform/sw/app/platform_config.h`. Slack must stay ≥ 0. The current
   version runs at 105 MHz (+0.136 ns from a fresh clone); 110 MHz failed by
-  0.48 ns (round 64b), and builds vary by about ±0.3 ns
+  0.48 ns (round 64b) and 0.111 ns (round 67), and builds vary by about ±0.3 ns
   (section 2). Any negative slack zeroes the basic score, so check a fresh
   clone (`tools/hw_build_only.sh`) before raising the clock.

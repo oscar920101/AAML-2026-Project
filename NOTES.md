@@ -80,6 +80,7 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
 | 64b | 2026-12-22 | exp/110mhz, exp/110mhz2 | Round 64 at 110 MHz, first as is (c110), then with the D-cache next-state logic as one-hot equations, split tag compare, late load sign bit and a shorter AXI read address path (m110). | — | 110 MHz | c110: −0.476 ns, 15 endpoints (D-cache FSM, load path, `u_rd`). m110: not finished, killed for lack of memory in routing (estimate −0.83 ns then) | Not kept at 110 MHz. The timing edits stay (D-cache lock step 100 M cycles identical, Verilator same cycles). |
 | 65 | 2026-12-22 | exp/dram-banks (software + model, round 64 bitstream) | Place the arena and alternate LN outputs in other DRAM banks than the weights (MIG map BANK_ROW_COLUMN, 32 MB per bank), to avoid row reopening. | 29,971,514 (285 ms) | 105 MHz | (round 64 bitstream) | 5/5 PASS, no gain (−0.02%). Dropped: the bank conflict was not the cause. |
 | 66 | 2026-12-22 | exp/r65 08a6742 | `NO_Y`: a GEMM output whose only reader is the next node, inside the NPU, is not written to memory (23 launches per sample). Write bursts up to 512 bytes, write FIFO 8 -> 32 lines. Includes the timing edits of 64b. Reason: round 64 profile (sample 1, TOTAL 5.70 M: FC 3.54 M, LN 0.95 M) against the RTL simulation: FFN 1 with REF took 367 K on the board vs 266 K, one LN 29.3 K vs 19.9 K, both with writes between reads. | 28,621,398 (272 ms) | 105 MHz | +0.136 ns, WHS +0.005 ns (fresh clone) | 5/5 PASS, −4.5% (round 64), −37.7% (round 63). Same sample after: TOTAL 5.25 M, FC 3.37 M, LN 0.78 M. compare_models 100 IDENTICAL; RERUN_OK (4 x 272 ms); STRESS_MATCH (15 values); lab menu `a` ALL PASS (32 checks); Verilator 271/271 with 4 bus settings. xsim: 271/271 with STALL 0 and with STALL 1, 0 mismatches (finished 2026-12-23, in chunks with `run_parallel.sh`, after the merge into local main). Three kinds of false failure came from the chunks, none from the RTL, and all pass when the chunk is right: a case with X_KEEP started without the case that filled the X bank (now checked), and cases 121 and 93 (packed, odd N) read a W channel nobody needs from W bank words no case had written, X in xsim, which the shared DSP spreads to the last real channel. Case 11 in front fixes 121; 93 has K = 1006 and needs case 12 (K = 2048), which the script now picks itself. |
+| 67 | 2026-12-23 | exp/110c 482cf75 (not kept) | Round 66 at 110 MHz: one more register for the writes of the LN parameter tables, `dfifo` in four parts with their own write pointers, softmax S table in two block RAMs instead of four LUTRAM copies. Expected about 260 ms at equal cycles. | — | 110 MHz | **−0.111 ns**, TNS −0.334, 4 endpoints; WHS +0.009 ns (fresh clone) | Failed timing, not run on the board; `main` stays at 105 MHz. All NPU paths meet 110 MHz now; the 4 endpoints are in the CPU: fetch `pc_reg` → `pc_reg` (−0.111), D-cache data RAM → WB `r_result` (−0.101), MMU `mmu_dcache_addr_o` → D-cache `cs` (−0.093) and `idx_cpu_w0` (−0.028). LUT 50.4 K (79%), BRAM 134/135, DSP 240/240. Verilator 271/271. |
 
 ## Notes
 
@@ -103,10 +104,10 @@ WNS, result, and why it was kept or dropped. Baseline log from the course:
   - More MACs from LUTs: about 8-11 K LUT for 25% more, not routable.
   - Reading through the CPU's AXI master: needs a data port between CPU and
     NPU, which the rules allow only for coherence.
-- Open: `exp/110c` 482cf75 (110 MHz: one more register for the LN tables,
-  `dfifo` in four parts, softmax S table in block RAM) passes Verilator
-  271/271 but has never been built. A software-only idea, not measured: the CPU
-  loads weights and sends them to the NPU with custom instructions.
+- 110 MHz (`exp/110c` 482cf75) was built in round 67: −0.111 ns, only CPU
+  paths left.
+- Open, a software-only idea, not measured: the CPU loads weights and sends
+  them to the NPU with custom instructions (ask the TAs first).
 
 - NPU launch tracer (2026-12-17, exp/105mhz; `-DOP_PROFILE -DNPU_TRACE`,
   `tools/board/npu_trace.py <log>`). Every NPU launch is recorded by node,

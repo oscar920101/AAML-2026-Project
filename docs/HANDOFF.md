@@ -146,7 +146,7 @@ round 53 的版本（100 MHz、463 ms，WNS +0.048 ns，本分支的 commit e4d5
 試過但沒留下來的：編譯參數（round 51，都在 ±1% 雜訊內）、M = 1 的 FC 分一部分給 CPU 算
 （round 54，CPU 每個 MAC 約 14 cycles，反而慢）、D-cache tag index 複製四份（round 57b，WNS −0.051 ns）、
 EWISE LUT 預載（round 61，LayerNorm 省 24 K，但搶走 FC 的讀取頻寬，淨效益約 0，WNS −0.065 ns）。
-110 MHz 不可行：約 60 條路徑的 slack 不到 0.433 ns，包含 D-cache load-hit 路徑。
+110 MHz 當時判斷不可行：約 60 條路徑的 slack 不到 0.433 ns，包含 D-cache load-hit 路徑（12/23 實際 build 也沒過，見第 12 節）。
 
 ### 接下來要做的事（截止 2026/12/24 10:00）
 
@@ -736,7 +736,6 @@ FULLY_CONNECTED 依形狀分（同一次量測，NPU cycles。「下限」取 M�
 
 | 想法 | 預估 | 難度／風險 |
 |---|---|---|
-| 110 MHz（分支 `exp/110c`，只在開發用的 clone、沒有 push：LN 參數表多一級暫存器、`dfifo` 分四塊、softmax 表改用 BRAM） | cycles 不變的話約 −4.5%（272 → 約 260 ms） | 高：只過 Verilator 271/271，從沒 build 過；round 64b 在 110 MHz 差 0.48 ns。要多次乾淨 clone build 都有餘裕才能換 |
 | LayerNorm 讀寫交錯時 DDR 一直換向（每次約 29 K cycles，計算下限 16 K） | 最多約 0.20 M cycles（3.7%），實際會少很多 | 高：要改讀寫的排程與 buffer，BRAM 只剩 2 個 tile |
 | Q·Kᵀ 每個 head 約 10.2 K cycles，計算下限 5.1 K，卡在 requant 每 cycle 2 個值 | 最多約 0.08 M cycles（1.6%） | 高：requant 要更多乘法器，DSP 已滿 |
 | CPU 載入權重，再用自訂指令送給 NPU | 沒量過 | 高：要確認符合規定，先問助教 |
@@ -746,6 +745,9 @@ FULLY_CONNECTED 依形狀分（同一次量測，NPU cycles。「下限」取 M�
 - **做完了：** 殘差 ADD 併入 LayerNorm（round 30）、FFN 中間結果留在晶片上（round 45）、CPU 和 NPU 重疊
   （round 52）、回到 100 MHz 以上（round 50–57）、LayerNorm 一次做完（round 64）、uniform attention 的 P·V 併進
   算 V 的 FC（round 64）。
+- **110 MHz 沒過（round 67，2026-12-23）：** 272 ms 版加上 NPU 時序修改（`exp/110c`，沒有 push），乾淨 clone 的
+  WNS 是 −0.111 ns，沒有上板。NPU 的路徑都過了，剩 4 個終點都在 CPU：取指令的下一個 PC、D-cache 讀出到 WB、
+  位址轉換到 D-cache 控制（兩個）。過了也只快約 12 ms（272 → 約 260 ms），BRAM 又只剩 1 個，所以留在 105 MHz。
 - **試過或分析過，不用：** arena 換 DRAM bank（round 65）、其他 FFN 1 加參考列（幾乎每欄都不同）、權重壓縮
   （每個權重約 7.3 bits，壓不下來）、用 LUT 多做乘法器（要 8–11 K LUT，繞不出來）、從 CPU 的 AXI master 讀資料
   （規定只准為 coherence 加 port）、M = 1 的 FC 分給 CPU（round 54）、編譯參數（round 51）。
